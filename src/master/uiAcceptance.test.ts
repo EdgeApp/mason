@@ -4121,10 +4121,10 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await manager.visible('master')
       await holds(
         manager,
-        "document.querySelector('.m-list__row button') != null",
+        "document.querySelector('button.m-list__row') != null",
         'the master’s Edit',
       )
-      await manager.tap('.m-list__row button')
+      await manager.tap('button.m-list__row')
       await manager.visible('Found on')
       await holds(
         manager,
@@ -4282,10 +4282,10 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await manager.open('/test-devices?tab=nodes')
       await holds(
         manager,
-        "document.querySelector('.m-list__row button') != null",
+        "document.querySelector('button.m-list__row') != null",
         'the master’s Edit',
       )
-      await manager.tap('.m-list__row button')
+      await manager.tap('button.m-list__row')
       const OPTIONS =
         '[...document.querySelectorAll(\'dialog [role="option"]\')]'
       await holds(
@@ -7736,6 +7736,23 @@ export async function hold(ctx: Stage) {
     }
   })
 
+  /** Says "whole" when the element `of` has focus and no ancestor cuts its focus ring, else what is wrong. */
+  const ringOf = (of: string): string => `(() => {
+    const e = document.activeElement
+    if (e !== ${of}) return 'focus is on ' + e.outerHTML.slice(0, 80)
+    const style = getComputedStyle(e)
+    if (!e.matches(':focus-visible') || style.outlineStyle === 'none') return 'no ring'
+    const reach = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset)
+    const a = e.getBoundingClientRect()
+    for (let up = e.parentElement; up !== document.body; up = up.parentElement) {
+      if (getComputedStyle(up).overflowX === 'visible') continue
+      const b = up.getBoundingClientRect()
+      if (a.left - reach < b.left - 0.5 || a.right + reach > b.right + 0.5 || a.top - reach < b.top - 0.5 || a.bottom + reach > b.bottom + 0.5)
+        return 'cut by ' + up.className
+    }
+    return 'whole'
+  })()`
+
   it('N27 Projects & apps warns administrators alone that the Apple ID needs a sign-in and opens its card, which follows the sign-in; the page’s rows, chips, cards and pills move as they change', async () => {
     const appleId = 'builds@example.com'
     const password = 'Apple-Password-9'
@@ -8300,27 +8317,7 @@ export async function hold(ctx: Stage) {
         )
         await wide.command('pressKey', { key: 'Tab' })
         await pause(300)
-        assert.equal(
-          await value(
-            wide,
-            `(() => {
-              const e = document.activeElement
-              if (e !== ${of}) return 'focus is on ' + e.outerHTML.slice(0, 80)
-              const style = getComputedStyle(e)
-              if (!e.matches(':focus-visible') || style.outlineStyle === 'none') return 'no ring'
-              const reach = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset)
-              const a = e.getBoundingClientRect()
-              for (let up = e.parentElement; up !== document.body; up = up.parentElement) {
-                if (getComputedStyle(up).overflowX === 'visible') continue
-                const b = up.getBoundingClientRect()
-                if (a.left - reach < b.left - 0.5 || a.right + reach > b.right + 0.5 || a.top - reach < b.top - 0.5 || a.bottom + reach > b.bottom + 0.5)
-                  return 'cut by ' + up.className
-              }
-              return 'whole'
-            })()`,
-          ),
-          'whole',
-        )
+        assert.equal(await value(wide, ringOf(of)), 'whole')
       }
 
       // 9. Signed in elsewhere, the waiting run cancelled and the other let
@@ -8663,6 +8660,411 @@ export async function hold(ctx: Stage) {
       for (const page of pages) await page.close()
       await n27.close()
       await apple.close()
+    }
+  })
+
+  it('N28 a whole node row on Test devices opens the node’s editor by pointer, touch and keyboard, its ring whole; rows, counts, pills and the failed read move as they change', async () => {
+    const none = { platform: 'win32' as const }
+    const n28 = await cluster(path.join(root, 'n28'), {
+      coWorker: true,
+      engine: { binary: fakeEngineBinary(path.join(root, 'n28-bin')) },
+      workers: [
+        { name: 'granite', monitor: none },
+        { name: 'quarry', setup: false, monitor: none },
+      ],
+    })
+    const master = n28.master.master!
+    const pages: Browser[] = []
+    const log: string[] = []
+    let letGo = (): void => undefined
+    try {
+      setFakeBrowsers(path.join(n28.root, 'granite-daemon'), {
+        probe: {
+          state: 'ok',
+          source: 'chrome',
+          browser: 'Chrome/131.0.6778.86',
+          gpu: true,
+          videoDecode: true,
+          hevc: true,
+          checkedAt: new Date().toISOString(),
+        },
+        supported: ['generic', 'gpu', 'videoDecode', 'hevc'],
+        counts: { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 },
+        offered: 0,
+      })
+      const granite = n28.fingerprint('granite')
+      await n28.until(
+        () =>
+          master.nodeDevices.browsersView(granite).probe != null &&
+          !master.nodeDevices.view(granite).pending,
+        30_000,
+        'granite’s browsers, and its configuration applied',
+      )
+      const p = clientParameters(
+        Buffer.from('n28-mona-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Mona Manager',
+        username: 'mona',
+        role: 'manager',
+        emails: ['mona@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.mona!, p),
+          clientParameters: p,
+        },
+      })
+      trust(n28.master)
+      const row = (name: string): string =>
+        `document.querySelector('.m-nodes__rows button[aria-label="Edit ${name}"]')`
+      const names =
+        "[...document.querySelectorAll('.m-nodes__rows button')].map((e) => e.ariaLabel.slice(5)).join()"
+      const box = (of: string): string => `(${of})?.getBoundingClientRect()`
+      const height = (of: string): string => `(${box(of)}?.height ?? 0)`
+      const CARD = "document.querySelector('.m-card[aria-label=Nodes]')"
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const listed = async (page: Browser): Promise<void> => {
+        await holds(
+          page,
+          "document.querySelectorAll('.m-nodes__rows button').length === 3",
+          'three rows',
+        )
+        await pause()
+      }
+      const signedIn = async (name: string, size: string): Promise<Browser> => {
+        const page = await browser(name, n28.master, size)
+        pages.push(page)
+        await masterSignIn(page, 'mona', PASSWORDS.mona!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/test-devices?tab=nodes')
+        await listed(page)
+        return page
+      }
+      /** The editor of `name` is open and still. */
+      const editing = async (page: Browser, name: string): Promise<void> => {
+        await holds(
+          page,
+          `document.querySelector('dialog[open]')?.textContent.includes('${name}’s test devices') && document.querySelector('dialog .m-resize[data-resizing]') == null`,
+          `${name}’s editor`,
+        )
+        await pause()
+      }
+      const close = async (page: Browser): Promise<void> => {
+        await press(page, 'Close', 'dialog footer')
+        await holds(page, "document.querySelector('dialog') == null", 'closed')
+      }
+      /** The middle of a row's empty space: over the row itself, right of all it says. */
+      const empty = async (
+        page: Browser,
+        name: string,
+      ): Promise<{ x: number; y: number }> => {
+        const at = JSON.parse(
+          await value(
+            page,
+            `(() => { const row = ${row(name)}; const a = row.getBoundingClientRect(); const walk = document.createTreeWalker(row.querySelector('.m-list__main'), NodeFilter.SHOW_TEXT); let right = 0; while (walk.nextNode()) { const range = document.createRange(); range.selectNodeContents(walk.currentNode); right = Math.max(right, range.getBoundingClientRect().right) } const x = Math.round((right + row.querySelector('.m-chev').getBoundingClientRect().left) / 2); const y = Math.round(a.top + a.height / 2); return JSON.stringify({ x, y, room: x - right, over: document.elementFromPoint(x, y).closest('button') === row }) })()`,
+          ),
+        ) as { x: number; y: number; room: number; over: boolean }
+        assert(at.over && at.room > 20, `${name}’s empty space`)
+        return { x: at.x, y: at.y }
+      }
+      const eases = (
+        title: string,
+        frames: N14Frame[],
+        ...keys: string[]
+      ): void => {
+        const moves = keys.map((key) => {
+          const m = n14MovesSmoothly(frames, key)
+          return `${key}: ${m.from} → ${m.to}, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)}`
+        })
+        log.push(...frameLog(title, frames, moves))
+      }
+
+      // 1. The row under the pointer is lit, across its whole width.
+      const wide = await signedIn('mason-n28', '1440x900')
+      const own = master.nodeDevices.view(n28.master.identity.fingerprint).node
+        .name
+      assert.equal(await value(wide, names), `${own},granite,quarry`)
+      const back = (name: string): string =>
+        `getComputedStyle(${row(name)}).backgroundColor`
+      const idle = await value(wide, back('granite'))
+      await wide.command('hoverOn', {
+        css: 'button[aria-label="Edit granite"]',
+      })
+      await pause(400)
+      const lit = await value(wide, back('granite'))
+      assert.notEqual(lit, idle, 'the hovered row is lit')
+      assert.equal(await value(wide, back('quarry')), idle)
+      assert.equal(
+        await value(
+          wide,
+          `(() => { const [a, b] = [${box(row('granite'))}, ${box(CARD)}]; return a.width >= b.width - 2.5 && getComputedStyle(${row('granite')}).cursor === 'pointer' })()`,
+        ),
+        'true',
+        'the row fills the card',
+      )
+
+      // 2. A press on its empty space opens the editor; Close gives focus back.
+      await wide.command('tapOnPoint', await empty(wide, 'granite'))
+      await editing(wide, 'granite')
+      await close(wide)
+      assert.equal(
+        await value(wide, `document.activeElement === ${row('granite')}`),
+        'true',
+        'focus is on the row',
+      )
+
+      // 3. By keyboard: every row's ring is whole; Enter and Space open it.
+      await wide.script(`${row(own)}.focus()`)
+      for (const [name, key] of [
+        ['granite', 'Enter'],
+        ['quarry', 'Space'],
+      ] as const) {
+        await wide.command('pressKey', { key: 'Tab' })
+        await pause(300)
+        assert.equal(await value(wide, ringOf(row(name))), 'whole', name)
+        await wide.shot(`n28-ring-${name}.png`)
+        await wide.command('pressKey', { key })
+        await editing(wide, name)
+        await close(wide)
+        assert.equal(
+          await value(wide, `document.activeElement === ${row(name)}`),
+          'true',
+          `focus is on ${name} after ${key}`,
+        )
+      }
+
+      // 4. Filmed: the tab loads, each row going from Loading… to its line.
+      const holdReads = async (body: string): Promise<void> =>
+        void (await wide.script(
+          `window.masonText ??= Response.prototype.text; Response.prototype.text = async function () { const text = await window.masonText.call(this); const at = new URL(this.url).pathname; ${body}; return text }`,
+        ))
+      const tab = async (label: string): Promise<void> =>
+        void (await wide.script(
+          `[...document.querySelectorAll('nav[aria-label="Test devices"] a')].find((e) => e.textContent === '${label}').click()`,
+        ))
+      await tab('Devices')
+      await holds(wide, `${CARD} == null`, 'the Devices tab')
+      await wide.command('startRecording', 'n28-rows')
+      await holdReads(
+        'if (/^.api.v2.nodes.[^/]+.devices$/.test(at)) await new Promise((done) => setTimeout(done, 700))',
+      )
+      const item = (at: number): string =>
+        `document.querySelectorAll('.m-nodes__rows > li')[${at}]`
+      const loaded = await paintedFrames(
+        wide,
+        'The tab loads',
+        {
+          loading: `document.querySelector('.m-nodes__rows .m-testdevices__line:not([data-ghost])')?.textContent === 'Loading…' ? 1 : 0`,
+          own: height(item(0)),
+          granite: height(item(1)),
+          quarry: height(item(2)),
+          line: `${row('granite')} == null ? 0 : 100 * getComputedStyle(${row('granite')}).opacity`,
+        },
+        6_000,
+        async () => {
+          await tab('Nodes')
+        },
+        "document.querySelectorAll('.m-nodes__rows button').length === 3",
+      )
+      const first = loaded.findIndex((frame) => frame.loading === 1)
+      assert(first >= 0, 'Loading… first')
+      eases('The tab loads', loaded.slice(first), 'own', 'granite', 'quarry')
+      assert(
+        loaded.some((frame) => frame.line! > 0 && frame.line! < 100),
+        'the line fades in',
+      )
+      await holdReads('')
+
+      // 5. A press, a change saved and Close: the row waits for its node,
+      // then says it is applied, and nothing in it moves.
+      const link = master.registry.link(granite)!
+      const request = link.request.bind(link)
+      const gate = new Promise<void>((resolve) => {
+        letGo = resolve
+      })
+      link.request = async (
+        ...args: Parameters<typeof request>
+      ): ReturnType<typeof request> => {
+        if (args[0] === 'testDevices.config') await gate
+        return await request(...args)
+      }
+      await wide.command('tapOnPoint', await empty(wide, 'granite'))
+      await editing(wide, 'granite')
+      await wide.tap('dialog button[aria-label="More browsers"]')
+      await press(wide, 'Save', 'dialog footer')
+      await wide.visible('Saved granite')
+      const PILLS = `${row('granite')}.querySelector('.m-row:not([data-ghost])')`
+      const COUNT = `[...${row('granite')}.querySelectorAll('.m-list__main > .m-secondary .m-arrive:not([data-ghost])')][2]`
+      const still = {
+        row: height(row('granite')),
+        below: `${box(row('quarry'))}.top`,
+      }
+      const closed = await paintedFrames(
+        wide,
+        'Close with a change waiting',
+        {
+          ...still,
+          waiting: `${PILLS}.textContent.includes('Waiting for granite') ? 1 : 0`,
+          pills: `100 * getComputedStyle(${PILLS}).opacity`,
+          one: `${COUNT}.textContent === '1' ? 1 : 0`,
+          count: `100 * getComputedStyle(${COUNT}).opacity`,
+        },
+        6_000,
+        async () => await close(wide),
+        `${PILLS}.textContent.includes('Waiting for granite') && ${COUNT}.textContent === '1'`,
+      )
+      const applied = await paintedFrames(
+        wide,
+        'The change applied',
+        {
+          ...still,
+          applied: `${PILLS}.textContent.includes('Applied') ? 1 : 0`,
+          pills: `100 * getComputedStyle(${PILLS}).opacity`,
+        },
+        6_000,
+        async () => letGo(),
+        `${PILLS}.textContent.includes('Applied')`,
+      )
+      for (const [frames, key, turned] of [
+        [closed, 'pills', 'waiting'],
+        [closed, 'count', 'one'],
+        [applied, 'pills', 'applied'],
+      ] as const)
+        assert(
+          frames.some((f) => f[turned] === 1 && f[key]! > 0 && f[key]! < 100),
+          `the ${key} fade to ${turned}`,
+        )
+      for (const frames of [closed, applied])
+        for (const key of Object.keys(still))
+          assert.equal(
+            new Set(frames.map((frame) => frame[key])).size,
+            1,
+            `${key} does not move`,
+          )
+      log.push(
+        ...frameLog('Close with a change waiting', closed, []),
+        ...frameLog('The change applied', applied, []),
+      )
+
+      // 6. A node paired while an editor is open grows its row in on Close,
+      // and one removed collapses it; the others keep theirs.
+      const basalt = `${row('basalt')}?.closest('li')`
+      await wide.script(`window.masonRow = ${row('granite')}`)
+      const reads = { basalt: height(basalt), card: height(CARD) }
+      await wide.command('tapOnPoint', await empty(wide, 'granite'))
+      await editing(wide, 'granite')
+      await n28.startWorker({ name: 'basalt', setup: false, monitor: none })
+      eases(
+        'A paired node’s row',
+        await paintedFrames(
+          wide,
+          'A paired node',
+          reads,
+          6_000,
+          async () => await close(wide),
+          `${row('basalt')} != null`,
+        ),
+        'basalt',
+        'card',
+      )
+      assert.equal(await value(wide, names), `${own},granite,quarry,basalt`)
+      await wide.command('tapOnPoint', await empty(wide, 'granite'))
+      await editing(wide, 'granite')
+      master.registry.remove(n28.fingerprint('basalt'))
+      eases(
+        'A removed node’s row',
+        await paintedFrames(
+          wide,
+          'A removed node',
+          reads,
+          6_000,
+          async () => await close(wide),
+          `${row('basalt')} == null`,
+        ),
+        'basalt',
+        'card',
+      )
+      assert.equal(
+        await value(wide, `window.masonRow === ${row('granite')}`),
+        'true',
+        'granite’s row is the same element',
+      )
+
+      // 7. The nodes' read fails: the list gives way to the failure.
+      await tab('Devices')
+      await holds(wide, `${CARD} == null`, 'the Devices tab')
+      await holdReads(
+        "if (at === '/api/v2/nodes') { await new Promise((done) => setTimeout(done, 1200)); throw new Error('The disk is full') }",
+      )
+      const SWAP = `${CARD}?.querySelector('.m-swap:not([data-ghost])')`
+      const failed = await paintedFrames(
+        wide,
+        'The nodes’ read fails',
+        {
+          list: `${SWAP}?.querySelector('.m-nodes__rows button') != null ? 1 : 0`,
+          failure: `${SWAP}?.querySelector('.m-empty') != null ? 1 : 0`,
+          opacity: `${SWAP} == null ? 0 : 100 * getComputedStyle(${SWAP}).opacity`,
+          card: height(CARD),
+        },
+        6_000,
+        async () => await tab('Nodes'),
+        `${CARD}?.textContent.includes('The nodes did not load') && ${CARD}.textContent.includes('The disk is full')`,
+      )
+      const gone = failed.findIndex((frame) => frame.failure === 1)
+      assert(gone > 0 && failed[gone - 1]!.list === 1, 'the list first')
+      assert(
+        failed.slice(gone).some((f) => f.opacity! > 0 && f.opacity! < 100),
+        'the failure fades in',
+      )
+      eases('The nodes’ read fails', failed.slice(gone - 1), 'card')
+      await pause()
+      await wide.command('stopRecording')
+      keepRecording('n28-rows', 'node-rows-motion.mp4')
+      await wide.shot('n28-failed.png')
+
+      // 8. On a phone a tap on the row opens it.
+      const phone = await signedIn('mason-n28-390', '390x844')
+      await phone.tap('button[aria-label="Edit quarry"]')
+      await editing(phone, 'quarry')
+      await close(phone)
+
+      // 9. Both themes, and text at twice its size: nothing scrolls sideways,
+      // and the chevron stays beside the row's text.
+      await wide.open('/test-devices?tab=nodes')
+      await listed(wide)
+      for (const [page, name] of [
+        [wide, '1440'],
+        [phone, '390'],
+      ] as const) {
+        for (const look of ['light', 'dark']) {
+          await page.script(
+            `document.documentElement.dataset.theme = '${look}'`,
+          )
+          await page.command('hoverOn', {
+            css: 'button[aria-label="Edit granite"]',
+          })
+          assert.equal(await value(page, fits), 'true', `${name}, ${look}`)
+          await page.shot(`n28-${name}-${look}.png`)
+        }
+        await page.script("document.documentElement.style.fontSize = '200%'")
+        await pause()
+        await page.shot(`n28-${name}-200.png`)
+        assert.equal(await value(page, fits), 'true', `${name} at 200%`)
+        assert.equal(
+          await value(
+            page,
+            `[...document.querySelectorAll('.m-nodes__rows button')].every((row) => { const a = row.getBoundingClientRect(); const main = row.querySelector('.m-list__main').getBoundingClientRect(); const chev = row.querySelector('.m-chev').getBoundingClientRect(); return row.scrollWidth <= row.clientWidth && chev.left >= main.right && chev.right <= a.right && [...row.querySelectorAll('.m-arrive, .m-status, strong')].every((e) => e.getBoundingClientRect().right <= main.right + 0.5) })`,
+          ),
+          'true',
+          `whole, ${name} at 200%`,
+        )
+        await page.script("document.documentElement.style.fontSize = ''")
+      }
+    } finally {
+      letGo()
+      writeFileSync(path.join(root, 'n28-rows-frames.log'), log.join('\n'))
+      for (const page of pages) await page.close()
+      await n28.close()
     }
   })
 
@@ -9705,7 +10107,9 @@ export async function page(ctx: Stage) {
         const t0 = performance.now()
         const state = { list: [], done: false, phase: 'save' }
         window.masonClose = state
-        const lines = () => [...document.querySelectorAll('li.m-list__row')].filter((li) => li.querySelector(':scope > .m-testdevices__resize'))
+        const lines = () => [...document.querySelectorAll('.m-nodes__rows > li')]
+        // Without the old text that fades out over a new one.
+        const said = (e) => { const copy = e?.cloneNode(true); copy?.querySelectorAll('[data-ghost]').forEach((ghost) => ghost.remove()); return copy?.textContent ?? '' }
         const frame = (source) => {
           const dialog = document.querySelector('dialog')
           const sheet = dialog?.querySelector('.m-largesheet')
@@ -9714,7 +10118,7 @@ export async function page(ctx: Stage) {
             t: Math.round(performance.now() - t0),
             source,
             phase: state.phase,
-            lines: lines().map((li) => { const r = li.getBoundingClientRect(); return { top: Math.round(r.top * 10) / 10, height: Math.round(r.height * 10) / 10, loading: li.textContent.includes('Loading…'), text: li.querySelector('.m-list__main > .m-secondary')?.textContent ?? '' } }),
+            lines: lines().map((li) => { const r = li.getBoundingClientRect(); return { top: Math.round(r.top * 10) / 10, height: Math.round(r.height * 10) / 10, loading: li.textContent.includes('Loading…'), text: said(li.querySelector('.m-list__main > .m-secondary')) } }),
             dialog: dialog != null,
             popover: dialog?.matches(':popover-open') ?? false,
             modal: dialog?.matches(':modal') ?? false,
