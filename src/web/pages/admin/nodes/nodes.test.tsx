@@ -603,9 +603,20 @@ describe('How busy each node is', () => {
       grown.compareDocumentPosition(bern) & Node.DOCUMENT_POSITION_FOLLOWING,
       'above the cards',
     )
+    const told = within(grown).getByRole('alert')
+    assert(told.contains(reason), 'it is told')
+    const retry = within(grown).getByRole('button', { name: 'Retry' })
+    retry.focus()
+    const failed = reads(app)
+    await until(() => reads(app) > failed + 1, 'failed the same way, twice')
+    assert(reason.isConnected, 'the same reason is not drawn again')
     app.node.set(PATHS.nodes, { status: 403, body: { error: 'Refused' } })
     const refused = 'The nodes could not be read: Refused'
     await until(() => screen.queryByText(refused) != null, 'the new reason')
+    assert(!reason.isConnected, 'another reason is drawn anew, to cross-fade')
+    assert(swaps(screen.getByText(refused)))
+    assert.equal(within(grown).getAllByRole('alert').length, 1, 'told once')
+    assert(document.activeElement === retry, 'Retry stays, and keeps focus')
     const asked = reads(app)
     await wait(200)
     assert.equal(reads(app), asked, 'a refusal ends the polling')
