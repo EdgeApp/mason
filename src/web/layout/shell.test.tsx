@@ -11,6 +11,7 @@ import {
   nodeInfo,
   renderApp,
   sessionFor,
+  setClock,
   shellReplies,
   until,
   where,
@@ -446,69 +447,80 @@ describe('Banners from the node’s status', () => {
   })
 
   it('stacks the master unreachable banner first, then the backup reminder, collapsing test endpoints into +1 more', async () => {
-    const app = renderApp({
-      node: nodeInfo('host'),
-      path: '/projects',
-      replies: shellReplies('developer', 'host', {
-        '/api/v2/status': {
-          node: 'host',
-          link: {
-            online: false,
-            lastContact: Date.now() - 14 * 60_000,
-            maintenance: false,
-          },
-          banners: [
-            { kind: 'testEndpoints', text: 'Test endpoints are on.' },
-            {
-              kind: 'backup',
-              text: 'This master is not backed up',
-              href: '/backups',
+    // Noon: 14 minutes ago is the same day.
+    const restoreClock = setClock(new Date(2026, 11, 7, 12, 0))
+    try {
+      const app = renderApp({
+        node: nodeInfo('host'),
+        path: '/projects',
+        replies: shellReplies('developer', 'host', {
+          '/api/v2/status': {
+            node: 'host',
+            link: {
+              online: false,
+              lastContact: Date.now() - 14 * 60_000,
+              maintenance: false,
             },
-            { kind: 'offline', text: 'You are seeing the last synced builds.' },
-          ],
-        },
-      }),
-    })
-    await page('Projects & apps')
-    await until(
-      () => document.querySelector('.m-banners') != null,
-      'the banners',
-    )
-    const titles = (): string[] =>
-      texts(document.querySelectorAll('.m-banner__title'))
-    assert.deepEqual(titles(), [
-      'The master is unreachable Read-only',
-      'This master is not backed up',
-    ])
-    const offline = document.querySelector<HTMLElement>(
-      '.m-banner[role="status"]',
-    )!
-    assert.match(
-      offline.textContent!,
-      /You are seeing the last synced builds\. Runs, approvals and account changes need the master\./,
-    )
-    assert.match(
-      offline.querySelector('.m-banner__meta')!.textContent!,
-      /^Last reached Today \d{4} .+ · 14m ago$/,
-    )
-    assert.equal(
-      screen.getByRole('link', { name: 'Open Backups' }).getAttribute('href'),
-      '/backups',
-    )
-    await act(async () =>
-      screen.getByRole('button', { name: '+1 more notice' }).click(),
-    )
-    assert.deepEqual(titles().slice(2), ['Test endpoints are on.'])
-    const before = app.node.requests.filter(
-      (r) => r === 'GET /api/v2/status',
-    ).length
-    await act(async () => screen.getByRole('button', { name: 'Retry' }).click())
-    await until(
-      () =>
-        app.node.requests.filter((r) => r === 'GET /api/v2/status').length >
-        before,
-      'the retry',
-    )
+            banners: [
+              { kind: 'testEndpoints', text: 'Test endpoints are on.' },
+              {
+                kind: 'backup',
+                text: 'This master is not backed up',
+                href: '/backups',
+              },
+              {
+                kind: 'offline',
+                text: 'You are seeing the last synced builds.',
+              },
+            ],
+          },
+        }),
+      })
+      await page('Projects & apps')
+      await until(
+        () => document.querySelector('.m-banners') != null,
+        'the banners',
+      )
+      const titles = (): string[] =>
+        texts(document.querySelectorAll('.m-banner__title'))
+      assert.deepEqual(titles(), [
+        'The master is unreachable Read-only',
+        'This master is not backed up',
+      ])
+      const offline = document.querySelector<HTMLElement>(
+        '.m-banner[role="status"]',
+      )!
+      assert.match(
+        offline.textContent!,
+        /You are seeing the last synced builds\. Runs, approvals and account changes need the master\./,
+      )
+      assert.match(
+        offline.querySelector('.m-banner__meta')!.textContent!,
+        /^Last reached Today \d{4} .+ · 14m ago$/,
+      )
+      assert.equal(
+        screen.getByRole('link', { name: 'Open Backups' }).getAttribute('href'),
+        '/backups',
+      )
+      await act(async () =>
+        screen.getByRole('button', { name: '+1 more notice' }).click(),
+      )
+      assert.deepEqual(titles().slice(2), ['Test endpoints are on.'])
+      const before = app.node.requests.filter(
+        (r) => r === 'GET /api/v2/status',
+      ).length
+      await act(async () =>
+        screen.getByRole('button', { name: 'Retry' }).click(),
+      )
+      await until(
+        () =>
+          app.node.requests.filter((r) => r === 'GET /api/v2/status').length >
+          before,
+        'the retry',
+      )
+    } finally {
+      restoreClock()
+    }
   })
 
   it('draws the offline banner without a last contact, and the backup link to Backups by default', async () => {
