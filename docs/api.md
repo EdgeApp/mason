@@ -1411,6 +1411,10 @@ is absent while the node is offline, until its first reading, once the
 latest is over 5 minutes old, and on a node whose Mason does not send it. A
 node that cannot read its figures says why in its log.
 
+`GET /api/v2/nodes?brief=1` answers the same nodes without `reconcile` and
+`inventory.system`, whose log and package list can be long; the Nodes page
+reads it every 30 seconds. Any other `brief` is a 400.
+
 `checklist` lists manual steps that block the node; `reconcile` (the
 progress of its software) and `update` appear when there is something to
 report.

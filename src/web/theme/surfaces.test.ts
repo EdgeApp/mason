@@ -1070,14 +1070,12 @@ describe('The Devices tab’s table and cards', () => {
       )
   })
 
-  it('eases the width of a VM’s value only where something follows it, and of its state', () => {
-    assert.equal(
-      value(
-        '[data-vm] .m-resize--width:last-child:not(.m-testdevices__state)',
-        'transition',
-      ),
-      'none',
-    )
+  it('eases the width of a VM’s or a node’s value only where something follows it, and of its state', () => {
+    for (const last of [
+      '[data-vm] .m-resize--width:last-child:not(.m-testdevices__state)',
+      '.m-nodes__monitor .m-resize--width:last-child',
+    ])
+      assert.equal(value(last, 'transition'), 'none', last)
     assert.match(value('.m-resize--width', 'transition') ?? '', /^width /)
   })
 

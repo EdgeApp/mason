@@ -6,9 +6,9 @@
 // host's making, reconciling and removal `hosts.change` (administrators);
 // cloud nodes and the host's storage `settings.change`. Every card loads,
 // fails and empties on its own, and whatever changes its height eases, as
-// the cards below it move with it. Pools are on the Cloud page.
+// the cards below it move with it. The nodes are read again every 30 seconds,
+// for how busy each is. Pools are on the Cloud page.
 import { useState, type JSX } from 'react'
-import { NODES_PATH } from '../../../../shared/api/admin.js'
 import {
   asConditionerViews,
   CONDITIONERS_PATH,
@@ -26,10 +26,12 @@ import {
   CLOUD_HOSTS_PATH,
   CLOUD_NODES_PATH,
   HOST_SETTINGS_PATH,
+  NODE_CARDS_PATH,
   NODE_TYPES_PATH,
   type NodeCard,
 } from '../../../../shared/api/nodes.js'
 import type { Permission } from '../../../../shared/permissions.js'
+import { usePolled } from '../../../hooks/usePolled.js'
 import { useResource } from '../../../hooks/useResource.js'
 import { Page } from '../../../layout/Page.js'
 import { useShell } from '../../../layout/ShellContext.js'
@@ -43,6 +45,9 @@ import { EditNodeSheet, NodeList, PairNodeSheet } from './nodeCards.js'
 import { NodeTypesCard } from './nodeTypes.js'
 import type { Allowed } from './parts.js'
 
+/** How long after each answer the nodes are read again: a node reads itself every 2 minutes. */
+export const nodesPoll = { ms: 30_000 }
+
 /** `/nodes`, the master only. */
 export function NodesPage(): JSX.Element {
   const { session } = useShell()
@@ -54,7 +59,8 @@ export function NodesPage(): JSX.Element {
     hosts: may('hosts.change'),
     settings: may('settings.change'),
   }
-  const nodes = useResource(NODES_PATH, asNodeCards, {
+  const nodes = usePolled(NODE_CARDS_PATH, asNodeCards, {
+    everyMs: nodesPoll.ms,
     invalidatedBy: ['status'],
   })
   const conditioners = useResource(CONDITIONERS_PATH, asConditionerViews)

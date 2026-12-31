@@ -86,14 +86,20 @@ export function runningStage(
   )?.name
 }
 
-/** `GET /api/v2/nodes`: each node's record and details, with what it is doing. */
-export function nodeViews(master: Master): NodeView[] {
+/**
+ * `GET /api/v2/nodes`: each node's record and details, with what it is doing;
+ * `brief` leaves out its software's log and package list, which can be long.
+ */
+export function nodeViews(
+  master: Master,
+  options: { brief?: boolean } = {},
+): NodeView[] {
   return master.registry.list().map((node) => {
     const stage = runningStage(master, node.fingerprint)
     return {
       ...node,
       checklist: [],
-      ...master.nodeDetails(node.fingerprint),
+      ...master.nodeDetails(node.fingerprint, options),
       status: workerStatus(master, node),
       ...(stage == null ? {} : { stage }),
       sharedDevices: master.nodeDevices.sharedCount(node.fingerprint),
