@@ -6541,8 +6541,8 @@ The script is deleted then; only its SHA-256 (`initSha256`) stays. Rows are
 never deleted, so an id is never reused. Each create and destroy is in the
 audit log (`testMachine.create`, `testMachine.destroy`, with the caller, or
 `reaper ttl`, `reaper idle`, `reaper hours`, `reaper stuck`, `reaper orphan`,
-`master create-failed` or `master unready`), and each replacement
-(`testMachine.replace`, by `master replace`).
+`reaper holder`, `master create-failed` or `master unready`), and each
+replacement (`testMachine.replace`, by `master replace`).
 
 ### The monitor
 
@@ -6655,6 +6655,10 @@ The reaper also destroys orphans: droplets tagged `mason-tm-<master>` that no li
 that name a live machine which has a different droplet (a second one made by
 a create whose answer was lost), in the accounts machines were made in, once
 two listings a tick apart both show them.
+
+A machine made under a holder session (section 23), which it answers as
+`holder`, is destroyed with reason `holder gone` once the session ends,
+whatever is left of its TTL, and after a snapshot or restore of it in progress; its address pair is released with it.
 
 **`GET /api/v2/test-machines/spend?by=key|label|project&month=YYYY-MM&limit=<n>`**
 (`testMachines.lease`; default `by=key` and this month, UTC) answers what
@@ -8174,3 +8178,148 @@ ready
 ```
 
 All of them run over HTTPS only; a control socket is exit 2.
+
+## 23. Holder sessions
+
+One API key often serves many agents. A holder session is one of them: the
+client mints an id, beats the master while it runs, and names the id in the
+`X-Mason-Holder` header of its requests. When the client ends the session,
+or its beats stop, the master ends the device leases taken under it on
+every node and destroys the test machines made under it. Whatever the same
+key holds under another session, or under none, is left alone.
+
+An id is `hs_` and 26 lowercase letters or digits. A malformed
+`X-Mason-Holder` on any `/api/v2` route is 400 with `code` `USAGE`, on the
+master and on a host, so a broken one never drops its scope unseen. The
+routes below are the master's, and a host forwards them. They need
+`testDevices.lease` or `testMachines.lease`, and a session belongs to the
+caller that first beat it.
+
+**`POST /api/v2/holders/:id/heartbeat`** starts the session, or keeps it
+alive. The body is optional: `{ "label": "<name>" }` names the session for
+people, and a beat without one keeps the name. Beat every `intervalSec`
+(60) seconds.
+
+```sh
+HOLDER=hs_0123456789abcdefghijklmnop
+curl -sS -X POST -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' -d '{"label":"nightly e2e"}' \
+  "$MASON/api/v2/holders/$HOLDER/heartbeat"
+```
+
+```ts
+import type { HolderAnswer } from "@mason/api";
+
+export const answer: HolderAnswer = {
+  holder: {
+    id: "hs_0123456789abcdefghijklmnop",
+    sub: "key:3f2a9c1d",
+    label: "nightly e2e",
+    startedAt: 1764633600000,
+    lastSeenAt: 1764633660000,
+    intervalSec: 60,
+    missedLimit: 2,
+  },
+};
+```
+
+**When it ends.** A session with no beat for more than `missedLimit`
+intervals and a quarter of one (135 seconds) is ended by the next pass of the
+master's holder reaper, with `endedVia` `missed`. The quarter is for the beat
+after a lost one, which is sent as the second interval ends and may be slow.
+The reaper runs every 30 seconds and waits for no machine's teardown. A master
+that has just started, whose computer slept, or whose clock was changed gives
+every session those 135 seconds again from then, as it could hear no beat. An
+ended session never lives again: a beat or a `DELETE` on it is 410 with
+`code` `HOLDER_ENDED`. Mint a new id.
+
+**`DELETE /api/v2/holders/:id`** ends the caller's session at once
+(`endedVia` `end`) and waits up to 5 seconds for the nodes:
+
+```ts
+import type { HolderEndAnswer } from "@mason/api";
+
+export const answer: HolderEndAnswer = {
+  holder: {
+    id: "hs_0123456789abcdefghijklmnop",
+    sub: "key:3f2a9c1d",
+    startedAt: 1764633600000,
+    lastSeenAt: 1764633660000,
+    endedAt: 1764633670000,
+    endedVia: "end",
+    intervalSec: 60,
+    missedLimit: 2,
+  },
+  ended: {
+    leases: ["lease-9f2c"],
+    machines: ["tm-abcdefghij"],
+    ending: ["bench-2"],
+    unreached: ["bench-3"],
+  },
+};
+```
+
+- `leases` are the leases the nodes ended, and `machines` the test machines
+  now `destroying`. One whose snapshot is being taken, or that is being
+  restored, is not among them: it is destroyed once that is over.
+- `ending` names the nodes still at work when the answer was sent.
+- `unreached` names the nodes that did not do all of it: disconnected, failed,
+  on a Mason too old to know the call, or with a lease that did not end (those
+  that did are among `leases`). The master asks each again once it can, for a
+  little over 7 days, the longest a lease can last.
+
+**`GET /api/v2/holders`** lists the caller's live sessions, newest
+first. `?ended=1` lists ended ones instead, last ended first, a page at a
+time: `limit` is 1 to 100 (default 50), and `nextCursor`, present when
+more remain, is the next page's `cursor`. `?all=1` lists every caller's and
+needs `testDevices.manage`. **`GET /api/v2/holders/:id`** answers one, the
+caller's own or, with `testDevices.manage`, anyone's. A session is kept for
+30 days after it is reaped.
+
+**Device leases.** `POST /api/v2/test-devices/leases` with
+`X-Mason-Holder` takes the lease under that session. Once the session has
+ended the answer is 410 `HOLDER_ENDED`, in the engine's shape: nothing
+would end a later lease. The master checks each request, and each later
+try of a browser lease that waits; every node it reached when it ended the
+session refuses too, on whatever address the request came in. Mint a new
+id and lease again.
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "HOLDER_ENDED",
+    "message": "holder session hs_0123456789abcdefghijklmnop has ended, so nothing can be leased or made under it: start a new one (mason session start, or connect again when the session is a JavaScript client's own)",
+    "details": { "holderId": "hs_0123456789abcdefghijklmnop" }
+  }
+}
+```
+
+Reading, renewing and releasing work as before under an ended session, and
+a reservation belongs to no session. A lease under an id its key never beat
+is granted, since the id can be another master's, but only its window ends
+it: beat first.
+
+**Test machines.** `POST /api/v2/test-machines` with `X-Mason-Holder` makes
+the machine under that session, through the master or a host. Once the
+session has ended the answer is 410, `{"error": "holder session <id> has
+ended, …", "code": "HOLDER_ENDED"}`, with a device lease's message: mint a
+new id. A session that was never beaten, is another caller's or has missed
+its beats is 409 `holder session <id> is not live at this master for this key`:
+beat first, then create.
+
+| Status | When                                                              |
+| ------ | ----------------------------------------------------------------- |
+| 400    | A malformed id (`code` `USAGE`), or a bad `label`, query or cursor |
+| 403    | Another caller's session, or a key that may lease nothing         |
+| 404    | No such session, on `GET` and `DELETE`                            |
+| 409    | A new test machine under a session that is not live for this key  |
+| 410    | The session has ended (`code` `HOLDER_ENDED`): on a beat, a `DELETE`, a device lease or a new test machine |
+
+Each end is one audit row: `holder.end` by the caller, or `holder.reap` by
+`reaper holder`, whose target is the id and `leases=<n> machines=<n>
+nodesOwed=<n>`. Beats are not audited, and sessions are not backed up: a
+restored master starts with none.
+
+`MASON_TEST_HOLDER_INTERVAL_MS`, read only by a master started with
+`--test-endpoints`, sets the interval: whole seconds in milliseconds, 1000 or more.

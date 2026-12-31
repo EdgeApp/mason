@@ -4072,6 +4072,32 @@ describe('Restores of split and whole-file backups', function () {
     )
   })
 
+  it('U13.26h a backup from before holder sessions restores in both layouts, and migrates', async () => {
+    for (const layout of LAYOUTS) {
+      const rig = new Rig()
+      // Schema 63, a master's from just before migration 64.
+      rig.db.exec(`DROP TABLE holders; DROP TABLE holder_unreached;
+        DROP INDEX test_machines_holder;
+        ALTER TABLE test_machines DROP COLUMN holder;
+        UPDATE meta SET value='63' WHERE key='master_schema';`)
+      rig.email('sixty-three')
+      await rig.write(layout, NOON, 'latest')
+      rig.branch.commit()
+      const [, email] = await rig.restoredEmail()
+      assert.equal(email, 'sixty-three', layout)
+      const { database } = rig.start()
+      const value = (sql: string): unknown =>
+        Object.values(database.db.prepare(sql).get()!)[0]
+      assert.equal(
+        value("SELECT value FROM meta WHERE key='master_schema'"),
+        String(MASTER_SCHEMA),
+      )
+      assert.equal(value('SELECT COUNT(*) FROM holders'), 0, layout)
+      assert.equal(value('SELECT COUNT(*) FROM holder_unreached'), 0, layout)
+      assert.equal(value('SELECT COUNT(holder) FROM test_machines'), 0, layout)
+    }
+  })
+
   it('U13.26f a host that followed the old master is sent a snapshot it accepts, then only changes', async () => {
     for (const layout of LAYOUTS) {
       const rig = new Rig()

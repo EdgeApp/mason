@@ -22,6 +22,7 @@ import {
   type MachineSpec,
   type ProviderMachine,
 } from '../cloud/digitalocean.js'
+import { HolderSessions } from '../holders.js'
 import { localOperator } from '../roles.js'
 import { cpuClassOf, type Resolved } from './catalog.js'
 import {
@@ -3929,6 +3930,144 @@ async function copied(r: Rig, id: string, state: string): Promise<void> {
     () => `${JSON.stringify(transfers(r, id))}; ${r.relay.logs.join('; ')}`,
   )
 }
+
+describe('The end of the holder session a machine was made under', function () {
+  this.timeout(60_000)
+  const id = (letter: string): string => `hs_${letter.repeat(26)}`
+
+  /** A machine under a live session, and what ends the session. */
+  async function held(
+    r: Rig,
+    letter: string,
+  ): Promise<{ machine: string; end: () => Promise<string[]> }> {
+    const holder = id(letter)
+    const holders = holdersOf(r)
+    holders.heartbeat(r.lease.actor, holder, {})
+    const made = await machine(r)
+    r.relay.database.db
+      .prepare('UPDATE test_machines SET holder=? WHERE id=?')
+      .run(holder, made)
+    return {
+      machine: made,
+      end: async () =>
+        (await holders.end(r.lease.actor, holder)).ended.machines,
+    }
+  }
+  const made = new Map<Rig, HolderSessions>()
+  const holdersOf = (r: Rig): HolderSessions => {
+    const known = made.get(r)
+    if (known != null) return known
+    const holders = new HolderSessions({
+      database: r.relay.database,
+      machines: r.relay.machines,
+      nodes: {
+        holderNodes: (): string[] => [],
+        holderNodeName: (node): string => node,
+        holderReachable: (): boolean => false,
+        holderBusy: (): string[] => [],
+        endHolderLeases: async (): Promise<[]> => await Promise.resolve([]),
+      },
+      log: (line): void => {
+        r.relay.logs.push(line)
+      },
+    })
+    made.set(r, holders)
+    return holders
+  }
+  afterEach(() => {
+    for (const holders of made.values()) holders.stop()
+    made.clear()
+  })
+  const reason = (r: Rig, machineId: string): string | null =>
+    r.relay.machines.row(machineId)!.reason
+
+  for (const mode of ['live', 'stop'] as const)
+    it(`waits for a ${mode} snapshot of it: the snapshot is kept, then the machine goes`, async () => {
+      const r = rig()
+      const a = await held(r, 'a')
+      r.cloud.holdActions.add('snapshot')
+      const taken = await r.snapshots.take(r.lease.actor, a.machine, { mode })
+      // Its client asks and leaves at once, as a script does.
+      assert.deepEqual(await a.end(), [])
+      await r.relay.until(
+        () => row(r, taken.id).action_id != null,
+        'the action',
+      )
+      const during = mode === 'live' ? 'ready' : 'snapshotting'
+      await holdersOf(r).tick(r.clock.now())
+      assert.equal(machineState(r, a.machine), during)
+      r.cloud.release(row(r, taken.id).action_id!)
+      await settled(r, taken.id, 'available')
+      await r.relay.until(
+        () => machineState(r, a.machine) === 'ready',
+        'the machine to be let go',
+      )
+      await holdersOf(r).tick(r.clock.now())
+      assert.equal(machineState(r, a.machine), 'destroying')
+      assert.equal(reason(r, a.machine), 'holder gone')
+      assert.equal(row(r, taken.id).state, 'available')
+    })
+
+  it('waits for a restore of it, and destroys its other machines at once', async () => {
+    const r = rig()
+    const a = await held(r, 'a')
+    const other = await held(r, 'a')
+    await snapshotOf(r, a.machine, 'one')
+    r.cloud.holdActions.add('restore')
+    r.snapshots.restore(r.lease.actor, a.machine, { snapshot: 'one' })
+    assert.deepEqual(await a.end(), [other.machine])
+    await r.relay.until(
+      () => restoreOf(r, a.machine)?.action_id != null,
+      'the action',
+    )
+    await holdersOf(r).tick(r.clock.now())
+    assert.equal(machineState(r, a.machine), 'restoring')
+    r.cloud.release(restoreOf(r, a.machine)!.action_id!)
+    await restored(r, a.machine, 'done')
+    await holdersOf(r).tick(r.clock.now())
+    assert.equal(machineState(r, a.machine), 'destroying')
+  })
+
+  it('tears down a machine whose teardown failed, or whose master stopped before it began, at a later pass', async () => {
+    const r = rig()
+    const failed = await held(r, 'a')
+    const stopped = await held(r, 'b')
+    // The rig knows no do-test account, so this one's teardown fails.
+    assert.deepEqual(await failed.end(), [failed.machine])
+    // The master stops between the commit and the teardown.
+    const machines = r.relay.machines
+    const tearDown = machines.tearDown.bind(machines)
+    machines.tearDown = (): void => undefined
+    assert.deepEqual(await stopped.end(), [stopped.machine])
+    machines.tearDown = tearDown
+    assert.equal(machineState(r, stopped.machine), 'destroying')
+    await r.relay.until(
+      () => r.relay.logs.some((line) => line.includes('is gone; destroy')),
+      'the failed teardown',
+    )
+    r.relay.database.db.exec(
+      "UPDATE test_machines SET provider='fixture', account=NULL",
+    )
+    const reaper = new Reaper({ now: r.clock.now })
+    for (const source of machines.reapSources()) reaper.register(source)
+    await reaper.tick()
+    for (const { machine: gone } of [failed, stopped]) {
+      assert.equal(machineState(r, gone), 'destroyed')
+      assert.equal(reason(r, gone), 'holder gone')
+    }
+  })
+
+  it('leaves a live session’s machine, one of a session this master does not know, and one of none', async () => {
+    const r = rig()
+    const live = await held(r, 'a')
+    const unknown = await held(r, 'b')
+    r.relay.database.db.prepare('DELETE FROM holders WHERE id=?').run(id('b'))
+    const none = await machine(r)
+    await holdersOf(r).tick(r.clock.now())
+    for (const kept of [live.machine, unknown.machine, none])
+      assert.equal(machineState(r, kept), 'ready')
+  })
+})
 
 describe('Copying a snapshot to another region: transfer', function () {
   this.timeout(60_000)

@@ -213,6 +213,8 @@ export interface MachineRow {
   pool: string | null
   /** Which droplet of the machine this is: 1, one more each replacement. */
   attempt: number
+  /** The holder session (`hs_…`) it was made under, if any. */
+  holder: string | null
   created_at: number
   ready_at: number | null
   expires_at: number
@@ -246,6 +248,7 @@ const VIEW_COLUMNS = [
   'from_snapshot',
   'pool',
   'attempt',
+  'holder',
   'created_at',
   'ready_at',
   'expires_at',
@@ -721,6 +724,13 @@ export function machineId(): string {
 const sha256 = (text: string): string =>
   createHash('sha256').update(text).digest('hex')
 
+/** The live machines of reaped holder sessions that no snapshot or restore holds: a read of the live ones by state. */
+export const END_HOLDER_MACHINES = `UPDATE test_machines SET state='destroying', reason='holder gone'
+  WHERE state IN ('creating','initializing','ready','init-failed') AND holder IS NOT NULL
+    AND EXISTS (SELECT 1 FROM holders WHERE id=test_machines.holder AND reaped_at IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM test_snapshots WHERE machine=test_machines.id AND state='creating')
+  RETURNING id, holder`
+
 export interface TestMachinesOptions {
   database: MasterDatabase
   providers: MachineProviders
@@ -760,6 +770,8 @@ export interface TestMachinesOptions {
   addresses?: () => MachineAddresses | undefined
   /** VM hosts' public addresses, which a `publicIp` machine on a VM host leases. */
   hostAddresses?: () => HostAddresses | undefined
+  /** Refuses a holder session that is not live and the actor's: 410 once it has ended, else 409. */
+  holderLive?: (actor: Actor, holder: string) => void
 }
 
 /** A test machine as a lease's holder. */
@@ -986,6 +998,7 @@ export class TestMachines extends EventEmitter {
       ...monitored?.(row),
       // Answered once the machine was replaced, so a first attempt's answer is unchanged.
       ...(row.attempt > 1 ? { attempt: row.attempt } : {}),
+      ...(row.holder == null ? {} : { holder: row.holder }),
     }
   }
 
@@ -1146,12 +1159,19 @@ export class TestMachines extends EventEmitter {
    * connection and the init script run in the background. A create that
    * loses its pool's last place, or its host's room, to another looks
    * again, over the offers it has, without that pool; one whose pool stops
-   * serving test machines meanwhile starts over.
+   * serving test machines meanwhile starts over. Under a holder session,
+   * which must be live now and at the insert, the machine is destroyed when
+   * the session ends.
    */
-  async create(actor: Actor, input: unknown): Promise<TestMachine> {
+  async create(
+    actor: Actor,
+    input: unknown,
+    holder?: string,
+  ): Promise<TestMachine> {
+    if (holder != null) this.options.holderLive?.(actor, holder)
     for (let tries = 1; ; tries++)
       try {
-        return await this.createOnce(actor, input)
+        return await this.createOnce(actor, input, holder)
       } catch (error) {
         if (!(error instanceof PoolGone)) throw error
         if (tries === 3)
@@ -1162,7 +1182,11 @@ export class TestMachines extends EventEmitter {
   }
 
   /** `create`, but for a pool that stops serving meanwhile: that is `PoolGone`. */
-  private async createOnce(actor: Actor, input: unknown): Promise<TestMachine> {
+  private async createOnce(
+    actor: Actor,
+    input: unknown,
+    holder: string | undefined,
+  ): Promise<TestMachine> {
     const setting = this.options.setting()
     const request = machineRequest(
       input,
@@ -1264,6 +1288,7 @@ export class TestMachines extends EventEmitter {
           resolved,
           snapshot,
           pairAccept == null ? undefined : addresses,
+          holder,
         )
       } catch (error) {
         reservation?.release()
@@ -1323,6 +1348,7 @@ export class TestMachines extends EventEmitter {
     resolved: Resolved,
     snapshot: string | undefined,
     addresses: MachineAddresses | undefined,
+    holder: string | undefined,
   ): TestMachine {
     let id = machineId()
     while (this.row(id) != null) id = machineId()
@@ -1372,10 +1398,12 @@ export class TestMachines extends EventEmitter {
         if (limit != null) throw new PoolTaken(offer.pool, limit)
         if (!this.hostHolds(resolved)) throw new PoolTaken(offer.pool, 'host')
       }
+      // A session that ended since the request came was already reaped.
+      if (holder != null) this.options.holderLive?.(actor, holder)
       this.db
         .prepare(
-          `INSERT INTO test_machines(id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,reach_token_hash,state,init_script,init_sha256,created_at,expires_at,from_snapshot,pool)
-           VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'creating',?,?,?,?,?,?)`,
+          `INSERT INTO test_machines(id,owner,creator_account,project,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,reach_token_hash,state,init_script,init_sha256,created_at,expires_at,from_snapshot,pool,holder)
+           VALUES(?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'creating',?,?,?,?,?,?,?)`,
         )
         .run(
           id,
@@ -1410,6 +1438,7 @@ export class TestMachines extends EventEmitter {
           now + request.ttlMinutes * 60_000,
           snapshot ?? null,
           offer.pool ?? null,
+          holder ?? null,
         )
       this.options.database.audit(actor, 'testMachine.create', id)
       if (addresses != null) addresses.hold(id, request, provider, offer, actor)
@@ -2329,6 +2358,14 @@ export class TestMachines extends EventEmitter {
       .run(reason ?? null, id)
     if (Number(started.changes) > 0) {
       this.options.database.audit(actor, 'testMachine.destroy', id)
+      this.tearDown([id])
+    }
+    return this.view(this.row(id)!)
+  }
+
+  /** Starts the teardown of machines just marked `destroying`. */
+  tearDown(ids: string[]): void {
+    for (const id of ids) {
       const teardown = this.teardown(id)
       this.destroys.set(id, teardown)
       this.track(teardown)
@@ -2339,7 +2376,30 @@ export class TestMachines extends EventEmitter {
       }
       void teardown.then(forget, forget)
     }
-    return this.view(this.row(id)!)
+  }
+
+  /**
+   * Marks the machines of every reaped holder session `destroying`, in the
+   * caller's transaction, and answers them by session. The caller starts
+   * their `tearDown` once that has committed; the teardown source does when
+   * the master stopped first. A machine held by a snapshot or a restore is
+   * left for a later call. Each frees its address pair as any destroy does.
+   */
+  endHolderMachines(): Map<string, string[]> {
+    const rows = this.db.prepare(END_HOLDER_MACHINES).all() as Array<{
+      id: string
+      holder: string
+    }>
+    const found = new Map<string, string[]>()
+    for (const { id, holder } of rows) {
+      this.options.database.audit(
+        masterActor('reaper holder'),
+        'testMachine.destroy',
+        id,
+      )
+      found.set(holder, [...(found.get(holder) ?? []), id])
+    }
+    return found
   }
 
   /**

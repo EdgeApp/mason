@@ -25,6 +25,7 @@ import type {
 } from '../shared/api/testDevices.js'
 import {
   fakeAdminRequests,
+  fakeEndedHolders,
   fakeEndedLeases,
   fakeEngineBinary,
   fakeEngineStarts,
@@ -49,6 +50,7 @@ import {
   seedConfig,
   signWdaTargets,
   RELAY_SECRET,
+  type HolderLeasesEnded,
   TestDevicesNode,
   type RelayEndpoint,
   wdaBuildArguments,
@@ -1016,6 +1018,231 @@ describe("A node's device configuration", function () {
     assert.deepEqual(fakeEndedLeases(h.home), ['lease-a'])
   })
 
+  it('ends only the leases its own hub holds for the caller under the holder sessions named', async () => {
+    const [a, b, other] = ['a', 'b', 'c'].map((c) => `hs_${c.repeat(26)}`)
+    const mine = { device: 'w-1@${name}', holder: 'key:7' }
+    const h = await harness('holders', {
+      before: ({ home }) =>
+        setFakeAdminListing(home, {
+          leases: [
+            { ...mine, id: 'lease-a', holderId: a },
+            { ...mine, id: 'lease-b@${name}', holderId: b },
+            { ...mine, id: 'lease-other', holderId: other },
+            { ...mine, id: 'lease-key', holder: 'key:8', holderId: a },
+            { ...mine, id: 'lease-plain' },
+            { ...mine, id: 'lease-far@peer', holderId: a },
+            { ...mine, holderId: a },
+          ],
+        }),
+    })
+    const call = h.node.methods().requests!['testDevices.endHolderLeases']!
+    const answer = (await call(
+      { sub: 'key:7', holderIds: [a, b] },
+      undefined as never,
+    )) as HolderLeasesEnded
+    assert.deepEqual(answer.ended.sort(), [
+      'lease-a',
+      `lease-b@${h.engine.name}`,
+    ])
+    assert.deepEqual(answer.holders, { [a!]: 1, [b!]: 1 })
+    assert.deepEqual([answer.owed, answer.failed], [[], []])
+    assert.deepEqual(fakeEndedLeases(h.home).sort(), answer.ended)
+    // The engine refuses the sessions before it is asked what they hold.
+    assert.deepEqual(fakeEndedHolders(h.home), [
+      { holder: 'key:7', holderIds: [a, b] },
+    ])
+    assert.deepEqual(
+      fakeAdminRequests(h.home)
+        .map((request) => request.url)
+        .filter((url) => /^\/v1\/(leases\?|holders\/)/.test(url)),
+      ['/v1/holders/ended', '/v1/leases?scope=local'],
+    )
+  })
+
+  /** A node over a stubbed engine: its leases, and how each `DELETE` is answered. */
+  const stubbed = (
+    leases: Array<string | { id: string; holderId: string }>,
+    end: (id: string) => Promise<{ status: number; body: string }>,
+    status = 200,
+    state = 'running',
+    told = 200,
+    home = root('td-holders-home-'),
+  ): TestDevicesNode => {
+    const holderId = `hs_${'a'.repeat(26)}`
+    const engine = {
+      name: 'w',
+      home,
+      status: (): { state: string } => ({ state }),
+      admin: async (
+        method: string,
+        url: string,
+      ): Promise<{ status: number; body: string }> =>
+        method === 'DELETE'
+          ? await end(url.slice('/v1/leases/'.length))
+          : method === 'POST'
+            ? { status: told, body: '{}' }
+            : {
+                status,
+                body: JSON.stringify({
+                  leases: leases.map((lease) => ({
+                    holder: 'key:7',
+                    ...(typeof lease === 'string'
+                      ? { id: lease, holderId }
+                      : lease),
+                  })),
+                }),
+              },
+    }
+    return new TestDevicesNode({
+      dir: root('td-holders-'),
+      engine: () => engine as unknown as EngineSupervisor,
+      report: (): boolean => false,
+      log: (): undefined => undefined,
+    })
+  }
+
+  it('ends a session’s leases side by side, at most 8 at a time', async () => {
+    const ids = Array.from({ length: 10 }, (_, n) => `lease-${n}`)
+    let out = 0
+    let most = 0
+    const node = stubbed(ids, async () => {
+      most = Math.max(most, ++out)
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      out--
+      return { status: 200, body: '{}' }
+    })
+    const started = Date.now()
+    const { ended } = await node.endHolderLeases('key:7', [
+      `hs_${'a'.repeat(26)}`,
+    ])
+    assert(Date.now() - started < 5000)
+    assert.deepEqual(ended.sort(), ids)
+    assert.equal(most, 8)
+  })
+
+  it('counts a lease already gone as ended, answers what ended beside what did not, and fails when the listing did not come', async () => {
+    const holders = [`hs_${'a'.repeat(26)}`]
+    const other = `hs_${'b'.repeat(26)}`
+    const gone = JSON.stringify({ error: { code: 'LEASE_EXPIRED' } })
+    assert.deepEqual(
+      await stubbed(
+        ['l-1'],
+        async () => await Promise.resolve({ status: 409, body: gone }),
+      ).endHolderLeases('key:7', holders),
+      { ended: [], holders: {}, owed: [], failed: [] },
+    )
+    // One session's leases, and another's that all end.
+    const some = await stubbed(
+      ['l-1', 'l-2', 'l-3', { id: 'm-1', holderId: other }],
+      async (id) => {
+        if (id === 'l-1') throw new Error('no answer')
+        return await Promise.resolve({
+          status: id === 'l-2' ? 500 : 200,
+          body: '{}',
+        })
+      },
+    ).endHolderLeases('key:7', [...holders, other])
+    assert.deepEqual(some.ended.sort(), ['l-3', 'm-1'])
+    assert.deepEqual(some.holders, { [holders[0]!]: 1, [other]: 1 })
+    assert.deepEqual(some.owed, holders)
+    assert.deepEqual(some.failed.sort(), [
+      'l-1 (no answer)',
+      'l-2 (status 500)',
+    ])
+    await assert.rejects(
+      stubbed(
+        [],
+        async () => await Promise.reject(new Error()),
+        503,
+      ).endHolderLeases('key:7', holders),
+      /did not list its leases \(status 503\)/,
+    )
+    // The engine did not take the sessions: their leases end all the same,
+    // and the master asks again.
+    assert.deepEqual(
+      await stubbed(
+        ['l-1'],
+        async () => await Promise.resolve({ status: 200, body: '{}' }),
+        200,
+        'running',
+        500,
+      ).endHolderLeases('key:7', [...holders, other]),
+      {
+        ended: ['l-1'],
+        holders: { [holders[0]!]: 1 },
+        owed: [...holders, other],
+        failed: ['the sessions themselves (status 500)'],
+      },
+    )
+    // One that is starting may not have restored its leases yet, and one
+    // that failed or restarts is to come back with them.
+    for (const state of ['starting', 'restarting', 'failed', 'stopped'])
+      await assert.rejects(
+        stubbed(
+          [],
+          async () => await Promise.reject(new Error()),
+          200,
+          state,
+        ).endHolderLeases('key:7', holders),
+        /The engine is not running/,
+        state,
+      )
+  })
+
+  it('a node with no engine binary has no leases, but for those its last engine left on file', async () => {
+    const [a, b, c] = ['a', 'b', 'c'].map((x) => `hs_${x.repeat(26)}`)
+    const home = root('td-holders-missing-')
+    const ask = async (): Promise<HolderLeasesEnded> =>
+      await stubbed(
+        ['l-1'],
+        async () => await Promise.reject(new Error('asked')),
+        200,
+        'missing',
+        200,
+        home,
+      ).endHolderLeases('key:7', [a!, b!, c!])
+    const none = { ended: [], holders: {}, owed: [], failed: [] }
+    assert.deepEqual(await ask(), none)
+    // Engines installed again restore the leases that have not expired.
+    const lease = {
+      holder: 'key:7',
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    }
+    mkdirSync(path.join(home, 'hub'))
+    const journal = (leases: unknown[]): void =>
+      writeFileSync(
+        path.join(home, 'hub', 'leases.json'),
+        JSON.stringify({ version: 2, leases }),
+      )
+    const others = [
+      {
+        ...lease,
+        id: 'l-over',
+        holderId: b,
+        expiresAt: '2026-01-01T00:00:00Z',
+      },
+      { ...lease, id: 'l-key', holderId: c, holder: 'key:8' },
+      { ...lease, id: 'l-plain' },
+    ]
+    journal([
+      { ...lease, id: 'l-1', holderId: a },
+      { ...lease, id: 'l-2', holderId: a },
+      ...others,
+    ])
+    assert.deepEqual(await ask(), {
+      ...none,
+      owed: [a],
+      failed: ['l-1', 'l-2'].map(
+        (id) => `${id} (this node's engine is missing)`,
+      ),
+    })
+    journal(others)
+    assert.deepEqual(await ask(), none)
+    // A journal that cannot be read may hold some.
+    writeFileSync(path.join(home, 'hub', 'leases.json'), '{')
+    await assert.rejects(ask(), SyntaxError)
+  })
+
   it('a new adb path restarts the engine once with its directory first on PATH', async () => {
     const h = await harness('adb')
     const stub = path.join(h.dir, 'adb-stub')
@@ -1749,6 +1976,13 @@ describe("A node's device configuration", function () {
     })
     await assert.rejects(node.apply(config(1)), /runs no device engine/)
     await assert.rejects(node.endLeases(['x']), /runs no device engine/)
+    // It holds no lease, so a holder session's end has nothing to wait for.
+    assert.deepEqual(await node.endHolderLeases('key:1', []), {
+      ended: [],
+      holders: {},
+      owed: [],
+      failed: [],
+    })
     await assert.rejects(node.browserCheck(), /runs no device engine/)
     assert.equal(await node.ownDevices(), undefined)
     node.start()

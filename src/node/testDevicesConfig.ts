@@ -77,6 +77,11 @@ import {
 /** The engine admin route of the host's iPhone screen-capture permission. */
 export const CAPTURE_PERMISSION_PATH = '/v1/host/capture-permission'
 
+/** The most leases a holder session's end tears down at once on a node. */
+export const HOLDER_ENDS = 8
+/** How long one lease's end may take: its device's teardown runs first. */
+const HOLDER_END_TIMEOUT_MS = 240_000
+
 /** A physical iPhone or iPad: what needs the host's capture permission. */
 export const isPhysicalIos = (device: DiscoveredDevice): boolean =>
   device.platform === 'ios' && device.kind === 'device'
@@ -104,6 +109,30 @@ export function discoveredReport(
     ...(browsers == null ? {} : { browsers }),
   }
 }
+
+/** `testDevices.endHolderLeases`'s answer. */
+export interface HolderLeasesEnded {
+  /** The lease ids ended. */
+  ended: string[]
+  /** How many leases each session had that ended. */
+  holders: Record<string, number>
+  /** The sessions to ask for again. */
+  owed: string[]
+  /** What did not end, each with why. */
+  failed: string[]
+}
+
+/** What `leasesOnFile` reads of the engine's lease journal. */
+const asEngineJournal = asObject({
+  leases: asArray(
+    asObject({
+      id: asString,
+      holder: asOptional(asString),
+      holderId: asOptional(asString),
+      expiresAt: asOptional(asString),
+    }),
+  ),
+})
 
 /** One discovery listing: what a report sends, apart from the relay's `shapedOn`. */
 interface Listed {
@@ -478,6 +507,13 @@ export class TestDevicesNode {
           await this.endLeases(
             asObject({ devices: asArray(asString) })(params).devices,
           ),
+        'testDevices.endHolderLeases': async (params): Promise<unknown> => {
+          const { sub, holderIds } = asObject({
+            sub: asString,
+            holderIds: asArray(asString),
+          })(params)
+          return await this.endHolderLeases(sub, holderIds)
+        },
         'testDevices.seed': async () => await this.seedAnswer(),
         'testDevices.wdaBuild': async (params) => await this.wdaBuild(params),
         'testDevices.browserCheck': async () => await this.browserCheck(),
@@ -1621,6 +1657,124 @@ export class TestDevicesNode {
       if (done.status >= 200 && done.status < 300) ended.push(lease.id)
     }
     return { ended }
+  }
+
+  /**
+   * `testDevices.endHolderLeases`: has this node's engine refuse any later
+   * lease under the holder sessions named, then ends every lease its own hub
+   * holds for the caller under one, at most `HOLDER_ENDS` at a time, each
+   * once its teardown is done. Answers the lease ids ended, how many each
+   * session had, and the sessions the master is to ask for again (`owed`),
+   * with why (`failed`): those with a lease that did not end, and all of them
+   * when the engine did not take them. Fails when it learned nothing of the
+   * leases. A node with no engine has none, and one whose engine binary is
+   * missing has those its last engine left on file (`leasesOnFile`).
+   */
+  async endHolderLeases(
+    sub: string,
+    holderIds: string[],
+  ): Promise<HolderLeasesEnded> {
+    const engine = this.options.engine()
+    if (engine == null) return { ended: [], holders: {}, owed: [], failed: [] }
+    const { state } = engine.status()
+    if (state === 'missing') return this.leasesOnFile(engine, sub, holderIds)
+    // Before READY it may not have restored every lease: the master asks again.
+    if (state !== 'running') throw new Error('The engine is not running')
+    const failed: string[] = []
+    const owed = new Set<string>()
+    // Before the listing, so a lease granted meanwhile is in it or refused.
+    // When it fails, the leases there are now still end.
+    const told = await engine.admin('POST', '/v1/holders/ended', {
+      body: { holder: sub, holderIds },
+    })
+    if (told.status !== 200) {
+      failed.push(`the sessions themselves (status ${told.status})`)
+      for (const id of holderIds) owed.add(id)
+    }
+    // The hub's own table: another hub's leases are ended by its node.
+    const answer = await engine.admin('GET', '/v1/leases?scope=local')
+    if (answer.status !== 200)
+      throw new Error(
+        `The engine did not list its leases (status ${answer.status})`,
+      )
+    const wanted = new Set(holderIds)
+    const listing = asObject({
+      leases: asOptional(
+        asArray(
+          asObject({
+            id: asOptional(asString),
+            holder: asOptional(asString),
+            holderId: asOptional(asString),
+          }),
+        ),
+      ),
+    })(JSON.parse(answer.body) as unknown)
+    const leases = (listing.leases ?? []).flatMap(({ id, holder, holderId }) =>
+      id != null &&
+      (!id.includes('@') || id.endsWith(`@${engine.name}`)) &&
+      holder === sub &&
+      holderId != null &&
+      wanted.has(holderId)
+        ? [{ id, holderId }]
+        : [],
+    )
+    const ended: string[] = []
+    const holders: Record<string, number> = {}
+    const queue = leases.values()
+    const work = async (): Promise<void> => {
+      // The workers share one iterator, so each lease is ended once.
+      for (const { id, holderId } of queue)
+        try {
+          const done = await engine.admin(
+            'DELETE',
+            `/v1/leases/${encodeURIComponent(id)}`,
+            { timeoutMs: HOLDER_END_TIMEOUT_MS },
+          )
+          if (done.status >= 200 && done.status < 300) {
+            ended.push(id)
+            holders[holderId] = (holders[holderId] ?? 0) + 1
+          } else if (!done.body.includes('"LEASE_EXPIRED"')) {
+            // Expired or released since the listing is ended too.
+            failed.push(`${id} (status ${done.status})`)
+            owed.add(holderId)
+          }
+        } catch (error) {
+          failed.push(`${id} (${(error as Error).message})`)
+          owed.add(holderId)
+        }
+    }
+    await Promise.all(Array.from({ length: HOLDER_ENDS }, work))
+    return { ended, holders, owed: [...owed], failed }
+  }
+
+  /**
+   * `endHolderLeases` on a node whose engine binary is missing. An engine
+   * installed again restores the leases in its journal (`LeasesPath` in
+   * engine/pkg/hubd/lease_state.go), so a session with an unexpired one there
+   * stays owed. Every other session has none here.
+   */
+  private leasesOnFile(
+    engine: EngineSupervisor,
+    sub: string,
+    holderIds: string[],
+  ): HolderLeasesEnded {
+    const none = { ended: [], holders: {}, owed: [], failed: [] }
+    const file = path.join(engine.home, 'hub', 'leases.json')
+    if (!existsSync(file)) return none
+    const left = asEngineJournal(
+      JSON.parse(readFileSync(file, 'utf8')),
+    ).leases.filter(
+      ({ holder, holderId, expiresAt }) =>
+        holder === sub &&
+        holderId != null &&
+        holderIds.includes(holderId) &&
+        Date.parse(expiresAt ?? '') > Date.now(),
+    )
+    return {
+      ...none,
+      owed: [...new Set(left.map(({ holderId }) => holderId!))],
+      failed: left.map(({ id }) => `${id} (this node's engine is missing)`),
+    }
   }
 
   /**

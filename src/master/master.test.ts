@@ -301,6 +301,33 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('migration 64 adds holder sessions, what nodes are owed and each machine’s holder, and replays over a database that has them', () => {
+    const db = new DatabaseSync(path.join(root, 'holders.sqlite'))
+    migrateMaster(db)
+    db.exec(`DROP TABLE holders; DROP TABLE holder_unreached;
+      DROP INDEX test_machines_holder;
+      ALTER TABLE test_machines DROP COLUMN holder;
+      UPDATE meta SET value='63' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 64)
+    db.exec(`INSERT INTO holders(id,sub,started_at,last_seen_at) VALUES('hs_1','key:1',0,1);
+      INSERT INTO holder_unreached VALUES('w1','hs_1',1);`)
+    assert.throws(
+      () => db.exec("UPDATE holders SET ended_via='other'"),
+      /CHECK constraint/,
+    )
+    assert.throws(
+      () => db.exec("INSERT INTO holder_unreached VALUES('w1','hs_1',2)"),
+      /UNIQUE/,
+    )
+    assert.equal(db.prepare('SELECT holder FROM test_machines').all().length, 0)
+    // Replaying from 63 keeps the tables and their rows.
+    db.exec("UPDATE meta SET value='63' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.equal(db.prepare('SELECT count(*) n FROM holders').get()?.n, 1)
+    db.close()
+  })
+
   it('migration 59 adds the browser pools’ probe records, one per pool, and replays over a database that has them', () => {
     const db = new DatabaseSync(path.join(root, 'probes.sqlite'))
     migrateMaster(db)
@@ -1420,11 +1447,12 @@ describe('Master database, setup and import', function () {
         .prepare('SELECT * FROM test_machines ORDER BY id')
         .all()
         .map((row) => {
-          // Columns later migrations add: no snapshot, no pool, the first attempt.
-          const { from_snapshot, pool, attempt, ...rest } = row as Json
+          // Columns later migrations add: no snapshot, no pool, the first attempt, no holder.
+          const { from_snapshot, pool, attempt, holder, ...rest } = row as Json
           assert.equal(from_snapshot, null)
           assert.equal(pool, null)
           assert.equal(attempt, 1)
+          assert.equal(holder, null)
           return rest
         }),
       before.machines.map((row) => ({ ...row })),
@@ -1474,6 +1502,7 @@ describe('Master database, setup and import', function () {
     assert.deepEqual(
       names('index').filter((name) => !name.startsWith('sqlite_autoindex')),
       [
+        'test_machines_holder',
         'test_machines_owner',
         'test_machines_pool',
         'test_machines_state',

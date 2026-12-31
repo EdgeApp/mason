@@ -170,8 +170,13 @@ const BOOKKEEPING = ['backup_parts', 'backup_runs']
  * browser that gets pop-ups puts itself back when its person signs in.
  */
 const REBUILT = ['change_log', 'masonfiles', 'push_subscriptions']
-/** Emptied by a restore: sessions and lockouts belong to the master that made them. */
-const CLEARED_ON_RESTORE = ['master_sessions', 'sign_in_failures']
+/** Emptied by a restore: sessions and lockouts belong to the master that made them, and so do holder sessions' beats. */
+const CLEARED_ON_RESTORE = [
+  'master_sessions',
+  'sign_in_failures',
+  'holders',
+  'holder_unreached',
+]
 /** Every settings area a running master registers. */
 const SETTINGS_AREAS = [
   'apple',
@@ -680,6 +685,15 @@ describe('Backup coverage of the 1.x master schema', function () {
       db.prepare(
         "INSERT INTO sign_in_failures(key,failures,first_at) VALUES('ann',1,?)",
       ).run(clock)
+      // Ended and reaped: a live one would be reaped by the running master's
+      // sweep, whose audit row is a change to back up.
+      db.prepare(
+        "INSERT INTO holders(id,sub,started_at,last_seen_at,ended_at,ended_via,reaped_at) VALUES(?,'key:k1',?,?,?,'end',?)",
+      ).run(`hs_${'c'.repeat(26)}`, clock, clock, clock, clock)
+      db.prepare("INSERT INTO holder_unreached VALUES('mldsa65:gone',?,?)").run(
+        `hs_${'d'.repeat(26)}`,
+        clock,
+      )
       await master.settings.set(localOperator, 'testMachines', {
         regions: ['nyc3'],
         maxTtlMinutes: 600,
@@ -1757,8 +1771,8 @@ describe('Backup coverage of the 1.x master schema', function () {
       const db = master.database.db
       // Written by hand, as the fixture's: no account, so no reaper listing.
       db.prepare(
-        `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,reason,init_sha256,init_exit,created_at,expires_at,destroyed_at)
-         VALUES('tm-aaaaaaaaaa','key:k1','backup','["ci"]','{}','ubuntu','24.04','x64','fixture',NULL,'fixture','vm',2,4,20,0,'{}','inbound','ssh-ed25519 AAAA','k','destroyed','ttl',?,3,?,?,?)`,
+        `INSERT INTO test_machines(id,owner,purpose,labels,request,os,version,arch,provider,account,region,size,cores,memory_gb,disk_gb,price_hourly,capabilities,reach,host_key,machine_key,state,reason,init_sha256,init_exit,created_at,expires_at,destroyed_at,holder)
+         VALUES('tm-aaaaaaaaaa','key:k1','backup','["ci"]','{}','ubuntu','24.04','x64','fixture',NULL,'fixture','vm',2,4,20,0,'{}','inbound','ssh-ed25519 AAAA','k','destroyed','ttl',?,3,?,?,?,'hs_cccccccccccccccccccccccccc')`,
       ).run(
         'a'.repeat(64),
         clock - 7_200_000,
@@ -1784,6 +1798,14 @@ describe('Backup coverage of the 1.x master schema', function () {
           assert.deepEqual(rowsOf(restored.db, table), rowsOf(db, table), table)
           assert(rowsOf(restored.db, table).length > 0, table)
         }
+        assert.equal(
+          restored.db
+            .prepare(
+              "SELECT holder FROM test_machines WHERE id='tm-aaaaaaaaaa'",
+            )
+            .get()?.holder,
+          `hs_${'c'.repeat(26)}`,
+        )
       } finally {
         restored.db.close()
       }

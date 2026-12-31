@@ -10,6 +10,7 @@ import type { Actor } from '../master/roles.js'
 import type { Permission } from '../shared/permissions.js'
 import {
   HOLDER_HEADER,
+  holderEndedMessage,
   holderHeaderRefusal,
   isHolderId,
 } from '../shared/api/holders.js'
@@ -107,6 +108,13 @@ export interface TestDevicesOptions {
    * the worker's proxies pass none and stream every request.
    */
   leases?: LeaseHook
+  /**
+   * Whether the caller's holder session has ended: a lease asked for under
+   * one is 410 `HOLDER_ENDED`. The master's, which holds the sessions. The
+   * host's and the worker's proxies pass none: a node's engine refuses the
+   * sessions its master told it of.
+   */
+  holderEnded?: (actor: Actor, holderId: string) => boolean
 }
 
 /** The longest lease body the hook buffers; a longer one streams through. */
@@ -184,6 +192,10 @@ export function failure(
     ),
   }
 }
+
+/** A lease asked for under a holder session that has ended, as the engine refuses one. */
+const holderEndedRefusal = (holderId: string): TryAnswer =>
+  failure(410, 'HOLDER_ENDED', holderEndedMessage(holderId), { holderId })
 
 /** Writes a buffered answer, with extra headers; nothing once the response is gone. */
 export function sendAnswer(
@@ -293,6 +305,8 @@ const REFUSED = [
   /^audit(\/|$)/,
   // The engine's log limit is masond's to set, on the admin socket.
   /^logs\/limit$/,
+  // The holder sessions that ended are masond's to name, on the admin socket.
+  /^holders(\/|$)/,
 ]
 
 function notFound(res: express.Response): void {
@@ -614,6 +628,8 @@ async function leaseBody(
     bytes: Buffer
     engine: () => TestDevicesEngine | undefined
     now: () => number
+    /** The refusal of the caller's holder session, once it has ended. */
+    ended: () => TryAnswer | undefined
   },
 ): Promise<void> {
   const path = '/v1' + req.url
@@ -635,6 +651,9 @@ async function leaseBody(
   ): Promise<TryAnswer | undefined> => {
     const signal = first ? client.signal : undefined
     first = false
+    // A session can end while its lease waits.
+    const ended = context.ended()
+    if (ended != null) return ended
     return await forwardOnce(
       context.engine(),
       actor == null
@@ -744,7 +763,8 @@ const WAITS = /^leases\/waits\/[^/]+$/
  * reach the client as the engine writes them, and a client that leaves
  * ends the engine's request. With a lease hook (the master's), `POST
  * leases` is buffered instead (`leaseBody`), and `GET leases/waits/<id>`
- * reads the hook's wait.
+ * reads the hook's wait. With `holderEnded` (the master's), a lease under
+ * a session that has ended is 410 `HOLDER_ENDED`.
  */
 export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
   const now = options.now ?? Date.now
@@ -803,6 +823,17 @@ export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
       return
     }
     const caller = callerOf(req, clientAddress(req), actor, sub, holder.id)
+    const ended = (): TryAnswer | undefined =>
+      holder.id != null && options.holderEnded?.(actor, holder.id) === true
+        ? holderEndedRefusal(holder.id)
+        : undefined
+    if (req.method === 'POST' && target === 'leases') {
+      const gone = ended()
+      if (gone != null) {
+        sendAnswer(res, gone)
+        return
+      }
+    }
     if (hook == null || req.method !== 'POST' || target !== 'leases') {
       stream(req, res, { engine, key, caller, now })
       return
@@ -827,6 +858,7 @@ export function testDevicesRoutes(options: TestDevicesOptions): express.Router {
         bytes: Buffer.concat(chunks),
         engine: options.engine,
         now,
+        ended,
       }).catch(() => {
         if (!res.headersSent)
           res.status(500).json({ error: 'The lease could not be placed' })

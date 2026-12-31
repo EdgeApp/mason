@@ -356,6 +356,8 @@ export interface TestMachine {
    * replaced under the same id; absent on the first.
    */
   attempt?: number
+  /** The holder session (`hs_…`) it was made under: that session's end destroys it. */
+  holder?: string
 }
 
 /** A restore of a test machine in place, as the machine's answer carries it. */
@@ -502,6 +504,7 @@ export const asTestMachine = asObject<TestMachine>({
   idleSince: asOptional(asNumber),
   idleEndsAt: asOptional(asNumber),
   attempt: asOptional(asNumber),
+  holder: asOptional(asString),
 })
 
 export const asTestMachines = asArray(asTestMachine)

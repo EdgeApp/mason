@@ -1425,6 +1425,8 @@ describe('/api/v2/test-devices: the master’s lease hook', function () {
   let state: EngineStatus['state'] = 'running'
   let clock: FakeClock
   let pools: BrowserPools
+  /** The sessions the master has ended: `<caller> <id>`. */
+  const endedHolders = new Set<string>()
   const key = randomBytes(32)
   const engine: TestDevicesEngine = {
     name: 'unit',
@@ -1501,6 +1503,7 @@ describe('/api/v2/test-devices: the master’s lease hook', function () {
         },
         now: () => 1_764_540_000_000,
         leases: pools.hook(),
+        holderEnded: (who, id) => endedHolders.has(`${who.label} ${id}`),
       }),
     )
     server = app.listen(0, '127.0.0.1')
@@ -1628,6 +1631,73 @@ describe('/api/v2/test-devices: the master’s lease hook', function () {
     await tick(3)
     assert.equal((await waited).status, 200)
     assert.deepEqual(front.hids, [id, id, id])
+  })
+
+  it('a lease under a holder session that has ended is 410 HOLDER_ENDED, a waiting one at its next try', async () => {
+    actor = { role: 'developer', label: 'key:e' }
+    const id = 'hs_abcdefghijklmnop0123456789'
+    const send = async (
+      body?: string,
+      route = 'leases',
+      method = 'POST',
+      holder: string | undefined = id,
+    ): Promise<Response> =>
+      await fetch(`${base}${PREFIX}/${route}`, {
+        method,
+        headers: {
+          'content-type': 'application/json',
+          ...(holder === '' ? {} : { 'X-Mason-Holder': holder }),
+        },
+        ...(body == null ? {} : { body }),
+      })
+    const refused = async (reply: Response): Promise<void> => {
+      assert.equal(reply.status, 410)
+      assert.equal(reply.headers.get('x-maestro-error-code'), 'HOLDER_ENDED')
+      assert.deepEqual(await reply.json(), {
+        ok: false,
+        error: {
+          code: 'HOLDER_ENDED',
+          message: `holder session ${id} has ended, so nothing can be leased or made under it: start a new one (mason session start, or connect again when the session is a JavaScript client's own)`,
+          details: { holderId: id },
+        },
+      })
+    }
+    const waited = send('{"select":{"platform":"web","waitSec":60}}')
+    await waiting()
+    const tried = front.seen.length
+    endedHolders.add(`key:e ${id}`)
+    try {
+      clock.advance(5000)
+      await refused(await waited)
+      assert.equal(pools.waiters().length, 0)
+      for (const body of [
+        '{"device":"d"}',
+        '{"select":{"platform":"web"}}',
+        'not json',
+      ])
+        await refused(await send(body))
+      assert.equal(front.seen.length, tried)
+      // What it holds is still its own; a reservation belongs to no session.
+      for (const [route, method, body] of [
+        ['leases', 'GET'],
+        ['leases/l1', 'DELETE'],
+        ['leases/l1/renew', 'POST', '{}'],
+        ['reservations', 'POST', '{"device":"d"}'],
+      ] as const)
+        assert.notEqual((await send(body, route, method)).status, 410, route)
+      // No session, another one, and another caller are not refused.
+      for (const [holder, label] of [
+        ['', 'key:e'],
+        ['hs_zzzzzzzzzzzzzzzzzzzzzzzzzz', 'key:e'],
+        [id, 'key:f'],
+      ] as const) {
+        actor = { role: 'developer', label }
+        const reply = await send('{"device":"d"}', 'leases', 'POST', holder)
+        assert.notEqual(reply.status, 410, `${label} ${holder}`)
+      }
+    } finally {
+      endedHolders.clear()
+    }
   })
 
   it('forwards every other lease once and byte for byte, but for a waitSec it strips; reservations and a body over 1 MB stream through', async () => {
