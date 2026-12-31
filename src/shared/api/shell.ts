@@ -64,6 +64,8 @@ export interface StatusInfo {
    * absent once a pass has read the spend or failed to.
    */
   cloudBudgetPending?: true
+  /** Why the Apple ID for Xcode downloads needs a sign-in, which Projects & apps shows: for the master's administrators alone. */
+  appleNotice?: string
 }
 
 /** Something that needs the viewer: an approval, or a master notice. */
@@ -107,6 +109,7 @@ export const asStatusInfo = asObject<StatusInfo>({
   banners: asArray(asBanner),
   cloudBudget: asOptional(asValue(50, 80, 95, 100)),
   cloudBudgetPending: asOptional(asValue(true)),
+  appleNotice: asOptional(asString),
 })
 
 export const asNotificationItem = asObject<NotificationItem>({

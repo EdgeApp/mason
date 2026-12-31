@@ -13,6 +13,7 @@
 // apple.change signs the Apple ID in and sets signing up; keys.* create and
 // revoke API keys, a key's permissions narrowed to fewer than its role's.
 import { useState, type JSX } from 'react'
+import { useLocation } from 'react-router'
 import { asHostSetting, settingsPath } from '../../../../shared/api/settings.js'
 import type { Permission } from '../../../../shared/permissions.js'
 import { useResource } from '../../../hooks/useResource.js'
@@ -62,13 +63,23 @@ const RELATED: ReadonlyArray<{ to: string; label: string; icon: IconName }> = [
   { to: '/nodes', label: 'Nodes', icon: 'dns' },
 ]
 
-/** The index: a link per card; the one chosen last is current. */
+/**
+ * The index: a link per card; the one chosen last is current, at first the
+ * address's. Back to an address that names one keeps the browser's place,
+ * which may show another card, so then none is until one is chosen.
+ */
 function SectionIndex({
   sections,
 }: {
   sections: typeof SECTIONS
 }): JSX.Element {
-  const [current, setCurrent] = useState(sections[0]?.id)
+  const { hash } = useLocation()
+  const { startsAtHash } = useShell()
+  const [current, setCurrent] = useState(() => {
+    const named = sections.find((section) => `#${section.id}` === hash)
+    if (named == null) return sections[0]?.id
+    return startsAtHash() ? named.id : undefined
+  })
   return (
     <nav className="m-sections__index" aria-label="Settings sections">
       {sections.map((section) => (

@@ -49,6 +49,61 @@ export const opensPalette = (event: KeyboardEvent): boolean =>
   !event.isComposing &&
   event.key.toLowerCase() === 'k'
 
+/** What a viewer does to look elsewhere on the page. */
+const LOOKING = ['wheel', 'touchstart', 'pointerdown', 'keydown']
+
+/**
+ * Brings the element with this id to the top of the window, and keeps it
+ * there while the page grows above it, its cards still loading, until the
+ * viewer scrolls, by whatever means, presses or types. Answers what ends it
+ * sooner.
+ */
+function holdInView(id: string): () => void {
+  const page = document.getElementById('main')
+  /** How far the window is scrolled, where that leaves the element, and the page's height. */
+  const measure = (): { scroll: number; top: number; height: number } => ({
+    scroll: window.scrollY,
+    top: document.getElementById(id)?.getBoundingClientRect().top ?? Infinity,
+    height: page?.getBoundingClientRect().height ?? 0,
+  })
+  let left = measure()
+  const show = (): void => {
+    document
+      .getElementById(id)
+      ?.scrollIntoView?.({ block: 'start', behavior: 'instant' })
+    left = measure()
+  }
+  show()
+  // A scroll is the viewer's when it took the element from where it was left.
+  // `show`'s own does not, nor does the browser's as it keeps the page in
+  // place while something above grows; and while the page has a new height,
+  // `growing` is about to show the element again.
+  const onScroll = (): void => {
+    const { scroll, top, height } = measure()
+    if (
+      Math.abs(scroll - left.scroll) > 1 &&
+      !(Math.abs(top - left.top) <= 1) &&
+      height === left.height
+    )
+      end()
+  }
+  const growing =
+    typeof ResizeObserver === 'function' ? new ResizeObserver(show) : undefined
+  if (page != null) growing?.observe(page)
+  const end = (): void => {
+    growing?.disconnect()
+    for (const event of LOOKING) document.removeEventListener(event, end, true)
+    document.removeEventListener('scroll', onScroll, true)
+  }
+  for (const event of LOOKING)
+    document.addEventListener(event, end, { capture: true, passive: true })
+  document.addEventListener('scroll', onScroll, {
+    capture: true,
+    passive: true,
+  })
+  return end
+}
+
 /** The page loading: the shell's shape, not a spinner. */
 function ShellLoading(): JSX.Element {
   return (
@@ -152,6 +207,8 @@ function SignedIn({ session }: { session: SessionInfo }): JSX.Element {
   const [meta, setMetaState] = useState<PageMeta>({ title: '' })
   const setMeta = useCallback((next: PageMeta) => setMetaState(next), [])
   const openPalette = useCallback(() => setPalette(true), [])
+  const atHash = useRef(false)
+  const startsAtHash = useCallback(() => atHash.current, [])
   const shell = useMemo<Shell>(
     () => ({
       session,
@@ -160,8 +217,9 @@ function SignedIn({ session }: { session: SessionInfo }): JSX.Element {
       nav,
       openPalette,
       setMeta,
+      startsAtHash,
     }),
-    [session, status, read.reload, nav, openPalette, setMeta],
+    [session, status, read.reload, nav, openPalette, setMeta, startsAtHash],
   )
 
   // ⌘K works from the commit that draws the shell: a passive effect may run
@@ -177,20 +235,33 @@ function SignedIn({ session }: { session: SessionInfo }): JSX.Element {
   }, [])
 
   // On every route change, focus moves to the page's h1, which announces
-  // it; a new page starts at its top, while Back keeps the browser's place.
+  // it; a new page starts at its top, or at the element the address's hash
+  // names, while Back keeps the browser's place. The page the app opens on
+  // starts at that element too, and takes no focus.
   // A change of the query alone (a filter, a platform switch) is the same
   // page: it keeps its place and its focus, unless the query chooses a new
   // view (viewKey: the wizard's steps).
   const location = useLocation()
   const navigation = useNavigationType()
   const view = viewKey(location.pathname, location.search)
-  const shown = useRef(view)
+  const shown = useRef<string | undefined>(undefined)
+  const letGo = useRef<(() => void) | undefined>(undefined)
+  const { hash } = location
+  // Known as the page first draws, before the effect below.
+  atHash.current = navigation === 'PUSH' || shown.current == null
   useEffect(() => {
     if (shown.current === view) return
+    const opening = shown.current == null
     shown.current = view
-    if (navigation === 'PUSH') window.scrollTo?.(0, 0)
+    letGo.current?.()
+    letGo.current = undefined
+    if (navigation === 'PUSH' && !opening) window.scrollTo?.(0, 0)
+    if (atHash.current && hash.length > 1)
+      letGo.current = holdInView(hash.slice(1))
+    if (opening) return
     document.getElementById(PAGE_TITLE_ID)?.focus({ preventScroll: true })
-  }, [view, navigation])
+  }, [view, navigation, hash])
+  useEffect(() => (): void => letGo.current?.(), [])
 
   if (status?.link?.maintenance === true) return <Maintenance />
   return (

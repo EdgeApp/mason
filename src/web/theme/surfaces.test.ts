@@ -532,6 +532,8 @@ const GAP_PARENTS = [
   '.m-howto > li > div',
   '.m-testdevices__card',
   '.m-testdevices__text',
+  '.m-stat',
+  '.m-runchips--stack',
 ]
 const GAP_IS = `:is(${GAP_PARENTS.join(', ')})`
 
@@ -1076,13 +1078,96 @@ describe('The Devices tab’s table and cards', () => {
       )
   })
 
-  it('eases the width of a VM’s or a node’s value only where something follows it, and of its state', () => {
+  it('fades a value of an app ID’s row or a run’s chip in only as it replaces another', () => {
+    const drawn =
+      ':is(.m-approw, .m-runchips) .m-resize:not([data-swapped]) > :is(.m-arrive, .m-swap)'
+    assert.equal(declared(drawn, 'animation'), 'none')
+    assert.match(value('.m-arrive', 'animation') ?? '', /^m-fade-in /)
+  })
+
+  it('eases the width of a VM’s or a node’s value, a stage’s time or a build’s age only where something follows it, and of a state', () => {
     for (const last of [
       '[data-vm] .m-resize--width:last-child:not(.m-testdevices__state)',
       '.m-nodes__monitor .m-resize--width:last-child',
+      '.m-queue__entry > .m-t-subhead > .m-resize--width:last-child',
+      '.m-builds__age > .m-resize--width:last-child',
     ])
       assert.equal(value(last, 'transition'), 'none', last)
     assert.match(value('.m-resize--width', 'transition') ?? '', /^width /)
+  })
+
+  it('wraps what is wider than its line at large text: a pill or a value, a banner’s title, a commit’s message and a form’s field', () => {
+    const inline = '.m-resize.m-resize--width'
+    assert.equal(value('.m-resize--width', 'max-width'), '100%')
+    assert.equal(value(`${inline} > *`, 'min-width'), '0')
+    assert.equal(value(`${inline} > *`, 'max-width'), undefined)
+    assert.equal(value(`${inline} > *`, 'flex-shrink'), undefined)
+    assert.equal(
+      value(`${inline}[data-resizing] > *`, 'max-width'),
+      'var(--m-room, none)',
+    )
+    assert.equal(value('.m-banner__title', 'overflow-wrap'), 'anywhere')
+    const chip = '.m-approw__platforms > .m-chip'
+    assert.equal(value(chip, 'white-space'), 'normal')
+    assert.equal(value(chip, 'overflow-wrap'), 'anywhere')
+    assert.equal(value('.m-commit', 'flex-wrap'), 'wrap')
+    assert.equal(value('.m-commit__msg', 'flex'), '1 1 5rem')
+    assert.equal(value('.m-callout', 'overflow-wrap'), 'anywhere')
+    // At large text alone: at normal text the rows line up with each other.
+    for (const [selector, width, property, wanted] of [
+      ['.m-settings__team > .m-list__main', '17.49rem', 'flex-basis', '8rem'],
+      ['.m-settings__team .m-btn', '17.49rem', 'flex-wrap', 'wrap'],
+      ['.m-callout', '11.99rem', 'flex-wrap', 'wrap'],
+      ['.m-approw', '11.99rem', 'grid-template-columns', 'minmax(0, 1fr)'],
+    ] as const) {
+      const narrow = rulesFor(
+        selector,
+        `@container main (max-width: ${width})`,
+      ).map((rule) => rule.declarations.get(property))
+      assert.deepEqual(narrow, [wanted], selector)
+      assert.notEqual(value(selector, property), wanted, selector)
+    }
+    assert.equal(
+      value('.m-settings__checkform .m-field', 'min-width'),
+      'min(14rem, 100%)',
+    )
+  })
+
+  it('keeps a header’s pill at its own height while its box eases to it', () => {
+    assert.equal(value('.m-project__hook', 'display'), 'flex')
+    assert.equal(value('.m-project__hook', 'align-items'), 'flex-start')
+  })
+
+  it('gives a header’s pill the line under the title on a phone, whatever its words, with the line’s gap inside its box', () => {
+    const PHONE = '@container main (max-width: 37.49rem)'
+    const group = '.m-card__header > .m-resize--group'
+    const pill = '.m-resize--group > .m-resize--width'
+    for (const [selector, property, wanted] of [
+      ['.m-card__header:has(> .m-resize--group)', 'row-gap', '0'],
+      [group, 'flex', '0 0 100%'],
+      [`${group} > :not(:empty)`, 'padding-top', 'var(--m-space-4)'],
+      // The pill it had fades where it was.
+      [`.m-card__header > ${pill} > [data-ghost]`, 'top', 'var(--m-space-4)'],
+    ] as const)
+      assert.deepEqual(
+        rulesFor(selector, PHONE)
+          .map((rule) => rule.declarations.get(property))
+          .filter((found) => found != null),
+        [wanted],
+        selector,
+      )
+    // Block-level, so that with no pill the line takes no room.
+    assert.equal(value(pill, 'display'), 'flex')
+  })
+
+  it('takes a gap of its own into a line that comes and goes below a row’s, so an empty one takes no room', () => {
+    assert.equal(value('.m-list__main', 'gap'), '2px')
+    assert.equal(value('.m-list__extra', 'margin-top'), '-2px')
+    assert.equal(value('.m-list__extra > :not(:empty)', 'padding-top'), '2px')
+    assert.equal(
+      value('.m-approw__platforms:not(:empty)', 'padding-top'),
+      'calc(var(--m-space-2) + 2px)',
+    )
   })
 
   it('keeps the preparation line’s space, and a card’s padding, gap and divider, inside their Reveals', () => {

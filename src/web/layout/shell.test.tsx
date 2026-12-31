@@ -20,6 +20,8 @@ import {
 import { FakePushBrowser, FakePushMaster, KEY } from '../test/push.js'
 import { overviewFixture, runsFixture } from '../test/projects.js'
 import { PUSH_STORE } from '../push/pushClient.js'
+import { settingsReplies } from '../test/settings.js'
+import { triggerResize } from '../test/setup.js'
 import { APPEARANCE_KEY } from '../theme/theme-boot.js'
 import { glyph } from '../ui/icons.js'
 import { opensPalette } from './AppShell.js'
@@ -338,6 +340,49 @@ describe('The live footer', () => {
       }),
     )
     await until(() => /Live/.test(foot()), 'Live again')
+  })
+
+  it('keeps the last status /live sent when the socket drops, until a later read answers', async () => {
+    const status = (text?: string): StatusInfo => ({
+      ...masterStatus,
+      banners: text == null ? [] : [{ kind: 'backup', text }],
+    })
+    const app = renderApp({
+      path: '/projects',
+      replies: shellReplies('admin', 'master', {
+        '/api/v2/status': status('As the page opened'),
+      }),
+    })
+    await page('Projects & apps')
+    const shows = (text: string): boolean =>
+      document.body.textContent!.includes(text)
+    await until(() => shows('As the page opened'), 'the first read')
+    await act(async () => app.live.socket.accept())
+    await act(async () =>
+      app.live.socket.frame({
+        key: 'shell-status',
+        event: 'status',
+        data: status(),
+      }),
+    )
+    await until(() => !shows('As the page opened'), 'the frame')
+    // The master restarts: nothing answers, and what it said last stands.
+    app.node.set('/api/v2/status', { status: 502, body: { error: 'down' } })
+    await act(async () => app.live.socket.drop(1006))
+    await act(async () => await new Promise((done) => setTimeout(done, 40)))
+    assert(!shows('As the page opened'))
+    // A read answered while /live is down leads, and stays once it is back
+    // until the next frame.
+    app.node.set('/api/v2/status', status('Since then'))
+    const again = async (): Promise<void> => {
+      await act(async () => void app.live.tick())
+      await act(async () => app.live.socket.accept())
+    }
+    await again()
+    await act(async () => app.live.socket.drop(1006))
+    await until(() => shows('Since then'), 'the read while it is down')
+    await again()
+    assert(shows('Since then'))
   })
 
   it('names every state', () => {
@@ -1377,6 +1422,184 @@ describe('Pages in the shell', () => {
       assert.deepEqual(scrolls, [[0, 0]])
     } finally {
       window.scrollTo = original
+    }
+  })
+
+  it('U8 starts a page at the element its address names, and keeps it there as the page grows until the viewer looks elsewhere', async () => {
+    const calls: string[] = []
+    const { scrollTo } = window
+    window.scrollTo = (() => calls.push('top')) as typeof window.scrollTo
+    const element = window.HTMLElement.prototype
+    const own = Object.getOwnPropertyDescriptor(element, 'scrollIntoView')
+    element.scrollIntoView = function (this: HTMLElement, options): void {
+      if (this.id !== 'apple-session') return
+      calls.push(this.id)
+      assert.deepEqual(options, { block: 'start', behavior: 'instant' })
+    }
+    const elsewhere = async (path: string, title: string): Promise<void> => {
+      await act(async () => void where.navigate(path))
+      await page(title)
+    }
+    const grow = (): void =>
+      triggerResize(document.getElementById('main')!, 900)
+    try {
+      renderApp({
+        path: '/artifacts',
+        replies: shellReplies('admin', 'master', settingsReplies()),
+      })
+      await until(
+        () => document.getElementById('main') != null,
+        'the first page',
+      )
+      const looks: Array<() => Event> = [
+        (): Event => new window.Event('wheel', { bubbles: true }),
+        (): Event => new window.Event('touchstart', { bubbles: true }),
+        (): Event => new window.Event('pointerdown', { bubbles: true }),
+        (): Event =>
+          new window.KeyboardEvent('keydown', { key: 'a', bubbles: true }),
+      ]
+      for (const look of looks) {
+        calls.length = 0
+        await elsewhere('/settings#apple-session', 'Settings')
+        assert.equal(calls[0], 'top')
+        const landed = calls.length
+        grow()
+        assert.equal(calls.length, landed + 1)
+        assert.equal(calls.at(-1), 'apple-session')
+        document.body.dispatchEvent(look())
+        grow()
+        assert.equal(calls.length, landed + 1, look().type)
+        await act(async () => void where.navigate('/artifacts'))
+        await until(() => where.path === '/artifacts', 'the other page')
+      }
+      // Leaving the page lets go too, and a hash naming nothing stays at the top.
+      await elsewhere('/settings#apple-session', 'Settings')
+      calls.length = 0
+      await act(async () => void where.navigate('/artifacts'))
+      await until(() => where.path === '/artifacts', 'the other page')
+      assert.deepEqual(calls, ['top'])
+      grow()
+      assert.deepEqual(calls, ['top'])
+      await elsewhere('/settings#nothing-here', 'Settings')
+      grow()
+      assert.deepEqual(calls, ['top', 'top'])
+    } finally {
+      window.scrollTo = scrollTo
+      if (own == null)
+        delete (element as { scrollIntoView?: unknown }).scrollIntoView
+      else Object.defineProperty(element, 'scrollIntoView', own)
+    }
+  })
+
+  it('U8 a scroll by any other means lets go of the element the address names; its own and the browser’s do not', async () => {
+    const calls: string[] = []
+    const { scrollTo } = window
+    window.scrollTo = (() => undefined) as typeof window.scrollTo
+    const element = window.HTMLElement.prototype
+    const own = Object.getOwnPropertyDescriptor(element, 'scrollIntoView')
+    const ownRect = element.getBoundingClientRect
+    /** How far the window is scrolled, how far down the element is, and the page's height. */
+    let [scroll, place, height] = [0, 500, 2000]
+    element.scrollIntoView = function (this: HTMLElement): void {
+      if (this.id !== 'apple-session') return
+      calls.push(this.id)
+      scroll = place
+    }
+    element.getBoundingClientRect = function (this: HTMLElement): DOMRect {
+      if (this.id === 'main') return { top: 0, height } as DOMRect
+      if (this.id === 'apple-session')
+        return { top: place - scroll, height: 100 } as DOMRect
+      return ownRect.call(this)
+    }
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      get: () => scroll,
+    })
+    const scrolled = (): void =>
+      void document.dispatchEvent(new window.Event('scroll'))
+    const grow = (): void =>
+      triggerResize(document.getElementById('main')!, height)
+    try {
+      renderApp({
+        path: '/settings#apple-session',
+        replies: shellReplies('admin', 'master', settingsReplies()),
+      })
+      await page('Settings')
+      grow()
+      let held = calls.length
+      assert(held > 0)
+      const holds = (what: string): void => {
+        scrolled()
+        grow()
+        assert.equal(calls.length, ++held, what)
+      }
+      holds('its own scroll')
+      place += 300
+      scroll += 300
+      holds('the browser’s, keeping the element where it was')
+      place += 200
+      height += 200
+      scroll += 50
+      holds('one as the page grows, which is about to show the element again')
+      place += 40
+      holds('the page laid out anew, with no scroll')
+      scroll -= 400
+      scrolled()
+      grow()
+      assert.equal(calls.length, held, 'the viewer’s')
+    } finally {
+      window.scrollTo = scrollTo
+      element.getBoundingClientRect = ownRect
+      delete (window as { scrollY?: unknown }).scrollY
+      if (own == null)
+        delete (element as { scrollIntoView?: unknown }).scrollIntoView
+      else Object.defineProperty(element, 'scrollIntoView', own)
+    }
+  })
+
+  it('U8 opens the app at the element its address names, and holds it there, taking no focus', async () => {
+    const calls: string[] = []
+    const { scrollTo } = window
+    window.scrollTo = (() => calls.push('top')) as typeof window.scrollTo
+    const element = window.HTMLElement.prototype
+    const own = Object.getOwnPropertyDescriptor(element, 'scrollIntoView')
+    element.scrollIntoView = function (this: HTMLElement): void {
+      calls.push(this.id)
+    }
+    const grow = (): void =>
+      triggerResize(document.getElementById('main')!, 900)
+    try {
+      renderApp({
+        path: '/settings#nodeTypes',
+        replies: shellReplies('admin', 'master', settingsReplies()),
+      })
+      const title = await page('Settings')
+      // An effect after the page's first draw, which may run in a later task.
+      await until(() => calls.length > 0, 'the page at the element')
+      const opened = calls.length
+      grow()
+      assert(calls.length > opened, 'shown again as the page grows')
+      assert(calls.every((call) => call === 'nodeTypes'))
+      assert.notEqual(document.activeElement, title)
+      const held = calls.length
+      document.body.dispatchEvent(new window.Event('wheel', { bubbles: true }))
+      grow()
+      assert.equal(calls.length, held)
+      // Without one it stays where the browser put it.
+      cleanup()
+      calls.length = 0
+      renderApp({
+        path: '/settings',
+        replies: shellReplies('admin', 'master', settingsReplies()),
+      })
+      await page('Settings')
+      grow()
+      assert.deepEqual(calls, [])
+    } finally {
+      window.scrollTo = scrollTo
+      if (own == null)
+        delete (element as { scrollIntoView?: unknown }).scrollIntoView
+      else Object.defineProperty(element, 'scrollIntoView', own)
     }
   })
 

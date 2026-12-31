@@ -809,6 +809,58 @@ describe('Platforms, stat tiles and filter pills', () => {
     )
   })
 
+  it('U8 a stat tile’s foot stays until it has closed, and a run chip keeps its link as what it says changes', async () => {
+    const { StatTile } = await import('./StatTile.js')
+    const { MoreChip, RunChip } = await import('./RunChip.js')
+    const { MemoryRouter } = await import('react-router')
+    const style = document.createElement('style')
+    style.textContent = '.m-grow { transition-duration: 0.2s; }'
+    document.head.append(style)
+    const draw = (
+      foot: string | undefined,
+      status: string | undefined,
+      to: string | undefined,
+      more: number,
+    ): JSX.Element => (
+      <MemoryRouter>
+        <StatTile label="Projects" value="2" foot={foot} />
+        <RunChip
+          branch="develop"
+          number={7}
+          {...(status == null ? {} : { status })}
+          {...(to == null ? {} : { to })}
+        />
+        <MoreChip count={more} to="/runs" name={`${more} more`} />
+      </MemoryRouter>
+    )
+    try {
+      const { rerender } = render(draw(undefined, 'queued', '/runs/7', 2))
+      const foot = (): Element | null => document.querySelector('.m-stat__foot')
+      assert.equal(foot(), null)
+      rerender(draw('fixture', 'queued', '/runs/7', 2))
+      assert.equal(foot()!.textContent, 'fixture')
+      const link = screen.getByRole('link', { name: 'develop, Run 7, Queued' })
+      const more = screen.getByRole('link', { name: '2 more' })
+      rerender(draw(undefined, 'running', '/runs/7', 3))
+      assert.equal(foot()!.textContent, 'fixture', 'held while it closes')
+      fireEvent.transitionEnd(foot()!.closest('.m-grow')!, {
+        propertyName: 'grid-template-rows',
+      })
+      assert.equal(foot(), null)
+      assert(
+        screen.getByRole('link', { name: 'develop, Run 7, Running' }) === link,
+      )
+      assert(screen.getByRole('link', { name: '3 more' }) === more)
+      assert.equal(more.textContent, '+3 more')
+      // One that loses its run is no link, and swaps whole.
+      rerender(draw(undefined, undefined, undefined, 3))
+      const plain = screen.getByRole('img', { name: 'develop, Run 7' })
+      assert(!link.isConnected && plain.closest('.m-arrive') != null)
+    } finally {
+      style.remove()
+    }
+  })
+
   it('U18 a meter’s label uses the text it is given, and its parts fill the bar though they add up to less than 1', async () => {
     const { Meter } = await import('./StatTile.js')
     render(
@@ -1476,6 +1528,28 @@ describe('useLeaving', () => {
     })
   }
 
+  it('forgets a row that came and went before its frame, as on a hidden page', async () => {
+    const closers = new Map<string, () => void>()
+    function Kept({ items }: { items: Item[] }): JSX.Element {
+      for (const { key, onClosed } of useLeaving(items, (item) => item.id))
+        closers.set(String(key), onClosed)
+      return <></>
+    }
+    const real = window.requestAnimationFrame
+    window.requestAnimationFrame = (): number => 0
+    try {
+      const { rerender } = render(<Kept items={[a]} />)
+      rerender(<Kept items={[a, b]} />)
+      const first = new Map(closers)
+      rerender(<Kept items={[a]} />)
+      rerender(<Kept items={[a, b]} />)
+      assert.equal(closers.get('a'), first.get('a'))
+      assert.notEqual(closers.get('b'), first.get('b'))
+    } finally {
+      window.requestAnimationFrame = real
+    }
+  })
+
   it('draws the first render’s items present at once, and an arrival closed, then open from the next frame', async () => {
     const { rerender } = render(<List items={[a, c]} />)
     assert.deepEqual(rows(), ['a:A', 'c:C'])
@@ -1623,6 +1697,13 @@ describe('useLeaving', () => {
 })
 
 describe('Resize', () => {
+  /** jsdom animates nothing: what the document says is running, until the test ends. */
+  const animate = (running: () => Animation[]): void => {
+    Object.assign(document, { getAnimations: running })
+  }
+  afterEach(() => {
+    delete (document as { getAnimations?: unknown }).getAnimations
+  })
   const box = (): HTMLElement =>
     document.querySelector<HTMLElement>('.m-resize')!
 
@@ -1742,6 +1823,19 @@ describe('Resize', () => {
     assert.equal(box().style.height, '')
     assert.equal(box().hasAttribute('data-resizing'), false)
     rerender(<Resize />)
+  })
+
+  it('marks a box from its first swap on, not as it is first drawn', () => {
+    const draw = (key: string): JSX.Element => (
+      <Resize>
+        <div key={key} className={key} />
+      </Resize>
+    )
+    const { rerender } = render(draw('a'))
+    act(() => triggerResize(document.querySelector('.a')!, 80))
+    assert.equal(box().hasAttribute('data-swapped'), false)
+    rerender(draw('b'))
+    assert.equal(box().hasAttribute('data-swapped'), true)
   })
 
   it('lets go of a swap whose new content is as tall as the old', () => {
@@ -1990,6 +2084,46 @@ describe('Resize', () => {
     }
   })
 
+  it('with axis="width" keeps content that wraps as wide as its line lets it, from the swap to its end, and does not chase one that stays', () => {
+    const style = document.createElement('style')
+    style.textContent =
+      '.m-resize > [data-ghost] { animation-duration: 100ms; } .b { width: 120px; }'
+    document.head.append(style)
+    try {
+      const draw = (key: string): JSX.Element => (
+        <Resize axis="width">
+          <span key={key} className={key}>
+            {key}
+          </span>
+        </Resize>
+      )
+      const room = (): string => box().style.getPropertyValue('--m-room')
+      const { rerender } = render(draw('a'))
+      const old = document.querySelector('.a') as HTMLElement
+      act(() => triggerResize(old, 20, 48))
+      box().style.transitionDuration = '220ms'
+      rerender(draw('b'))
+      assert.equal(box().style.width, '48px')
+      assert.equal(room(), '120.05px')
+      assert.equal(old.style.maxWidth, '48.05px')
+      act(() => triggerResize(document.querySelector('.b')!, 40, 120))
+      assert.equal(box().style.width, '120px')
+      fireEvent.transitionEnd(box(), { propertyName: 'width' })
+      assert.equal(room(), '')
+      // The window narrows: the same content wraps again, at once.
+      act(() => triggerResize(document.querySelector('.b')!, 60, 90))
+      assert.equal(box().style.width, '')
+      assert.equal(box().hasAttribute('data-resizing'), false)
+      // One that swaps mid-move is as wide as it asks.
+      rerender(draw('a'))
+      rerender(draw('b'))
+      assert.equal(box().style.width, '90px')
+      assert.equal(room(), '')
+    } finally {
+      style.remove()
+    }
+  })
+
   it('reads no layout on a keyed swap or mid-move, writing the new size alone, and never looks for nested motion on a width', () => {
     const draw = (key: string): JSX.Element => (
       <Resize axis="width">
@@ -2017,11 +2151,14 @@ describe('Resize', () => {
       },
     })
     let scans = 0
-    element.getAnimations = (options): Animation[] => {
-      if (options?.subtree === true) scans++
-      // The box's own width, on its way.
-      return [{ transitionProperty: 'width' } as unknown as Animation]
-    }
+    animate(() => {
+      scans++
+      return []
+    })
+    // The box's own width, on its way.
+    element.getAnimations = (): Animation[] => [
+      { transitionProperty: 'width' } as unknown as Animation,
+    ]
     const writes: string[] = []
     const style = element.style
     const set = Object.getOwnPropertyDescriptor(
@@ -2048,6 +2185,59 @@ describe('Resize', () => {
     assert.equal(scans, 0)
   })
 
+  it('watches every Resize with one observer and looks for motion once however many boxes report, the inner ones moving first', () => {
+    const draw = (cards: number, inner: string): JSX.Element => (
+      <Resize className="page">
+        <div className="page-content">
+          {Array.from({ length: cards }, (_, n) => (
+            <Resize key={n} className="card">
+              <div className="card-content">
+                <Resize className="value">
+                  <div className="value-content" key={n === 0 ? inner : ''} />
+                </Resize>
+              </div>
+            </Resize>
+          ))}
+        </div>
+      </Resize>
+    )
+    const before = resizeObservers.size
+    const { rerender, unmount } = render(draw(3, 'a'))
+    assert.equal(resizeObservers.size, before + 1)
+    const observer = [...resizeObservers].at(-1)!
+    assert.equal(observer.targets.size, 7)
+    // One whose content is new is observed after the boxes around it.
+    rerender(draw(3, 'b'))
+    const all = (name: string): HTMLElement[] => [
+      ...document.querySelectorAll<HTMLElement>(name),
+    ]
+    const report = (height: number): void =>
+      act(() =>
+        observer.report(
+          ['.page-content', '.card-content', '.value-content'].flatMap((name) =>
+            all(name).map((target) => ({ target, height })),
+          ),
+        ),
+      )
+    report(40)
+    for (const element of all('.m-resize'))
+      element.style.transitionDuration = '220ms'
+    let scans = 0
+    animate(() => {
+      scans++
+      return []
+    })
+    report(60)
+    assert.equal(scans, 1)
+    // Each value moves; what is around it follows it as drawn.
+    assert.deepEqual(
+      all('.m-resize').map((element) => element.style.height),
+      ['', '', '60px', '', '60px', '', '60px'],
+    )
+    unmount()
+    assert.equal(resizeObservers.size, before)
+  })
+
   it('follows content that is itself moving its height, as drawn, instead of chasing it', () => {
     render(
       <Resize>
@@ -2072,23 +2262,17 @@ describe('Resize', () => {
       }) as unknown as Animation
     let animations: Animation[] = [moving('grid-template-rows', inner)]
     const element = box() as HTMLElement & {
-      getAnimations: (options?: GetAnimationsOptions) => Animation[]
+      getAnimations: () => Animation[]
     }
-    const asked: Array<GetAnimationsOptions | undefined> = []
-    element.getAnimations = (options): Animation[] => {
-      asked.push(options)
-      // Asked for itself alone, the box is on its way too.
-      return options?.subtree === true
-        ? animations
-        : [moving('height', element)]
-    }
+    // Asked for itself alone, the box is on its way too.
+    element.getAnimations = (): Animation[] => [moving('height', element)]
+    animate(() => animations)
     // A Reveal growing inside: each frame's height is followed at auto.
     for (const height of [70, 90, 140]) {
       act(() => triggerResize(content, height))
       assert.equal(box().style.height, '')
       assert.equal(box().hasAttribute('data-resizing'), false)
     }
-    assert.deepEqual(asked[0], { subtree: true })
     // A nested Resize's own height transition is followed the same way.
     animations = [moving('height', inner)]
     act(() => triggerResize(content, 180))
@@ -2145,6 +2329,7 @@ describe('Resize', () => {
     const inner = content.querySelector('.m-resize')!
     let animations = [moving(element), moving(inner)]
     element.getAnimations = (): Animation[] => animations
+    animate(() => animations)
     for (const height of [190, 188]) {
       act(() => triggerResize(content, height))
       assert.equal(box().style.height, `${height}px`)

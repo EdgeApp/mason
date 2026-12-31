@@ -1,6 +1,7 @@
 import type { JSX } from 'react'
 import { Link } from 'react-router'
 import { cx } from './cx.js'
+import { Resize } from './Grow.js'
 import { Icon } from './Icon.js'
 import { platformLook } from './platform.js'
 import { Chip } from './Chip.js'
@@ -20,9 +21,31 @@ export interface RunChipProps {
   to?: string
 }
 
+/** A chip's number or age: a new one fades in over the old while its width eases. */
+function Part({
+  value,
+  build = false,
+}: {
+  value: string
+  build?: boolean
+}): JSX.Element {
+  return (
+    <Resize
+      axis="width"
+      className={cx('m-runchip__num', build && 'm-runchip__num--build')}
+    >
+      <span key={value} className="m-arrive">
+        {value}
+      </span>
+    </Resize>
+  )
+}
+
 /**
  * A run or a build: the status glyph, the branch and the number (and a
- * build's age). The status word is in the accessible name.
+ * build's age). The status word is in the accessible name. What changes in it
+ * fades in its place and the chip stays the same element; one that gains or
+ * loses its link, or its status, cross-fades whole.
  */
 export function RunChip({
   branch,
@@ -47,22 +70,37 @@ export function RunChip({
   )
   const content = (
     <>
-      {treatment != null && <Icon name={treatment.icon} />}
+      {treatment != null && (
+        <Resize axis="width" className="m-runchip__glyph">
+          <Icon
+            key={treatment.icon}
+            name={treatment.icon}
+            className="m-arrive"
+          />
+        </Resize>
+      )}
       <span className="m-runchip__branch">{branch}</span>
-      <span className={cx('m-runchip__num', build && 'm-runchip__num--build')}>
-        {build ? number : `Run ${number}`}
-      </span>
-      {age != null && <span className="m-runchip__num">{age}</span>}
+      <Part value={build ? String(number) : `Run ${number}`} build={build} />
+      {age != null && <Part value={age} />}
     </>
   )
-  return to == null ? (
-    <span className={className} aria-label={name} role="img">
-      {content}
-    </span>
-  ) : (
-    <Link className={className} to={to} aria-label={name}>
-      {content}
-    </Link>
+  return (
+    <Resize>
+      <div
+        key={`${to == null ? 'plain' : 'link'} ${treatment == null ? '' : 'status'}`}
+        className="m-runchip__line m-arrive"
+      >
+        {to == null ? (
+          <span className={className} aria-label={name} role="img">
+            {content}
+          </span>
+        ) : (
+          <Link className={className} to={to} aria-label={name}>
+            {content}
+          </Link>
+        )}
+      </div>
+    </Resize>
   )
 }
 
@@ -79,7 +117,15 @@ export function MoreChip({
 }): JSX.Element {
   return (
     <Link className="m-runchip m-runchip--more" to={to} aria-label={name}>
-      +{count} more
+      <span>
+        +
+        <Resize axis="width">
+          <span key={count} className="m-arrive">
+            {count}
+          </span>
+        </Resize>{' '}
+        more
+      </span>
     </Link>
   )
 }

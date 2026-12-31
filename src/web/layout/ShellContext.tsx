@@ -20,6 +20,8 @@ export interface Shell {
   nav: NavItem[]
   openPalette: () => void
   setMeta: (meta: PageMeta) => void
+  /** Whether the page being opened starts at the element its address's hash names: not one Back returns to, which keeps its place. */
+  startsAtHash: () => boolean
 }
 
 export const ShellContext = createContext<Shell | undefined>(undefined)

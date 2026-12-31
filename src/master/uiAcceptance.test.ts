@@ -36,6 +36,8 @@ import { pinnedFetch } from '../node/pinnedFetch.js'
 import { startNode, type RunningNode } from '../node/serve.js'
 import { branchKey } from '../shared/catalog.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { FakeApple } from '../test/fakeApple.js'
+import { FakeAppleWebSession } from '../test/fakeAppleWebSession.js'
 import { FakeCloud } from '../test/fakeCloud.js'
 import { FakeSpaces } from '../test/fakeSpaces.js'
 import {
@@ -1953,6 +1955,12 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await b.script('history.back()')
       await b.visible('their latest builds and runs')
       await at('/projects')
+      // Loaded, and grown to its height: until then its lower rows are clipped.
+      await holds(
+        b,
+        "document.querySelector('#project-fixture') != null && document.getAnimations().every((a) => a.playState !== 'running' || a.timeline !== document.timeline || a.effect.getComputedTiming().endTime === Infinity)",
+        'the page at rest',
+      )
     }
     try {
       await masterSignIn(b, 'paul', PASSWORDS.paul!)
@@ -1993,7 +2001,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         stops.join('\n'),
       )
       // Alpha's row: a chip per branch it built, newest first, each opening its run.
-      const alphaRow = `#project-fixture li.m-approw:has(a[href="${alphaPage}"])`
+      const alphaRow = `#project-fixture .m-approw:has(a[href="${alphaPage}"])`
       await b.script(
         `const row = document.querySelector(${JSON.stringify(alphaRow)}); const chips = [...row.querySelectorAll('a.m-runchip:not(.m-runchip--more)')].map((chip) => chip.getAttribute('href') + ' ' + chip.querySelector('.m-runchip__branch').textContent).join(); if (chips !== ${JSON.stringify(
           [
@@ -9030,6 +9038,936 @@ export async function hold(ctx: Stage) {
     }
   })
 
+  /** Says "whole" when the element `of` has focus and no ancestor cuts its focus ring, else what is wrong. */
+  const ringOf = (of: string): string => `(() => {
+    const e = document.activeElement
+    if (e !== ${of}) return 'focus is on ' + e.outerHTML.slice(0, 80)
+    const style = getComputedStyle(e)
+    if (!e.matches(':focus-visible') || style.outlineStyle === 'none') return 'no ring'
+    const reach = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset)
+    const a = e.getBoundingClientRect()
+    for (let up = e.parentElement; up !== document.body; up = up.parentElement) {
+      if (getComputedStyle(up).overflowX === 'visible') continue
+      const b = up.getBoundingClientRect()
+      if (a.left - reach < b.left - 0.5 || a.right + reach > b.right + 0.5 || a.top - reach < b.top - 0.5 || a.bottom + reach > b.bottom + 0.5)
+        return 'cut by ' + up.className
+    }
+    return 'whole'
+  })()`
+
+  it('N27 Projects & apps warns administrators alone that the Apple ID needs a sign-in and opens its card, which follows the sign-in; the page’s rows, chips, cards and pills move as they change', async () => {
+    const appleId = 'builds@example.com'
+    const password = 'Apple-Password-9'
+    const apple = new FakeApple(appleId, password)
+    const web = new FakeAppleWebSession()
+    // Its team's signing cannot be set up here, so nothing asks Apple's API.
+    web.refuse = 403
+    web.refusePath = /apiKeys/
+    apple.web = web
+    await apple.start()
+    const none = { platform: 'win32' as const }
+    const n27 = await cluster(path.join(root, 'n27'), {
+      workers: [
+        { name: 'granite', labels: ['xcode'], monitor: none },
+        { name: 'basalt', labels: ['hold'], setup: false, monitor: none },
+      ],
+      masterOptions: {
+        appleEndpoints: apple.endpoints,
+        appleFetch: async () => new Response('{}', { status: 404 }),
+      },
+    })
+    const master = n27.master.master!
+    const gate = path.join(root, 'n27-gate')
+    const pages: Browser[] = []
+    const log: string[] = []
+    try {
+      const builds = await n27.startHost('builds', { monitor: none })
+      await master.settings.set(localOperator, 'host', {
+        origin: origin(builds),
+        workerOrigin: builds.web!.url,
+      })
+      for (const [name, username, role, secret] of [
+        ['Ada Admin', 'ada', 'admin', PASSWORDS.paul!],
+        ['Mona Manager', 'mona', 'manager', PASSWORDS.mona!],
+        ['Dev Developer', 'dev', 'developer', PASSWORDS.dev!],
+      ] as const) {
+        const p = clientParameters(
+          Buffer.from(`n27-${username}`.padEnd(16, '-'))
+            .toString('hex')
+            .slice(0, 32),
+          DEFAULT_PASSWORD_COSTS,
+        )
+        await master.people.create(localOperator, {
+          name,
+          username,
+          role,
+          emails: [`${username}@example.test`],
+          password: {
+            clientHash: await clientPasswordHash(secret, p),
+            clientParameters: p,
+          },
+        })
+      }
+      await master.settings.set(localOperator, 'nodeTypes', {
+        'mac-xcode': { software: { xcode: ['26.1'], xcodeDefault: '26.1' } },
+      })
+
+      // Tools builds no app ID; Aurora's are iOS and macOS, Borealis' Android.
+      const LONG =
+        'feature/a-branch-whose-name-is-sixty-characters-long-in-all1'
+      assert.equal(LONG.length, 60)
+      const repo = n27.repo('fixtures/tools')
+      const files = {
+        'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.workflow('app', { triggers: [{ request: true }] }, (w) => {
+    w.stage('compile', { on: { labels: ['xcode'] }, tools: { xcode: '26.1' }, run: hold })
+  })
+  m.workflow('hold', { triggers: [{ request: true }] }, (w) => {
+    w.stage('hold', { on: { labels: ['hold'] }, run: hold })
+  })
+}
+export async function hold(ctx: Stage) {
+  const { existsSync } = await import('node:fs')
+  while (!existsSync(${JSON.stringify(gate)})) await new Promise((resolve) => setTimeout(resolve, 250))
+}
+`,
+      }
+      repo.commit(files)
+      repo.commit({ 'long.txt': 'long\n' }, LONG)
+      const rules = [{ pattern: '**', mode: 'request' as const }]
+      master.saveProject(localOperator, 'tools', {
+        name: 'Tools',
+        repository: repo.url,
+        rules,
+        apps: [],
+      })
+      for (const [slug, name, apps] of [
+        [
+          'aurora',
+          'Aurora',
+          [
+            {
+              bundleId: 'com.example.aurora',
+              name: 'Aurora',
+              platforms: ['ios', 'macos'],
+            },
+          ],
+        ],
+        [
+          'borealis',
+          'Borealis',
+          [
+            {
+              bundleId: 'com.example.borealis',
+              name: 'Borealis',
+              platforms: ['android'],
+            },
+          ],
+        ],
+      ] as const) {
+        const app = n27.repo(`fixtures/${slug}`)
+        app.commit(files)
+        master.saveProject(localOperator, slug, {
+          name,
+          repository: app.url,
+          rules,
+          apps: apps.map((entry) => ({
+            ...entry,
+            platforms: [...entry.platforms],
+          })),
+        })
+      }
+
+      const signIn = async (): Promise<void> => {
+        let status = await master.appleSignIn(localOperator, appleId, password)
+        if (status.state === 'needsCode')
+          status = await master.appleCode(localOperator, apple.code)
+        assert.equal(status.state, 'signedIn')
+      }
+      /** Apple ends the session, and answers no new sign-in the master makes by itself. */
+      const lapse = async (): Promise<void> => {
+        apple.expire()
+        apple.widgetKeyFrom = 'gone'
+        assert.equal((await master.apple.check()).state, 'expired')
+        apple.widgetKeyFrom = 'signout'
+      }
+      const LAPSED = `The Apple ID session for ${appleId} has lapsed`
+      await signIn()
+      await n27.until(
+        () => Object.keys(master.appleSigning.setupFailures()).length > 0,
+        20_000,
+        'the team’s setup refused',
+      )
+      await lapse()
+
+      trust(n27.master, builds)
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const box = (of: string): string => `(${of})?.getBoundingClientRect()`
+      const height = (of: string): string => `(${box(of)}?.height ?? 0)`
+      const place = (of: string): string => `(${box(of)}?.top + scrollY)`
+      /** The page's texts that a box which hides them cuts, one that scrolls or ends in an ellipsis aside. */
+      const clipped = `JSON.stringify((() => {
+        const page = document.querySelector('.m-page')
+        const walk = document.createTreeWalker(page, NodeFilter.SHOW_TEXT)
+        const out = []
+        while (walk.nextNode()) {
+          if (walk.currentNode.parentElement.closest('[data-ghost], .m-sr') != null) continue
+          const range = document.createRange()
+          range.selectNodeContents(walk.currentNode)
+          const text = range.getBoundingClientRect()
+          if (text.width === 0) continue
+          for (let e = walk.currentNode.parentElement; e !== page; e = e.parentElement) {
+            const style = getComputedStyle(e)
+            if (style.overflowX === 'visible') continue
+            if (style.textOverflow === 'ellipsis' || /auto|scroll/.test(style.overflowX)) break
+            const box = e.getBoundingClientRect()
+            if (text.left < box.left - 1 || text.right > box.right + 1) {
+              out.push(walk.currentNode.textContent + ' in ' + e.className)
+              break
+            }
+          }
+        }
+        return out
+      })())`
+      // The page's own: the shell's stand above the page's content.
+      const BANNER = "document.querySelector('.m-swap > .m-grow .m-banner')"
+      const TILES = "document.querySelector('.m-tiles')"
+      const card = (slug: string): string =>
+        `document.querySelector('#project-${slug}')`
+      const READY = `${TILES} != null && ${card('tools')} != null`
+      const opened = async (
+        name: string,
+        size: string,
+        username = 'ada',
+        secret = PASSWORDS.paul!,
+      ): Promise<Browser> => {
+        const page = await browser(name, n27.master, size)
+        pages.push(page)
+        await masterSignIn(page, username, secret)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        // Light on every page it opens.
+        await page.script("localStorage.setItem('mason-appearance', 'light')")
+        await page.open('/projects')
+        // A phone's scroll bar lies over the page; this Chrome's takes 15 px.
+        if (/^3[29]0x/.test(size))
+          await page.script(
+            "document.documentElement.style.scrollbarWidth = 'none'",
+          )
+        await holds(page, READY, 'Projects & apps')
+        await pause()
+        return page
+      }
+      /** Fails unless each value moves over several frames, and notes how. */
+      const eases = (
+        title: string,
+        frames: N14Frame[],
+        ...keys: string[]
+      ): Record<string, { from: number; to: number }> => {
+        const moves = Object.fromEntries(
+          keys.map((key) => [key, n14MovesSmoothly(frames, key)]),
+        )
+        log.push(
+          ...frameLog(
+            title,
+            frames,
+            Object.entries(moves).map(
+              ([key, m]) =>
+                `${key}: ${m.from} → ${m.to}, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)}`,
+            ),
+          ),
+        )
+        return moves
+      }
+
+      // 1. One yellow warning above the tiles, for an administrator alone.
+      const wide = await opened('mason-n27', '1440x900')
+      assert.equal(
+        await value(
+          wide,
+          `[...document.querySelectorAll('.m-page .m-banner')].filter((e) => e.textContent.includes('Apple ID')).map((e) => e.className + ' ' + e.textContent.includes(${JSON.stringify(LAPSED)}) + ' ' + (e.getBoundingClientRect().bottom <= ${box(TILES)}.top)).join()`,
+        ),
+        'm-banner m-banner--warning true true',
+      )
+      for (const [username, secret] of [
+        ['mona', PASSWORDS.mona!],
+        ['dev', PASSWORDS.dev!],
+      ] as const) {
+        const other = await opened(
+          `mason-n27-${username}`,
+          '1440x900',
+          username,
+          secret,
+        )
+        assert.equal(await value(other, `${BANNER} == null`), 'true', username)
+        await other.close()
+      }
+      const onHost = await browser('mason-n27-host', builds, '1440x900')
+      pages.push(onHost)
+      await hostSignIn(onHost, 'ada', PASSWORDS.paul!, '/projects')
+      await holds(onHost, READY, 'Projects & apps on the host')
+      assert.equal(
+        await value(
+          onHost,
+          `document.body.textContent.includes(${JSON.stringify(LAPSED)})`,
+        ),
+        'false',
+        'the host',
+      )
+      await onHost.close()
+
+      // 2. No node lists it, and a node's own step is there.
+      const granite = n27.fingerprint('granite')
+      master.nodeStates.methods().events!['node.reconciled']!(
+        {
+          inventory: {
+            ...master.scheduler.inventoryOf(granite)!,
+            checklist: [
+              { id: 'android', title: 'Accept the licences', done: false },
+            ],
+          },
+          log: '',
+        },
+        master.registry.link(granite)!,
+      )
+      await wide.open('/nodes')
+      await holds(
+        wide,
+        `document.querySelector('[data-node="granite"]')?.textContent.includes('Accept the licences')`,
+        'the node’s own step',
+      )
+      assert.equal(
+        await value(
+          wide,
+          "[...document.querySelectorAll('[data-node]')].some((e) => e.textContent.includes('Apple ID'))",
+        ),
+        'false',
+      )
+
+      // 3. A link to a section of Settings lands on its card, and stays there
+      // as the cards above it load.
+      await wide.script(
+        "[...document.querySelectorAll('a')].find((e) => e.textContent === 'Edit in Settings').click()",
+      )
+      const marked = (id: string): string =>
+        `document.querySelector('.m-sections__index [aria-current="true"]')?.getAttribute('href') === '#${id}'`
+      const landed = (id: string): string =>
+        `(() => { const e = document.getElementById('${id}'); return e != null && document.querySelector('.m-page [role=status][aria-label^="Loading"]') == null && Math.abs(e.getBoundingClientRect().top - parseFloat(getComputedStyle(e).scrollMarginTop) - (parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0)) < 2 })()`
+      await holds(wide, landed('nodeTypes'), 'the Node types card at the top')
+      await pause(1_500)
+      assert.equal(await value(wide, landed('nodeTypes')), 'true', 'it stays')
+      assert.equal(await value(wide, marked('nodeTypes')), 'true')
+      // So does its address opened by itself, and one loaded again.
+      await wide.open('/nodes')
+      await holds(wide, "location.pathname === '/nodes'", 'the Nodes page')
+      await wide.open('/settings#nodeTypes')
+      await holds(wide, landed('nodeTypes'), 'the card, by its address')
+      await wide.script(
+        'window.masonBefore = true; setTimeout(() => location.reload(), 50)',
+      )
+      await holds(
+        wide,
+        `window.masonBefore == null && ${landed('nodeTypes')}`,
+        'the card, loaded again',
+      )
+      await pause(1_500)
+      assert.equal(await value(wide, landed('nodeTypes')), 'true', 'it stays')
+      assert.equal(await value(wide, marked('nodeTypes')), 'true')
+
+      // 4. The warning opens the Apple ID's card, whose banner says the same.
+      const CARD = "document.querySelector('#apple-session')"
+      const LIVE = `${CARD}.querySelector('.m-banner__title .m-swap:not([data-ghost])')`
+      const shows = (text: string): string =>
+        `${LIVE}?.textContent.includes(${JSON.stringify(text)})`
+      await wide.open('/projects')
+      await holds(wide, `${BANNER} != null`, 'the warning')
+      // The card's first answer is held back, so its skeleton shows.
+      await wide.script(
+        "const read = Response.prototype.text; let held = false; Response.prototype.text = async function () { const text = await read.call(this); if (!held && this.url.endsWith('/api/v2/apple/signing')) { held = true; await new Promise((done) => { window.masonAnswer = done }) } return text }",
+      )
+      await wide.command('startRecording', 'n27-settings')
+      await wide.script(
+        `[...${BANNER}.querySelectorAll('a')].find((e) => e.textContent === 'Open Settings').click()`,
+      )
+      await holds(
+        wide,
+        `window.masonAnswer != null && ${CARD}?.querySelector('[role=status][aria-label^="Loading"]') != null`,
+        'the card’s skeleton',
+      )
+      eases(
+        'The card’s skeleton gives way',
+        await paintedFrames(
+          wide,
+          'The card read',
+          { card: height(CARD) },
+          4_000,
+          async () => void (await wide.script('window.masonAnswer()')),
+          `${LIVE} != null`,
+        ),
+        'card',
+      )
+      await holds(wide, landed('apple-session'), 'the Apple ID card at the top')
+      assert.equal(await value(wide, marked('apple-session')), 'true')
+      assert.equal(await value(wide, shows(LAPSED)), 'true')
+      assert.equal(
+        await value(
+          wide,
+          `${CARD}.querySelector('.m-banner').className.includes('m-banner--warning')`,
+        ),
+        'true',
+      )
+
+      // 5. It follows the sign-in: the words cross-fade and the code form
+      // takes the form's place; then the banner collapses as the signing part
+      // grows in.
+      await fill(wide, '#apple-session input[type="password"]', password)
+      const asked = await paintedFrames(
+        wide,
+        'Apple asks for a code',
+        {
+          card: height(CARD),
+          words: `100 * getComputedStyle(${LIVE}).opacity`,
+          next: `${shows('two-factor code')} ? 1 : 0`,
+        },
+        8_000,
+        async () => await press(wide, 'Sign in', '#apple-session'),
+        shows('two-factor code'),
+      )
+      eases('The code form takes the form’s place', asked, 'card')
+      assert(
+        asked.some((f) => f.next === 1 && f.words! > 0 && f.words! < 100),
+        'the warning’s words fade in',
+      )
+      await fill(
+        wide,
+        '#apple-session form[aria-label="Send the two-factor code"] input',
+        apple.code,
+      )
+      const pill = `${CARD}.querySelector('.m-card__header .m-arrive:not([data-ghost]) .m-status')?.textContent`
+      const ended = await paintedFrames(
+        wide,
+        'Signed in',
+        {
+          card: height(CARD),
+          banner: height(
+            `${CARD}.querySelector('.m-banner')?.closest('.m-grow')`,
+          ),
+          part: height(`${CARD}.querySelector('li')?.closest('.m-grow')`),
+        },
+        10_000,
+        async () =>
+          await press(wide, 'Send code to the master', '#apple-session'),
+        `${pill}.includes('Signed in') && ${CARD}.querySelector('.m-banner') == null && ${CARD}.querySelector('li') != null`,
+      )
+      const moves = eases('Signed in', ended, 'banner', 'part')
+      assert(moves.banner!.to < moves.banner!.from && moves.part!.to > 0)
+      const FORM = `${CARD}.querySelector('form[aria-label] input[type="password"]')?.closest('.m-grow')`
+      for (const open of [true, false])
+        eases(
+          `Sign in again ${open ? 'opens' : 'closes'} its form`,
+          await paintedFrames(
+            wide,
+            `Sign in again ${String(open)}`,
+            { form: height(FORM), card: height(CARD) },
+            4_000,
+            async () => await press(wide, 'Sign in again', '#apple-session'),
+            open ? `${FORM} != null` : `${FORM} == null`,
+          ),
+          'form',
+          'card',
+        )
+      await wide.command('stopRecording')
+      keepRecording('n27-settings', 'settings-apple-motion.mp4')
+
+      // 6. The session lapses while Projects & apps is open and nothing
+      // runs: the warning comes by itself. Then a run's stage waits for a Mac.
+      await wide.open('/projects')
+      await holds(wide, READY, 'Projects & apps')
+      assert.equal(await value(wide, `${BANNER} == null`), 'true', 'signed in')
+      const phone = await opened('mason-n27-390', '390x844')
+      const queued = async (
+        branch: string,
+        workflow: string,
+      ): Promise<string> => {
+        const made = await n27.api('POST', '/api/v2/runs', {
+          project: 'tools',
+          branch,
+          workflow,
+        })
+        assert.equal(made.status, 202, made.text)
+        return String(made.json.id)
+      }
+      const QUEUE = 'document.querySelector(\'section[aria-label="Queue"]\')'
+      const row = (stage: string, at: number): string =>
+        `[...${QUEUE}.querySelectorAll('li')].filter((e) => e.querySelector('.m-queue__name')?.textContent.endsWith('${stage}'))[${at}]`
+      const grow = (of: string): string => `(${of})?.querySelector('.m-grow')`
+      const chip = (branch: string): string =>
+        `[...${card('tools')}.querySelectorAll('.m-runchips a.m-runchip')].find((e) => e.textContent.includes('${branch}'))`
+      await wide.command('startRecording', 'n27-apple')
+      await pause()
+      const warned = await paintedFrames(
+        wide,
+        'The session lapses',
+        {
+          warning: height(`${BANNER}?.closest('.m-grow')`),
+          tiles: place(TILES),
+        },
+        12_000,
+        lapse,
+        `${BANNER} != null`,
+      )
+      eases('The warning grows in', warned, 'warning', 'tiles')
+      await wide.command('stopRecording')
+      let waiting = ''
+      const waits = await paintedFrames(
+        wide,
+        'A stage waits',
+        { row: height(grow(row('compile', 0))) },
+        12_000,
+        async () => {
+          waiting = await queued('master', 'app')
+        },
+        `${row('compile', 0)} != null`,
+      )
+      eases('The stage’s row grows in', waits, 'row')
+
+      // 7. A run on a new branch: its chip joins at the front, the cards
+      // below sliding, and its stage waits below the older one for its node.
+      await n27.stopWorker('basalt')
+      await wide.command('startRecording', 'n27-queue')
+      const recorded = Date.now()
+      await pause()
+      let held = ''
+      const joined = await paintedFrames(
+        wide,
+        'A run on a new branch',
+        {
+          chip: height(`${chip(LONG)}?.closest('.m-runchips > .m-grow')`),
+          below: place(card('aurora')),
+        },
+        12_000,
+        async () => {
+          held = await queued(LONG, 'hold')
+        },
+        `${chip(LONG)} != null && ${row('hold', 0)} != null`,
+      )
+      eases('A new branch’s chip joins its stack', joined, 'chip', 'below')
+      assert.equal(
+        await value(
+          wide,
+          `${card('tools')}.querySelector('.m-runchips a.m-runchip') === ${chip(LONG)}`,
+        ),
+        'true',
+        'at the front',
+      )
+      assert.equal(
+        await value(
+          wide,
+          `[...${QUEUE}.querySelectorAll('.m-queue__name')].map((e) => e.textContent).join()`,
+        ),
+        'tools · compile,tools · hold',
+      )
+      /** At 390 px the long branch wraps inside its card. */
+      const wraps = async (status: string): Promise<void> => {
+        await holds(
+          phone,
+          `${chip(LONG)}?.getAttribute('aria-label').endsWith('${status}')`,
+          `the phone’s chip ${status}`,
+        )
+        await pause()
+        assert.equal(
+          await value(
+            phone,
+            `(() => { const e = ${chip(LONG)}; const [a, b] = [e.getBoundingClientRect(), ${card('tools')}.getBoundingClientRect()]; const words = e.querySelector('.m-runchip__branch').getClientRects(); return a.right <= b.right && a.left >= b.left && e.scrollWidth <= e.clientWidth && (words.length > 1 || words[0].height > 24) })()`,
+          ),
+          'true',
+          `it wraps, ${status}`,
+        )
+        assert.equal(await value(phone, fits), 'true', status)
+      }
+      await wraps('Running')
+
+      // 8. Its node comes back and the stage starts: its place below the
+      // waiting one collapses as it grows in above it.
+      const over = `[...${QUEUE}.querySelectorAll('li')].indexOf(${row('hold', 0)}) < [...${QUEUE}.querySelectorAll('li')].indexOf(${row('compile', 0)})`
+      const started = await paintedFrames(
+        wide,
+        'The stage starts',
+        {
+          above: `(${over}) ? ${height(grow(row('hold', 0)))} : 0`,
+          under: `(${over}) ? ${height(grow(row('hold', 1)))} : ${height(grow(row('hold', 0)))}`,
+        },
+        30_000,
+        async () => {
+          await n27.startWorker({
+            name: 'basalt',
+            labels: ['hold'],
+            setup: false,
+            monitor: none,
+          })
+        },
+        `(${over}) && ${row('hold', 0)}.textContent.includes('Running') && ${row('hold', 1)} == null`,
+      )
+      const swapped = eases('A stage starts', started, 'above', 'under')
+      assert(swapped.above!.to > 0 && swapped.under!.to === 0)
+
+      // The ring of a row and of a chip is drawn whole.
+      for (const of of [`${row('hold', 0)}.querySelector('a')`, chip(LONG)]) {
+        await wide.script(
+          `const e = ${of}; e.scrollIntoView({ block: 'center', behavior: 'instant' }); const all = [...document.querySelectorAll('a, button, input')].filter((c) => c.getClientRects().length > 0 && c.closest('[inert]') == null); all[all.indexOf(e) - 1].focus()`,
+        )
+        await wide.command('pressKey', { key: 'Tab' })
+        await pause(300)
+        assert.equal(await value(wide, ringOf(of)), 'whole')
+      }
+
+      // 9. Signed in elsewhere, the queue unchanged: the warning collapses.
+      // Then the waiting run is cancelled and the other let finish: the rows
+      // give way to the line for none.
+      await wide.script("scrollTo({ top: 0, behavior: 'instant' })")
+      const ending = (Date.now() - recorded) / 1000
+      const calm = await paintedFrames(
+        wide,
+        'Signed in elsewhere',
+        {
+          warning: height(`${BANNER}?.closest('.m-grow')`),
+          tiles: place(TILES),
+        },
+        12_000,
+        signIn,
+        `${BANNER} == null`,
+      )
+      eases('The warning collapses', calm, 'warning', 'tiles')
+      const cleared = await paintedFrames(
+        wide,
+        'All done',
+        {
+          waiting: height(grow(row('compile', 0))),
+          running: height(grow(row('hold', 0))),
+        },
+        20_000,
+        async () => {
+          const cancelled = await n27.api(
+            'POST',
+            `/api/v2/runs/${waiting}/cancel`,
+            {},
+          )
+          assert.equal(cancelled.status, 200, cancelled.text)
+          await pause(1_500)
+          writeFileSync(gate, '')
+        },
+        `${QUEUE}.querySelector('li') == null && ${QUEUE}.textContent.includes('Nothing is running.')`,
+      )
+      eases('The rows collapse', cleared, 'waiting', 'running')
+      await wide.command('stopRecording')
+      keepRecording('n27-apple', 'n27-apple.mp4')
+      keepRecording('n27-queue', 'n27-queue.mp4')
+      // The warning's coming, then its going: the end of the other recording.
+      execFileSync('ffmpeg', [
+        '-y',
+        '-loglevel',
+        'error',
+        '-i',
+        path.join(artifacts!, 'n27-apple.mp4'),
+        '-i',
+        path.join(artifacts!, 'n27-queue.mp4'),
+        '-filter_complex',
+        `[0:v]fps=60[in];[1:v]fps=60,trim=start=${ending},setpts=PTS-STARTPTS[out];[in][out]concat=n=2:v=1:a=0`,
+        '-pix_fmt',
+        'yuv420p',
+        path.join(artifacts!, 'home-apple-motion.mp4'),
+      ])
+      await n27.until(
+        () => (master.run(held) as Json).status === 'succeeded',
+        20_000,
+        'the held run done',
+      )
+      await wraps('Succeeded')
+      await phone.shot('n27-390-chip.png')
+
+      // The rest of home-queue-motion.mp4, a recording for each part.
+      const films = ['n27-queue']
+      const film = async (page: Browser, name: string): Promise<void> => {
+        await page.command('startRecording', name)
+        films.push(name)
+        await pause()
+      }
+      const cut = async (page: Browser): Promise<void> => {
+        await page.command('stopRecording')
+        keepRecording(films.at(-1)!, `${films.at(-1)!}.mp4`)
+      }
+
+      // 10. The text filter drops a project's card and brings it back.
+      await film(wide, 'n27-filter')
+      for (const [text, done] of [
+        ['aurora', `${card('tools')} == null`],
+        ['', `${card('tools')} != null`],
+      ] as const) {
+        const filtered = await paintedFrames(
+          wide,
+          `Filter by "${text}"`,
+          {
+            tools: height(`${card('tools')}?.closest('.m-grow')`),
+            aurora: place(card('aurora')),
+          },
+          3_000,
+          async () =>
+            await fill(wide, 'input[aria-label="Filter app IDs"]', text),
+          done,
+        )
+        eases(`The text filter, "${text}"`, filtered, 'tools', 'aurora')
+      }
+
+      // 11. A platform's answer held back half a second: tiles, cards and
+      // panels dim together, and rise to full over several frames.
+      const holdAnswers = async (page: Browser): Promise<void> =>
+        void (await page.script(
+          "const read = Response.prototype.text; Response.prototype.text = async function () { const text = await read.call(this); if (this.url.includes('/api/v2/dashboard')) await new Promise((done) => setTimeout(done, 500)); return text }",
+        ))
+      const option = async (page: Browser, name: string): Promise<void> =>
+        void (await page.script(
+          `[...document.querySelectorAll('.m-filter button')].find((e) => e.textContent.startsWith('${name} ')).click()`,
+        ))
+      const settled = (name: string): string =>
+        `document.querySelector('.m-stale[data-stale]') == null && [...document.querySelectorAll('.m-filter button')].find((e) => e.textContent.startsWith('${name} ')).ariaPressed === 'true'`
+      await holdAnswers(wide)
+      for (const [name, dropped] of [
+        ['Android', true],
+        ['All', false],
+      ] as const) {
+        const shifted = await paintedFrames(
+          wide,
+          `The ${name} pill`,
+          {
+            tiles: `100 * getComputedStyle(${TILES}).opacity`,
+            panels:
+              "100 * getComputedStyle(document.querySelector('.m-split')).opacity",
+            aurora: height(`${card('aurora')}?.closest('.m-grow')`),
+          },
+          5_000,
+          async () => {
+            await option(wide, name)
+            await pause(200)
+          },
+          `${settled(name)} && (${card('aurora')} == null) === ${String(dropped)}`,
+        )
+        eases(`The ${name} pill`, shifted, 'aurora')
+        for (const key of ['tiles', 'panels']) {
+          const series = shifted.map((frame) => frame[key]!)
+          const dim = series.lastIndexOf(Math.min(...series))
+          assert(series[dim]! < 60, `${key} dim: ${series[dim]}`)
+          const rise = series.slice(dim)
+          assert.equal(rise.at(-1), 100, `${key} back to full`)
+          assert(
+            rise.filter((at) => at > 57 && at < 98).length >= 2,
+            `${key} rise over several frames: ${rise.slice(0, 30).join(' ')}`,
+          )
+        }
+      }
+
+      await cut(wide)
+
+      // 12. At 390 px the names under the Projects tile collapse and grow back.
+      const FOOT = "document.querySelector('.m-tiles .m-stat > .m-grow')"
+      await holdAnswers(phone)
+      await film(phone, 'n27-names')
+      for (const name of ['Android', 'All'])
+        eases(
+          `The Projects tile’s names at 390 px, ${name}`,
+          await paintedFrames(
+            phone,
+            `The ${name} pill at 390`,
+            {
+              names: height(FOOT),
+              pills: place("document.querySelector('.m-filter')"),
+              cards: place("document.querySelector('.m-split')"),
+            },
+            5_000,
+            async () => {
+              await option(phone, name)
+              await pause(200)
+            },
+            settled(name),
+          ),
+          'names',
+          'pills',
+          'cards',
+        )
+
+      await cut(phone)
+
+      // 13. From one project to all: Android's pill grows in from no width,
+      // those after it sliding, and the project's chip goes, the thumb on All.
+      for (const [page, width] of [
+        [wide, 1440],
+        [phone, 390],
+      ] as const) {
+        await page.open('/projects?project=aurora')
+        await holds(
+          page,
+          `${card('aurora')} != null && document.querySelector('.m-dashboard__project button') != null`,
+          'one project',
+        )
+        if (page === phone)
+          await page.script(
+            "document.documentElement.style.scrollbarWidth = 'none'",
+          )
+        await pause()
+        const pillOf = (name: string): string =>
+          `[...document.querySelectorAll('.m-filter button')].find((e) => e.textContent.startsWith('${name} '))`
+        assert.equal(await value(page, `${pillOf('Android')} == null`), 'true')
+        await film(page, `n27-one-${width}`)
+        const whole = await paintedFrames(
+          page,
+          `Every project at ${width}`,
+          {
+            android: `(${box(pillOf('Android'))}?.width ?? 0)`,
+            after: `${pillOf('macOS')}.offsetLeft`,
+            chip: `${box("document.querySelector('.m-dashboard__project')")}.width`,
+            pressed: `document.querySelector('.m-filter button[aria-pressed="true"]').textContent.startsWith('All') ? 1 : 0`,
+          },
+          4_000,
+          async () =>
+            void (await page.script(
+              "document.querySelector('.m-dashboard__project button').click()",
+            )),
+          `${pillOf('Android')} != null && document.querySelector('.m-dashboard__project button') == null`,
+        )
+        await cut(page)
+        const all = eases(
+          `Every project at ${width} px`,
+          whole,
+          'android',
+          'after',
+          'chip',
+        )
+        assert(all.android!.from === 0 && all.chip!.to === 0)
+        assert(whole.every((frame) => frame.pressed === 1))
+        assert.equal(
+          await value(
+            page,
+            "(() => { const track = document.querySelector('.m-filter'); track.scrollLeft = track.scrollWidth; const [a, b] = [track.getBoundingClientRect(), track.lastElementChild.getBoundingClientRect()]; const last = [...track.querySelectorAll('button')].at(-1).getBoundingClientRect(); track.scrollLeft = 0; return last.right <= a.right + 0.5 && b.width >= 0 })()",
+          ),
+          'true',
+          `the last pill at ${width}`,
+        )
+        assert.equal(await value(page, fits), 'true', String(width))
+      }
+
+      // One film of them all, the phone's in the middle of the frame.
+      execFileSync('ffmpeg', [
+        '-y',
+        '-loglevel',
+        'error',
+        ...films.flatMap((name) => [
+          '-i',
+          path.join(artifacts!, `${name}.mp4`),
+        ]),
+        '-filter_complex',
+        [
+          ...films.map(
+            (_, n) =>
+              `[${n}:v]fps=60,scale=w='min(1440,iw)':h='min(900,ih)':force_original_aspect_ratio=decrease,pad=1440:900:(ow-iw)/2:(oh-ih)/2:color=white,setsar=1[v${n}]`,
+          ),
+          `${films.map((_, n) => `[v${n}]`).join('')}concat=n=${films.length}:v=1:a=0`,
+        ].join(';'),
+        '-pix_fmt',
+        'yuv420p',
+        path.join(artifacts!, 'home-queue-motion.mp4'),
+      ])
+
+      // 14. A project renamed and its app on more platforms while the page is
+      // open, which a run makes it read again: at 390 px both take more lines.
+      const AURORA = card('aurora')
+      const CHIPS = `${AURORA}.querySelector('.m-approw__platforms:not([data-ghost])')`
+      const TITLE = `${AURORA}.querySelector('.m-project__link .m-arrive:not([data-ghost])')`
+      const changed = await paintedFrames(
+        phone,
+        'A project and its app change',
+        {
+          title: height(`${TITLE}?.parentElement`),
+          chips: height(`${CHIPS}?.parentElement`),
+          card: height(AURORA),
+          fresh: `${CHIPS}.children.length === 5 ? 100 * getComputedStyle(${CHIPS}).opacity : -1`,
+        },
+        12_000,
+        async () => {
+          master.saveProject(localOperator, 'aurora', {
+            name: 'Aurora and the whole northern sky',
+            repository: n27.repo('fixtures/aurora').url,
+            rules,
+            apps: [
+              {
+                bundleId: 'com.example.aurora',
+                name: 'Aurora',
+                platforms: ['ios', 'macos', 'android', 'windows', 'tvos'],
+              },
+            ],
+          })
+          await queued('master', 'hold')
+        },
+        `${CHIPS}.children.length === 5 && ${TITLE}.textContent.includes('northern')`,
+      )
+      eases('A project and its app change', changed, 'title', 'chips', 'card')
+      assert(
+        changed.some((frame) => frame.fresh! > 0 && frame.fresh! < 100),
+        'the platforms fade in',
+      )
+
+      // 15. The warning in both themes, and with text at twice its size.
+      await lapse()
+      for (const [page, name] of [
+        [wide, '1440'],
+        [phone, '390'],
+      ] as const)
+        for (const [where, ready] of [
+          ['/projects', `${BANNER} != null`],
+          ['/settings', `${LIVE} != null`],
+        ] as const) {
+          await page.open(where)
+          await holds(page, ready, `${where} with the warning`)
+          for (const look of ['light', 'dark']) {
+            await page.script(
+              `document.documentElement.dataset.theme = '${look}'`,
+            )
+            assert.equal(await value(page, fits), 'true', `${name} ${look}`)
+            await pause(300)
+            await page.shot(`n27-${where.slice(1)}-${name}-${look}.png`)
+          }
+          await page.script("document.documentElement.style.fontSize = '200%'")
+          await pause()
+          assert.equal(await value(page, fits), 'true', `${name} at 200%`)
+          await page.shot(`n27-${where.slice(1)}-${name}-200.png`)
+          await page.script("document.documentElement.style.fontSize = ''")
+        }
+
+      // 16. On the smallest phone at that size every text is whole, and
+      // each project's pill inside its card.
+      const small = await opened('mason-n27-320', '320x700')
+      await small.script("document.documentElement.style.fontSize = '200%'")
+      await pause()
+      assert.equal(await value(small, fits), 'true', '320 at 200%')
+      assert.equal(await value(small, clipped), '[]', 'whole at 320')
+      assert.equal(
+        await value(
+          small,
+          "[...document.querySelectorAll('.m-card__header .m-status')].filter((e) => { const [a, b] = [e.getBoundingClientRect(), e.closest('.m-card').getBoundingClientRect()]; return a.left < b.left || a.right > b.right }).map((e) => e.textContent).join()",
+        ),
+        '',
+        'the pills',
+      )
+      await small.shot('n27-projects-320-200.png')
+    } finally {
+      writeFileSync(gate, '')
+      writeFileSync(path.join(root, 'n27-home-frames.log'), log.join('\n'))
+      for (const page of pages) await page.close()
+      await n27.close()
+      await apple.close()
+    }
+  })
+
   it('N21 a pool’s sheet sets when builders and testers retire apart: Tester grows its four fields in, and the row’s line says what was saved', async () => {
     const rig = await testerRig(path.join(root, 'n21'))
     const { c: n21 } = rig
@@ -11331,7 +12269,7 @@ export async function page(ctx: Stage) {
     const form = () => document.querySelector('dialog[open] .m-testdevices__filter')
     const rect = (element) => element.getBoundingClientRect()
     const options = () => [...form().querySelectorAll('.m-filter__opt, label')]
-    const words = (option) => (option.matches('label') ? option.querySelector('span') : option).firstChild.textContent.trim()
+    const words = (option) => option.querySelector('span').firstChild.textContent.trim()
     const named = (name) => options().find((option) => words(option) === name)
     const live = (element) => element.querySelector('.m-arrive:not([data-ghost])').textContent
     const said = (option) => words(option) + ' ' + live(option.querySelector('.m-count'))

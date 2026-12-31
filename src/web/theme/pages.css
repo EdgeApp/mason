@@ -4,20 +4,34 @@
 /* Projects & apps. */
 .m-card__header--top { align-items: flex-start; }
 .m-project__link { color: var(--m-text); }
+.m-project__link > .m-resize { flex: 1; min-width: 0; }
+/* At its start: stretched, the pill would follow the height that follows it. */
+.m-project__hook { display: flex; align-items: flex-start; }
 .m-project__link:hover { color: var(--m-text); text-decoration: none; }
 .m-project__link:hover h2 { text-decoration: underline; }
 .m-stack--tight { --m-gap: var(--m-space-3); }
 .m-card__section { padding: 0 var(--m-space-6) var(--m-space-2); }
-.m-card__body--after { padding-top: 0; }
+.m-card__body--before { padding-bottom: 0; }
 @container main (max-width: 37.49rem) { .m-card__section { padding-left: var(--m-space-5); padding-right: var(--m-space-5); } }
 .m-approw__id { font-weight: 600; overflow-wrap: anywhere; }
-.m-approw__platforms { margin-top: var(--m-space-2); }
+.m-approw__platforms:not(:empty) { padding-top: calc(var(--m-space-2) + 2px); }
+/* A name wider than its line breaks in its chip: a phone at large text. */
+.m-approw__platforms > .m-chip { white-space: normal; overflow-wrap: anywhere; }
+/* The narrowest phone at double text: the glyph goes above, so a platform's name keeps its line. */
+@container main (max-width: 11.99rem) { .m-approw { grid-template-columns: minmax(0, 1fr); } }
 .m-queue__entry { flex-direction: column; align-items: stretch; gap: var(--m-space-3); }
+/* The progress bar, with the gap above it: none where a row has no bar. */
+.m-queue__entry > .m-resize { margin-top: calc(-1 * var(--m-space-3)); }
+.m-queue__bar:not(:empty) { padding-top: var(--m-space-3); }
 .m-queue__name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
 .m-progress__running { --bar: var(--m-running-solid); }
 .m-chip--remove { cursor: pointer; --h: 2rem; }
 .m-chip--remove:hover { background: var(--m-surface-hover); }
 .m-chip--remove:focus-visible { outline: 2px solid var(--m-focus-ring); outline-offset: 2px; }
+/* The project chip after the platform pills: with none, no gap either. */
+.m-dashboard__project { display: inline-flex; transition: margin var(--m-dur-base) var(--m-ease-gentle); }
+.m-dashboard__project:not([data-open]) { margin-left: calc(-1 * var(--m-space-3)); }
+@media (prefers-reduced-motion: reduce) { .m-dashboard__project { transition: none; } }
 .m-dashboard__filter { width: min(100%, 16rem); }
 @container main (max-width: 37.49rem) { .m-dashboard__filter { width: 100%; } }
 .m-stat__icon { color: var(--m-accent-soft-text); font-size: 2rem; }

@@ -3,9 +3,11 @@
 // signed out (Apple ID and password), waiting for Apple's two-factor code
 // (Send a new code once it expired, or Sign in again), signed in (Sign in
 // again reveals the form with the Apple ID filled in) —
-// with Apple's notice, and each team's signing: being set up, failed, not
-// set up (Set up) or set up with its key and certificate, and Check signing
-// again for a chosen team. Forms need apple.change.
+// with Apple's notice as a warning, and each team's signing: being set up,
+// failed, not set up (Set up) or set up with its key and certificate, and
+// Check signing again for a chosen team. Forms need apple.change. One state's
+// form gives way to the next's, and the notice, the failures and the parts
+// that come and go grow in and collapse.
 import {
   useEffect,
   useState,
@@ -31,6 +33,7 @@ import {
 } from '../../../../shared/api/settings.js'
 import { useApi } from '../../../api/context.js'
 import { useResource } from '../../../hooks/useResource.js'
+import { Banner } from '../../../ui/Banner.js'
 import { Button } from '../../../ui/Button.js'
 import {
   FormError,
@@ -38,9 +41,16 @@ import {
   SelectInput,
   TextInput,
 } from '../../../ui/Field.js'
+import { Resize, Reveal } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
+import {
+  bringIntoView,
+  HeaderPill,
+  readState,
+  SwapText,
+} from '../nodes/parts.js'
 import {
   day,
   Failure,
@@ -55,6 +65,38 @@ const refusal = (session: AppleSession): string | undefined =>
   session.state === 'failed' || session.state === 'expired'
     ? (session.error ?? session.notice ?? 'Apple refused the sign-in.')
     : undefined
+
+/**
+ * A form's inline error, growing in and out: it takes focus, and shows whole
+ * once it has grown. The card's forms share the one ref: a failure that
+ * collapses lets go of it only while it still holds its own element, not one
+ * that has failed since.
+ */
+function RevealedFailure({
+  actions,
+  name,
+}: {
+  actions: Actions
+  name: string
+}): JSX.Element {
+  const message = actions.failed(name)
+  const { error } = actions
+  const hold = (own: HTMLParagraphElement): (() => void) => {
+    error.current = own
+    return () => {
+      if (error.current === own) error.current = null
+    }
+  }
+  return (
+    <Reveal open={message != null} reach>
+      {message != null && (
+        <div onFocus={(event) => bringIntoView(event.target)}>
+          <FormError ref={hold}>{message}</FormError>
+        </div>
+      )}
+    </Reveal>
+  )
+}
 
 /** The Apple ID and password; signed in, the Apple ID is filled in. */
 function SignInForm({
@@ -126,7 +168,7 @@ function SignInForm({
         autoComplete="current-password"
         required
       />
-      <Failure actions={actions} name="signIn" />
+      <RevealedFailure actions={actions} name="signIn" />
       <div className="m-form__actions">
         <Button
           variant="primary"
@@ -177,32 +219,34 @@ function CodeForm({
   }
   return (
     <form
-      className="m-row m-settings__codeform"
+      className="m-stack"
       aria-label="Send the two-factor code"
       noValidate
       onSubmit={(event) => void submit(event)}
     >
-      <TextInput
-        label="Two-factor code"
-        value={code}
-        onChange={setCode}
-        error={error}
-        inputMode="numeric"
-        autoComplete="one-time-code"
-        pattern="[0-9]{6}"
-        maxLength={6}
-        code
-        required
-      />
-      <Button
-        variant="primary"
-        type="submit"
-        icon="lock"
-        busy={actions.busy === 'code'}
-      >
-        Send code to the master
-      </Button>
-      <Failure actions={actions} name="code" />
+      <div className="m-row m-settings__codeform">
+        <TextInput
+          label="Two-factor code"
+          value={code}
+          onChange={setCode}
+          error={error}
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          pattern="[0-9]{6}"
+          maxLength={6}
+          code
+          required
+        />
+        <Button
+          variant="primary"
+          type="submit"
+          icon="lock"
+          busy={actions.busy === 'code'}
+        >
+          Send code to the master
+        </Button>
+      </div>
+      <RevealedFailure actions={actions} name="code" />
     </form>
   )
 }
@@ -242,16 +286,18 @@ function SignInAgain({
         </Button>
       </div>
       {notes}
-      {again && (
-        <SignInForm
-          appleId={appleId}
-          actions={actions}
-          done={() => {
-            setAgain(false)
-            done()
-          }}
-        />
-      )}
+      <Reveal open={again} reach>
+        {again && (
+          <SignInForm
+            appleId={appleId}
+            actions={actions}
+            done={() => {
+              setAgain(false)
+              done()
+            }}
+          />
+        )}
+      </Reveal>
     </>
   )
 }
@@ -313,7 +359,7 @@ function NewCode({
         actions={actions}
         done={done}
         variant="plain"
-        notes={<Failure actions={actions} name="resend" />}
+        notes={<RevealedFailure actions={actions} name="resend" />}
       >
         <Button
           variant="secondary"
@@ -631,55 +677,83 @@ function AppleBody({
   // Each new code Apple sends starts the code field empty.
   const [codes, setCodes] = useState(0)
   const failures = Object.values(signing.failures)
+  const signedIn = signing.signedIn && signing.setup != null
+  const who = signing.appleId ?? 'the Apple ID'
   return (
     <div className="m-card__body m-stack">
-      <p className="m-t-callout m-settings__status">
+      <SwapText
+        text={`${signing.signedIn} ${signing.needsCode} ${who}`}
+        className="m-t-callout m-settings__status"
+      >
         {signing.signedIn ? (
           <>
-            Signed in as <strong>{signing.appleId ?? 'the Apple ID'}</strong>.
+            Signed in as <strong>{who}</strong>.
           </>
         ) : signing.needsCode ? (
           <>
             Not signed in. Apple sent a six-digit code to the devices of{' '}
-            <strong>{signing.appleId ?? 'the Apple ID'}</strong>.
+            <strong>{who}</strong>.
           </>
         ) : (
           'Not signed in.'
         )}
-      </p>
-      {signing.notice != null && (
-        <div className="m-callout m-settings__notice">
-          <Icon name="warning" />
-          <span>{signing.notice}</span>
-        </div>
-      )}
-      {change &&
-        (signing.needsCode ? (
-          <>
-            <CodeForm key={codes} actions={actions} done={done} />
-            <NewCode
-              appleId={signing.appleId}
-              actions={actions}
-              done={done}
-              sent={() => setCodes((was) => was + 1)}
-            />
-          </>
-        ) : signing.signedIn ? (
-          <SignInAgain
-            appleId={signing.appleId}
-            actions={actions}
-            done={done}
-            variant="secondary"
+      </SwapText>
+      <Reveal open={signing.notice != null}>
+        {signing.notice != null && (
+          <Banner
+            tone="warning"
+            compact
+            title={<SwapText text={signing.notice} />}
           />
-        ) : (
-          <SignInForm appleId={signing.appleId} actions={actions} done={done} />
-        ))}
-      {signing.signedIn && signing.setup != null ? (
-        <Signing signing={signing} change={change} done={done} />
-      ) : (
-        // Signed out, a team whose setup failed is still shown, and a
-        // disconnected team can still be connected.
-        <>
+        )}
+      </Reveal>
+      {change && (
+        <Resize>
+          <div
+            className="m-swap"
+            key={
+              signing.needsCode ? 'code' : signing.signedIn ? 'in' : 'signIn'
+            }
+          >
+            {signing.needsCode ? (
+              <>
+                <CodeForm key={codes} actions={actions} done={done} />
+                <NewCode
+                  appleId={signing.appleId}
+                  actions={actions}
+                  done={done}
+                  sent={() => setCodes((was) => was + 1)}
+                />
+              </>
+            ) : signing.signedIn ? (
+              <SignInAgain
+                appleId={signing.appleId}
+                actions={actions}
+                done={done}
+                variant="secondary"
+              />
+            ) : (
+              <SignInForm
+                appleId={signing.appleId}
+                actions={actions}
+                done={done}
+              />
+            )}
+          </div>
+        </Resize>
+      )}
+      <Reveal open={signedIn} reach>
+        {signedIn && <Signing signing={signing} change={change} done={done} />}
+      </Reveal>
+      {/* Signed out, a team whose setup failed is still shown, and a
+          disconnected team can still be connected. */}
+      <Reveal
+        open={
+          !signedIn && (failures.length > 0 || signing.disconnected.length > 0)
+        }
+        reach
+      >
+        <div className="m-stack">
           {failures.map((failure) => (
             <div key={failure} className="m-callout m-settings__notice">
               <Icon name="error" />
@@ -692,8 +766,8 @@ function AppleBody({
             change={change}
             done={done}
           />
-        </>
-      )}
+        </div>
+      </Reveal>
     </div>
   )
 }
@@ -719,24 +793,28 @@ export function AppleCard({ change }: { change: boolean }): JSX.Element {
       icon="key"
       title="Apple ID for Xcode downloads"
       actions={
-        data == null ? undefined : (
-          <StatusPill
-            status={
-              data.needsCode
+        <HeaderPill
+          status={
+            data == null
+              ? undefined
+              : data.needsCode
                 ? 'needs_code'
                 : data.signedIn
                   ? 'signed_in'
                   : 'signed_out'
-            }
-          />
-        )
+          }
+        />
       }
     >
-      <Read read={read} what="The Apple ID">
-        {(signing) => (
-          <AppleBody signing={signing} change={change} done={read.reload} />
-        )}
-      </Read>
+      <Resize>
+        <div className="m-swap" key={readState(read)}>
+          <Read read={read} what="The Apple ID">
+            {(signing) => (
+              <AppleBody signing={signing} change={change} done={read.reload} />
+            )}
+          </Read>
+        </div>
+      </Resize>
     </SettingsCard>
   )
 }

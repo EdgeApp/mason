@@ -124,7 +124,14 @@ export function backupNotice(master: Master, actor: Actor): string | undefined {
   )
 }
 
-/** The master's shell status for a caller: its workers, and the banners that apply. */
+/** Why the Apple ID needs a sign-in, for the administrators who can see to it; managers have it in their notifications. */
+function appleNotice(master: Master, actor: Actor): string | undefined {
+  return actor.role === 'admin' && can(actor, 'apple.change')
+    ? master.appleWarning()
+    : undefined
+}
+
+/** The master's shell status for a caller: its workers, the banners that apply, and the Apple ID's warning. */
 export function masterStatus(
   master: Master,
   actor: Actor,
@@ -147,6 +154,7 @@ export function masterStatus(
   // For those who read the budget; the dollars stay out, as they change on every pass.
   const budget = can(actor, 'settings.read')
   const cloudBudget = budget ? master.pools.budgetLevel() : undefined
+  const apple = appleNotice(master, actor)
   return {
     node: 'master',
     cluster: cluster(master).status,
@@ -155,6 +163,7 @@ export function masterStatus(
     ...(budget && cloudBudget == null && master.pools.budgetPending()
       ? { cloudBudgetPending: true as const }
       : {}),
+    ...(apple == null ? {} : { appleNotice: apple }),
   }
 }
 

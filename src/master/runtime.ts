@@ -856,8 +856,7 @@ export class Master {
       nodeType: (name): NodeType | undefined =>
         storedNodeType(this.settings.value('nodeTypes')?.[name]),
       appleXcodes: (): AppleXcode[] => this.apple.cachedXcodes(),
-      masterChecklist: (): ChecklistItem[] =>
-        masterChecklist(this.apple.status(), this.nodeStates.wantsXcode()),
+      masterChecklist: (): ChecklistItem[] => this.appleSteps(),
       inventoryStored: (fingerprint): void => {
         storedFacts.forget(fingerprint)
       },
@@ -2238,7 +2237,7 @@ export class Master {
 
   /** What needs a person on the master, for `mason status` and the dashboard. */
   notices(): string[] {
-    const apple = this.apple.status()
+    const apple = this.appleWarning()
     const cloud = this.pools.notice()
     const backup = this.configured() ? this.backups.notice() : undefined
     const ca = this.sshCa.notice()
@@ -2247,7 +2246,7 @@ export class Master {
       ...(backup == null ? [] : [backup]),
       ...(mesh == null ? [] : [mesh]),
       ...this.appleSigning.notices(),
-      ...(apple.notice == null ? [] : [apple.notice]),
+      ...(apple == null ? [] : [apple]),
       ...(cloud == null ? [] : [cloud]),
       ...this.testStorage.notices(),
       ...(ca == null ? [] : [ca]),
@@ -2380,6 +2379,16 @@ export class Master {
     return undefined
   }
 
+  /** The Apple ID's sign-in, while a person must see to it. */
+  private appleSteps(): ChecklistItem[] {
+    return masterChecklist(this.apple.status(), this.nodeStates.wantsXcode())
+  }
+
+  /** Why someone must sign the Apple ID in, for Projects & apps and the notices; undefined while no one needs to. */
+  appleWarning(): string | undefined {
+    return this.appleSteps()[0]?.title
+  }
+
   /**
    * A node's last inventory summary and update state, for the nodes API. A
    * caller that asks about many nodes reads the current release once.
@@ -2394,12 +2403,9 @@ export class Master {
     const inventory = this.scheduler.inventoryOf(fingerprint)
     const update = this.updates.state(fingerprint, releases)
     const nomac = this.registry.get(fingerprint)?.host.startsWith('nomac:')
-    const checklist = [
-      ...(inventory?.checklist ?? []).map((item) =>
-        nomac === true && item.id === 'helper' ? NOMAC_HELPER : item,
-      ),
-      ...masterChecklist(this.apple.status(), this.nodeStates.wantsXcode()),
-    ]
+    const checklist = (inventory?.checklist ?? []).map((item) =>
+      nomac === true && item.id === 'helper' ? NOMAC_HELPER : item,
+    )
     const managedBy = this.nodeManager(fingerprint)
     const monitor = this.nodeMonitors.view(fingerprint)
     return {

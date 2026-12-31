@@ -1445,8 +1445,10 @@ node that cannot read its figures says why in its log.
 `inventory.system`, whose log and package list can be long; the Nodes page
 reads it every 30 seconds. Any other `brief` is a 400.
 
-`checklist` lists manual steps that block the node; `reconcile` (the progress
-of its software) and `update` appear when there is something to report.
+`checklist` lists manual steps on the node that hold stages back. The Apple
+ID's sign-in is not among them: administrators have it as the shell status's
+`appleNotice`. `reconcile` (the progress of its software) and `update` appear
+when there is something to report.
 `update` is the last release the master sent a worker, or asked a host
 installed by hand to install: `{ "version": "2.18.0", "status": "sending",
 "at": 1793453600000 }`. `status` is `sending`, `installed`, or `failed` with a
@@ -3024,9 +3026,12 @@ is the highest share of the monthly cloud budget passed that warns: `50`,
 absent under all of them and while the spend cannot be read. While it is
 absent only because a master that has just started has not read the spend
 yet, `cloudBudgetPending` is `true` for the same callers, and a client keeps
-the level it last had. The `/live`
-`status` subscription sends the same object when it changes, so a page
-hears of each threshold as it is passed.
+the level it last had. On the master an administrator's answer also has
+`appleNotice`, one sentence, while the Apple ID for Xcode downloads needs a
+sign-in: its session lapsed, Apple asks for a code or refused it, or none is
+signed in and a node type wants an Xcode. An API key needs `apple.change`
+for it too. The `/live` `status` subscription sends the same object when it
+changes, so a page hears of each threshold as it is passed.
 
 ```ts
 import type { StatusInfo } from "@mason/api";
@@ -3057,7 +3062,7 @@ export const host: StatusInfo = {
 **`GET /api/v2/notifications`** lists the approvals waiting for the caller
 (those whose roles include theirs, `admin` and `manager` when the approval
 names none), and on the master, for managers and
-administrators, its notices (the Apple two-factor code, the cloud budget,
+administrators, its notices (the Apple ID's sign-in, the cloud budget,
 node checklists, Apple setup, the backup reminder):
 
 ```ts

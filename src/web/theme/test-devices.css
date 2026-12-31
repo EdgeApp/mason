@@ -128,4 +128,6 @@
 .m-testdevices__load { display: block; }
 /* A value that ends its line moves nothing as its width changes, so it only cross-fades. One with text after it, and the state's pill, ease. */
 [data-vm] .m-resize--width:last-child:not(.m-testdevices__state),
-.m-nodes__monitor .m-resize--width:last-child { transition: none; }
+.m-nodes__monitor .m-resize--width:last-child,
+.m-queue__entry > .m-t-subhead > .m-resize--width:last-child,
+.m-builds__age > .m-resize--width:last-child { transition: none; }
