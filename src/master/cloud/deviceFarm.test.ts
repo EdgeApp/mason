@@ -1359,7 +1359,10 @@ describe('Device Farm: the ledger', function () {
 
   it('an open row counts at most its account’s session length, and with Device Farm off the hourly reconcile closes a stale one at it', async () => {
     f = await deviceFarmMaster({ noEngine: true })
-    // Far enough into the month for a row 200 minutes old.
+    // Far enough into the month for a row 200 minutes old, and far enough
+    // from its end for the month to be the same a day later.
+    const left = monthEnd(f.now()) - f.now()
+    if (left <= 25 * 60 * MINUTE) f.advance(left)
     if (f.now() - monthStart(f.now()) < 300 * MINUTE) f.advance(300 * MINUTE)
     await change(f, { account: 'df', limits: { df: { sessionMinutes: 30 } } })
     const { ledger } = f.master.deviceFarm
