@@ -376,6 +376,8 @@ class Bench {
   readonly reader = new FakeReader()
   readonly sent: NodeReading[] = []
   readonly lines: string[] = []
+  /** What `onReading` was told. */
+  readonly told: NodeReading[] = []
   link: Link | undefined
   readonly monitor: NodeMonitor
   constructor(settings: NodeMonitorSettings = {}) {
@@ -385,6 +387,7 @@ class Bench {
       reader: this.reader,
       ...settings,
       link: (): Link | undefined => this.link,
+      onReading: (reading): void => void this.told.push(reading),
       log: (line): void => void this.lines.push(line),
     })
   }
@@ -613,6 +616,34 @@ describe('A node’s monitor', () => {
       bench.sent.map(({ ageMs }) => ageMs),
       [7000],
     )
+    await bench.monitor.stop()
+  })
+
+  it('U3 tells its own process each reading, with a link or none, and no reading twice', async () => {
+    const bench = new Bench()
+    const { link } = bench
+    bench.link = undefined
+    await bench.start()
+    // The baseline is no reading.
+    assert.deepEqual(bench.told, [])
+    await bench.pass(30)
+    bench.use(48)
+    await bench.pass(120)
+    assert.deepEqual(bench.sent, [])
+    assert.deepEqual(
+      bench.told.map(({ cpuPercent, ageMs }) => [cpuPercent, ageMs]),
+      [
+        [0, 0],
+        [10, 0],
+      ],
+    )
+    bench.link = link
+    bench.monitor.configured(link!)
+    await settle()
+    assert.equal(bench.sent.length, 1)
+    assert.equal(bench.told.length, 2)
+    await bench.pass(120)
+    assert.deepEqual(bench.last(), bench.told[2])
     await bench.monitor.stop()
   })
 

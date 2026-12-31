@@ -1,6 +1,10 @@
-import type { TestMachineMonitor } from '../../shared/api/testMachines.js'
+import type {
+  LoadPoint,
+  TestMachineMonitor,
+} from '../../shared/api/testMachines.js'
 import type { MasterDatabase } from '../database.js'
 import { TESTER_DEFAULTS, type TesterSettings } from '../cloud/pools.js'
+import { LoadHistory } from '../loadHistory.js'
 import {
   cpuBetween,
   idleStart,
@@ -193,6 +197,8 @@ export interface MachineMonitorsOptions {
  */
 export class MachineMonitors implements MonitorUse {
   private readonly machines = new Map<string, Watched>()
+  /** Each machine's readings of the last hour, by its id. */
+  private readonly hours = new LoadHistory(() => this.now())
   private readonly gate = new Gate(AT_ONCE)
   private readonly stopping = new AbortController()
   private timer: NodeJS.Timeout | undefined
@@ -201,11 +207,14 @@ export class MachineMonitors implements MonitorUse {
   private readonly retiring = new Map<string, Promise<void>>()
   private readonly destroying = (id: string): void => {
     this.machines.delete(id)
+    this.hours.delete(id)
   }
   private readonly held = (id: string): void => {
     const watched = this.machines.get(id)
     if (watched == null) return
     watched.epoch++
+    // A restore brings back an older disk: its hour begins again.
+    this.hours.delete(id)
     // The idle time starts again at the first reading after the hold. The
     // figures until then would be of before it, a restored disk's of the old.
     watched.samples = []
@@ -253,6 +262,11 @@ export class MachineMonitors implements MonitorUse {
           : { idleEndsAt: since + minutes * MINUTE_MS }),
       }
     }
+  }
+
+  /** A machine's readings of the last hour, oldest first. */
+  history(id: string): LoadPoint[] {
+    return this.hours.points(id)
   }
 
   touch(id: string): void {
@@ -414,7 +428,7 @@ export class MachineMonitors implements MonitorUse {
     if (error == null) delete kept.error
     else kept.error = error
     if (seen == null) return false
-    this.keep(kept, seen)
+    this.keep(id, kept, seen)
     return true
   }
 
@@ -444,6 +458,7 @@ export class MachineMonitors implements MonitorUse {
 
   /** Adds a reading: its figures, and what later ones are measured against. */
   private keep(
+    id: string,
     watched: Watched,
     { reading, at }: { reading: MonitorReading; at: number },
   ): void {
@@ -501,6 +516,7 @@ export class MachineMonitors implements MonitorUse {
             }),
       },
     }
+    this.hours.add(id, watched.latest.view)
   }
 
   /**

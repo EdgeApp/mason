@@ -283,11 +283,12 @@ export interface NodeMonitorSettings {
 const round = (value: number): number => Number(value.toFixed(2))
 
 /**
- * Reads how busy this computer is, for a worker or host, and sends it to the
- * master as `node.monitor`: first after 30 seconds, then every 2 minutes, and
- * the latest again on each new link. CPU and bandwidth are averages since
- * the reading before, measured on a clock that never steps, and
- * `cpuPeakPercent` is the busiest 30 seconds in that time. Nothing is stored.
+ * Reads how busy this computer is, and sends it to the master as
+ * `node.monitor`: first after 30 seconds, then every 2 minutes, and the
+ * latest again on each new link. A master is told its own by `onReading`.
+ * CPU and bandwidth are averages since the reading before, measured on a
+ * clock that never steps, and `cpuPeakPercent` is the busiest 30 seconds in
+ * that time. Nothing is stored.
  */
 export class NodeMonitor {
   private readonly clock: EngineClock
@@ -321,6 +322,8 @@ export class NodeMonitor {
   constructor(
     private readonly options: NodeMonitorSettings & {
       link: () => Link | undefined
+      /** Told each reading as it is taken, with a link or without one. */
+      onReading?: (reading: NodeReading) => void
       log: (line: string) => void
     },
   ) {
@@ -431,6 +434,7 @@ export class NodeMonitor {
         }),
       },
     }
+    this.options.onReading?.({ ...this.latest.figures, ageMs: 0 })
     this.send(this.options.link())
   }
 
