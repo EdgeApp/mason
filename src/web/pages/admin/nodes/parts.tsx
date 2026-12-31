@@ -121,6 +121,21 @@ export function StatePill({
   )
 }
 
+/**
+ * A `StatePill` at the end of a card's header: on a narrow page it has the
+ * line under the title at every width it takes, so neither it nor the title
+ * changes line as its state does, and its line grows in with the first state.
+ */
+export function HeaderPill(
+  props: Parameters<typeof StatePill>[0],
+): JSX.Element {
+  return (
+    <Resize className="m-resize--group">
+      <StatePill {...props} />
+    </Resize>
+  )
+}
+
 /** Text on lines of its own: new text fades in over the old while the height eases. */
 export function SwapText({
   text,

@@ -415,7 +415,9 @@ describe('Host storage on the Nodes page', () => {
     assert.equal(within(storage).queryAllByRole('button').length, 0)
     assert(!app.node.requests.includes(`GET ${STORAGE}`))
     const host = await hostCard()
-    const pill = host.querySelector('header .m-resize--width') as HTMLElement
+    const pill = host.querySelector(
+      'header > .m-resize--group > .m-resize--width',
+    ) as HTMLElement
     within(pill).getByText('No host yet')
     const body = within(host).getByText(/A Mason host holds the builds/)
     assert(swaps(body))
