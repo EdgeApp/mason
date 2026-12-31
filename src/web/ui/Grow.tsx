@@ -19,6 +19,7 @@ import {
   createRef,
   useEffect,
   useLayoutEffect,
+  useReducer,
   useRef,
   useState,
   type AnimationEvent,
@@ -195,6 +196,19 @@ export interface LeavingItem<T> {
   onClosed: () => void
 }
 
+type Key = string | number
+
+/**
+ * A row's `onClosed`, made here so that it holds nothing of the render that
+ * first drew the row: kept for as long as the row is, it would keep that
+ * render's list, and through that every list before it.
+ */
+const closerOf =
+  (key: Key, closed: Set<Key>, redraw: () => void) => (): void => {
+    closed.add(key)
+    redraw()
+  }
+
 /**
  * A list's rows, kept while they leave: the items in order, plus each item
  * that left, at its last place with its last value and `present: false`,
@@ -207,17 +221,16 @@ export interface LeavingItem<T> {
  */
 export function useLeaving<T>(
   items: readonly T[],
-  keyOf: (item: T) => string | number,
+  keyOf: (item: T, at: number) => string | number,
 ): Array<LeavingItem<T>> {
-  type Key = string | number
   /** The rows last committed, leaving ones included. */
   const shown = useRef<Array<{ key: Key; item: T }>>([])
   /** The keys whose rows may be open: the first render's, and each arrival once its frame has passed. */
   const opened = useRef<Set<Key> | null>(null)
   /** Rows that settled closed since the last commit, to forget. */
   const closed = useRef(new Set<Key>())
-  const [, redraw] = useState(0)
-  const now = items.map((item) => ({ key: keyOf(item), item }))
+  const [, redraw] = useReducer((n: number) => n + 1, 0)
+  const now = items.map((item, at) => ({ key: keyOf(item, at), item }))
   const current = new Set(now.map((entry) => entry.key))
   if (opened.current == null) opened.current = new Set(current)
   const open = opened.current
@@ -248,10 +261,7 @@ export function useLeaving<T>(
   const onClosedOf = (key: Key): (() => void) => {
     let done = forget.current.get(key)
     if (done == null) {
-      done = (): void => {
-        closed.current.add(key)
-        redraw((n) => n + 1)
-      }
+      done = closerOf(key, closed.current, redraw)
       forget.current.set(key, done)
     }
     return done
@@ -263,12 +273,13 @@ export function useLeaving<T>(
     shown.current = rows
       .filter((row) => !closed.current.has(row.key))
       .map(({ key, item }) => ({ key, item }))
-    for (const key of closed.current)
-      if (!current.has(key)) {
-        open.delete(key)
-        forget.current.delete(key)
-      }
+    for (const key of closed.current) if (!current.has(key)) open.delete(key)
     closed.current.clear()
+    // Also a row that came and went before its frame, as every row does on a
+    // page that is hidden: it never opened, so it never settles closed.
+    const drawn = new Set(rows.map((row) => row.key))
+    for (const key of forget.current.keys())
+      if (!drawn.has(key)) forget.current.delete(key)
   })
   const waiting = arriving.join('\u0000')
   const arrivals = useRef(arriving)
@@ -278,7 +289,7 @@ export function useLeaving<T>(
     // Drawn closed in this frame, opened in the next, so each grows in.
     const frame = requestAnimationFrame(() => {
       for (const key of arrivals.current) open.add(key)
-      redraw((n) => n + 1)
+      redraw()
     })
     return (): void => cancelAnimationFrame(frame)
   }, [waiting, open])
