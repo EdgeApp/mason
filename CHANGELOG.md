@@ -6,6 +6,7 @@
 - fixed: A checkout goes on after the lock files that a killed git left, and in a workspace without an `origin`. Both failed every later build there.
 - fixed: A stage that ends stops the git of its checkout and all that git started, such as a repack, before its slot is free; a `ctx.checkout` still under way ends with its stage.
 - changed: git repacks a checkout at the end of a checkout, about once in 50, not in the background after it. A pack over 256 MB is left as it is.
+- fixed: A power cut soon after a checkout no longer leaves the objects it fetched, or its index, as empty files: git waits until they are on the disk, about 15 ms for a small fetch.
 
 ## 2.19.0 (2026-12-31)
 

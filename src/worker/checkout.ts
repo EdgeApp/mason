@@ -74,22 +74,12 @@ export interface CheckoutOptions {
   lookMs?: number
 }
 
-/**
- * Git configuration in `GIT_CONFIG_COUNT` variables, with some settings more.
- * git repacks only when `tidy` asks, not in the background, where it would
- * change the git directory under whatever comes next. It leaves large packs
- * alone, so that a repack takes seconds.
- */
-function settled(env: Record<string, string>): Record<string, string> {
+/** Adds git configuration to an environment, in `GIT_CONFIG_COUNT` variables. */
+function configured(
+  env: NodeJS.ProcessEnv,
+  settings: string[][],
+): NodeJS.ProcessEnv {
   const count = Number(env.GIT_CONFIG_COUNT ?? 0)
-  const settings = [
-    // The default since git 2.41: what nothing reaches stays in one pack, not in a file each.
-    ['gc.cruftPacks', 'true'],
-    ['maintenance.auto', 'false'],
-    ['gc.autoDetach', 'false'],
-    ['maintenance.autoDetach', 'false'],
-    ['gc.bigPackThreshold', '256m'],
-  ]
   return {
     ...env,
     GIT_CONFIG_COUNT: String(count + settings.length),
@@ -101,6 +91,26 @@ function settled(env: Record<string, string>): Record<string, string> {
     ),
   }
 }
+
+/**
+ * What Mason sets for every git of a checkout.
+ * git repacks only when `tidy` asks, not in the background, where it would
+ * change the git directory under whatever comes next. It leaves large packs
+ * alone, so that a repack takes seconds.
+ * git waits until the objects and the index it writes are on the disk, the
+ * loose objects of one command together. By default a power cut some seconds
+ * after a fetch empties them. Refs are left out: each would wait by itself.
+ */
+const SETTINGS = [
+  // The default since git 2.41: what nothing reaches stays in one pack, not in a file each.
+  ['gc.cruftPacks', 'true'],
+  ['maintenance.auto', 'false'],
+  ['gc.autoDetach', 'false'],
+  ['maintenance.autoDetach', 'false'],
+  ['gc.bigPackThreshold', '256m'],
+  ['core.fsync', 'objects,derived-metadata,index'],
+  ['core.fsyncMethod', 'batch'],
+]
 
 const CUT_SHORT = 'an earlier repair was cut short'
 
@@ -130,12 +140,13 @@ export async function checkout(options: CheckoutOptions): Promise<void> {
   const issued = options.bridge.issue(options.ticket)
   const bridged = {
     ...checkoutEnvironment(),
-    ...settled(
+    ...configured(
       options.bridge.environment(
         issued.id,
         [options.repository, ...options.repositories],
         options.lfs ? options.repository : undefined,
       ),
+      SETTINGS,
     ),
     // Some of what git says is matched. A filter keeps the node's locale.
     LANGUAGE: 'en',
@@ -289,7 +300,9 @@ export async function checkout(options: CheckoutOptions): Promise<void> {
     }
     await git(
       ['submodule', 'update', '--init', '--recursive', '--force', ...depth],
-      pointers,
+      // Each submodule's index would wait for the disk by itself, at every
+      // checkout. A broken one is found and healed.
+      configured(pointers, [['core.fsync', 'objects,derived-metadata']]),
     )
     if (options.mode === 'clean')
       await git(['submodule', 'foreach', '--recursive', 'git clean -ffdxq'])

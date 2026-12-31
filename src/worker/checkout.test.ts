@@ -129,7 +129,7 @@ class Fixture {
     const file = path.join(this.root, `trace-${Math.random()}`)
     this.trace = {
       GIT_TRACE2_EVENT: file,
-      GIT_TRACE2_CONFIG_PARAMS: 'gc.autodetach',
+      GIT_TRACE2_CONFIG_PARAMS: 'core.fsync,core.fsyncmethod,gc.autodetach',
     }
     try {
       await body()
@@ -1367,6 +1367,19 @@ process.stdout.write(error.code)`
     assert(one!.at(-1)! <= two![0]!, JSON.stringify(times))
   })
 
+  it('has git flush the objects and the index it writes', async () => {
+    const f = new Fixture()
+    const trace = await f.traced(async () => await f.checkout(f.first))
+    const fetches = trace
+      .split('\n')
+      .filter((line) => /"core.fsync"/.test(line))
+    assert(fetches.length >= 3, trace)
+    for (const line of fetches)
+      assert.match(line, /"value":"objects,derived-metadata,index"/)
+    assert.match(trace, /"param":"core.fsyncmethod".*"value":"batch"/)
+    assert.equal(git(f.dir, 'config', '--list').includes('fsync'), false)
+  })
+
   it('removes old locks and keeps the git directory; a new lock stays', async () => {
     const f = await new Fixture().used()
     const { ino } = statSync(f.gitDir)
@@ -1717,6 +1730,18 @@ describe('checkout of damaged submodules', function () {
     writeFileSync(path.join(f.subGit, 'mason-unfilled'), '')
     await f.checkout(f.after, { submodules: true })
     f.isAfter(true)
+  })
+
+  it('does not wait for the index of each submodule', async () => {
+    const f = new Nested()
+    const trace = await f.traced(
+      async () => await f.checkout(f.before, { submodules: true }),
+    )
+    const inside = trace
+      .split('\n')
+      .filter((line) => /"core.fsync"/.test(line))
+      .map((line) => (JSON.parse(line) as { value: string }).value)
+    assert(inside.includes('objects,derived-metadata'), trace)
   })
 
   it('keeps the git directory of a submodule under a new name', async () => {
