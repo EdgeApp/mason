@@ -2304,7 +2304,10 @@ export class Master {
   }
 
   /** A node's last inventory summary and update state, for the nodes API. */
-  nodeDetails(fingerprint: string): Record<string, unknown> {
+  nodeDetails(
+    fingerprint: string,
+    { brief = false }: { brief?: boolean } = {},
+  ): Record<string, unknown> {
     const inventory = this.scheduler.inventoryOf(fingerprint)
     const update = this.updates.state(fingerprint)
     const nomac = this.registry.get(fingerprint)?.host.startsWith('nomac:')
@@ -2320,7 +2323,7 @@ export class Master {
       checklist,
       ...(monitor == null ? {} : { monitor }),
       ...(managedBy == null ? {} : { managedBy }),
-      ...this.nodeStates.details(fingerprint),
+      ...(brief ? {} : this.nodeStates.details(fingerprint)),
       ...(inventory == null
         ? {}
         : {
@@ -2332,7 +2335,9 @@ export class Master {
               freeDisk: inventory.freeDisk,
               xcodes: inventory.xcodes ?? [],
               tools: inventory.tools,
-              ...(inventory.system == null ? {} : { system: inventory.system }),
+              ...(brief || inventory.system == null
+                ? {}
+                : { system: inventory.system }),
               ...(inventory.helper == null ? {} : { helper: inventory.helper }),
               ...(inventory.quarantine == null
                 ? {}

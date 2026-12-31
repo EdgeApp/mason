@@ -155,10 +155,11 @@ export function masterApp(context: MasterWebContext): express.Express {
       credentials: master,
       settings: master.settings,
       registry: master.registry,
-      nodeDetails: (fingerprint) => master.nodeDetails(fingerprint),
+      nodeDetails: (fingerprint, options) =>
+        master.nodeDetails(fingerprint, options),
       nodeManager: (fingerprint) => master.nodeManager(fingerprint),
       relayReaches: (actor, machine) => master.relay.reaches(actor, machine),
-      nodes: () => nodeViews(master),
+      nodes: (options) => nodeViews(master, options),
       conditioners: master.conditioners,
       mesh: () => master.mesh.status(),
       meshRename: async (actor, fingerprint, meshName, confirm) =>

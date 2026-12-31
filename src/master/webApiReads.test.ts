@@ -23,6 +23,7 @@ import {
   asSearchResults,
   asStatusInfo,
 } from '../shared/api/index.js'
+import { NODE_CARDS_PATH } from '../shared/api/nodes.js'
 import type { LiveFrame } from '../shared/live.js'
 import type { Role } from '../shared/permissions.js'
 import { FakeLiveSource } from '../test/fakeLiveSource.js'
@@ -114,6 +115,55 @@ describe('Master web API: the pages’ reads', function () {
     // The cluster's workers and banners are not about one project.
     for (const key of [f.keys.scoped, f.keys.release])
       assert.equal((await get('/api/v2/status', { key })).status, 403)
+  })
+
+  it('U6 GET /api/v2/nodes?brief=1, which the Nodes page polls, leaves out the software log and the package list', async () => {
+    const { registry, nodeStates, scheduler } = master.master!
+    const { fingerprint } = registry
+      .list()
+      .find((node) => node.role === 'worker')!
+    const stored = scheduler.inventoryOf(fingerprint)!
+    const apt = Array.from({ length: 3_000 }, (_, n) => `lib-package-${n}`)
+    const reconciled = nodeStates.methods().events!['node.reconciled']!
+    const link = registry.link(fingerprint)!
+    reconciled(
+      {
+        inventory: {
+          ...stored,
+          system: { ...stored.system, apt, runtimes: [], launches: {} },
+        },
+        log: 'x'.repeat(64 * 1024),
+      },
+      link,
+    )
+    try {
+      const nodeAt = async (route: string): Promise<Reply['json']> => {
+        const reply = await get(route, as('manager'))
+        assert.equal(reply.status, 200, reply.text)
+        return reply.json.find(
+          (node: { fingerprint: string }) => node.fingerprint === fingerprint,
+        )
+      }
+      const whole = await nodeAt('/api/v2/nodes')
+      assert.equal(whole.reconcile.log.length, 64 * 1024)
+      assert.deepEqual(whole.inventory.system.apt, apt)
+      const brief = await nodeAt(NODE_CARDS_PATH)
+      const { reconcile, ...rest } = whole
+      assert(reconcile != null)
+      delete rest.inventory.system
+      // The master's own worker may say how busy it is between the two reads.
+      delete rest.monitor
+      delete brief.monitor
+      assert.deepEqual(brief, rest, 'and nothing else')
+      const size = JSON.stringify(brief).length
+      assert(size < 8 * 1024, `${size} bytes`)
+      await matrix(NODE_CARDS_PATH, ['manager', 'admin'])
+      const wrong = await get('/api/v2/nodes?brief=yes', as('admin'))
+      assert.equal(wrong.status, 400)
+      assert.equal(wrong.json.error, 'brief is 1 or absent')
+    } finally {
+      reconciled({ inventory: stored, log: '' }, link)
+    }
   })
 
   it('GET /api/v2/notifications: the approvals a person may decide, and the master’s notices for managers', async () => {

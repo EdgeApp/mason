@@ -10,6 +10,7 @@
 - fixed: The JavaScript client's inline steps carry characters that YAML refuses or reads as line breaks, such as U+2028 and U+FFFE, as given (EdgeApp/mason#80).
 - changed: Test devices' VMs tab shows each VM's load over 1, 5 and 15 minutes under its CPU, one decimal each. The tooltip says which is which.
 - added: Every worker and host, the master's own worker included, reads its computer's CPU, load, memory, disk and bandwidth every 2 minutes and sends them to the master, which keeps the latest in memory. `GET /api/v2/nodes` answers them as each node's `monitor`, on Linux and macOS. Nodes of an earlier Mason have none.
+- added: On the Nodes page each node's card, a worker's or the host's, ends with a table of its CPU and load, memory and disk, and bandwidth each way, kept current every 30 seconds. `GET /api/v2/nodes?brief=1`, which the page reads, leaves out each node's software log and package list.
 
 ## 2.17.0 (2026-12-30)
 

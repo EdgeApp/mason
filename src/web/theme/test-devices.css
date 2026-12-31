@@ -127,4 +127,5 @@
 /* The load averages: as wide as the column, so only a line more or less resizes them. A line breaks between two values, never inside one. */
 .m-testdevices__load { display: block; }
 /* A value that ends its line moves nothing as its width changes, so it only cross-fades. One with text after it, and the state's pill, ease. */
-[data-vm] .m-resize--width:last-child:not(.m-testdevices__state) { transition: none; }
+[data-vm] .m-resize--width:last-child:not(.m-testdevices__state),
+.m-nodes__monitor .m-resize--width:last-child { transition: none; }
