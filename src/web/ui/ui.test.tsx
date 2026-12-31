@@ -1350,6 +1350,28 @@ describe('useLeaving', () => {
     })
   }
 
+  it('forgets a row that came and went before its frame, as on a hidden page', async () => {
+    const closers = new Map<string, () => void>()
+    function Kept({ items }: { items: Item[] }): JSX.Element {
+      for (const { key, onClosed } of useLeaving(items, (item) => item.id))
+        closers.set(String(key), onClosed)
+      return <></>
+    }
+    const real = window.requestAnimationFrame
+    window.requestAnimationFrame = (): number => 0
+    try {
+      const { rerender } = render(<Kept items={[a]} />)
+      rerender(<Kept items={[a, b]} />)
+      const first = new Map(closers)
+      rerender(<Kept items={[a]} />)
+      rerender(<Kept items={[a, b]} />)
+      assert.equal(closers.get('a'), first.get('a'))
+      assert.notEqual(closers.get('b'), first.get('b'))
+    } finally {
+      window.requestAnimationFrame = real
+    }
+  })
+
   it('draws the first render’s items present at once, and an arrival closed, then open from the next frame', async () => {
     const { rerender } = render(<List items={[a, c]} />)
     assert.deepEqual(rows(), ['a:A', 'c:C'])

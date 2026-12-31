@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict'
-import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
+import type { JSX } from 'react'
+import { MemoryRouter } from 'react-router'
 import type { DashboardData, QueueEntry } from '../../../shared/api/index.js'
 import {
   nodeInfo,
@@ -11,7 +22,12 @@ import {
   type Reply,
 } from '../../test/render.js'
 import { gaugeTone } from '../../ui/StatTile.js'
-import { dashboardPath, filterApps, withQueued } from './Dashboard.js'
+import {
+  dashboardPath,
+  filterApps,
+  QueuePanel,
+  withQueued,
+} from './Dashboard.js'
 import { movedKeys } from './rows.js'
 
 afterEach(() => cleanup())
@@ -1029,6 +1045,31 @@ describe('U8 Projects & apps while it is open', () => {
     assert.deepEqual(movedKeys(['a', 'b', 'c'], ['c', 'a', 'b']), ['c'])
     assert.deepEqual(movedKeys(['a', 'b', 'c'], ['x', 'a', 'y', 'c']), [])
     assert.deepEqual(movedKeys([], ['a']), [])
+  })
+
+  it('keeps no queue of an earlier answer, however many stages have come and gone', async () => {
+    setFlagsFromString('--expose-gc')
+    const collect = runInNewContext('gc') as () => void
+    const drawn: Array<WeakRef<QueueEntry>> = []
+    const at = (n: number): JSX.Element => {
+      const queue = [0, 1, 2].map((k) => stage(`s${n + k}`))
+      for (const entry of queue) drawn.push(new WeakRef(entry))
+      return (
+        <MemoryRouter>
+          <QueuePanel queue={queue} />
+        </MemoryRouter>
+      )
+    }
+    // Each time one joins and the first leaves: the queue is never empty.
+    const { rerender } = render(at(0))
+    for (let n = 1; n < 40; n++) {
+      rerender(at(n))
+      await act(async () => await new Promise((done) => setTimeout(done, 20)))
+    }
+    assert.equal(queueRows().length, 3)
+    collect()
+    const alive = drawn.filter((entry) => entry.deref() != null).length
+    assert(alive <= 24, `${alive} of ${drawn.length} entries are kept`)
   })
 
   it('a stage joins, starts above an older one and leaves, the others keeping their elements and focus following it', async () => {
