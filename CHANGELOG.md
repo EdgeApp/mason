@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- added: On the Nodes page each node's card draws its last hour of load in one graph: CPU and memory against the left scale, upload and download against the right, which follows the bandwidth used from 100 Mbps up. A pointer, a finger or the arrow keys read a moment. CPU, Memory and Network switches over the cards turn lines on and off in every graph.
+
 ## 2.19.0 (2026-12-31)
 
 - changed: Test devices' VMs tab shows each VM's load over 1, 5 and 15 minutes under its CPU, one decimal each. The tooltip says which is which.

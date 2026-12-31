@@ -1002,6 +1002,34 @@ describe('ToggleGroup', () => {
     ])
   })
 
+  it('U4 has a compact form, and an option’s label may hold a picture beside its word', () => {
+    const group = (compact?: boolean): JSX.Element => (
+      <ToggleGroup
+        label="Kinds"
+        options={[
+          {
+            value: 'a',
+            label: (
+              <>
+                <i aria-hidden="true">~</i>Alpha
+              </>
+            ),
+          },
+        ]}
+        value={[]}
+        onToggle={() => undefined}
+        {...(compact != null && { compact })}
+      />
+    )
+    const { rerender } = render(group())
+    const classes = (): string => screen.getByRole('group').className
+    assert.equal(classes(), 'm-toggles', 'as before without it')
+    assert(screen.getByRole('button', { name: 'Alpha' }).querySelector('i'))
+    rerender(group(true))
+    assert.equal(classes(), 'm-toggles m-toggles--compact')
+    screen.getByRole('group', { name: 'Kinds' })
+  })
+
   it('U15 grows its error in under the help, tied to the group', () => {
     const group = (error?: string): JSX.Element => (
       <ToggleGroup
