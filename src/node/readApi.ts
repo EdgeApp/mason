@@ -99,8 +99,10 @@ export interface NodeReader {
   approvalRoles(job: string, stage: string): ViewerRole[] | undefined
   /** The master's notices for managers; none on a host. */
   notices(): string[]
-  /** What the dashboard reads beyond the shared tables. */
-  dashboard(): Pick<DashboardSource, 'nodes' | 'repositories' | 'pinned'>
+  /** What the dashboard reads beyond the shared tables, for this caller. */
+  dashboard(
+    actor: Actor,
+  ): Pick<DashboardSource, 'nodes' | 'repositories' | 'pinned' | 'appleNotice'>
   /** An enabled project, or undefined. */
   project(slug: string): ProjectRecord | undefined
   /** The app build number a run reserved. */
@@ -452,7 +454,7 @@ export function readApi(reader: NodeReader): Router {
     const platform = text(req, 'platform')
     const filter = text(req, 'project')
     return dashboardData(
-      { ...source(actor), ...reader.dashboard() },
+      { ...source(actor), ...reader.dashboard(actor) },
       {
         ...(platform == null ? {} : { platform }),
         ...(filter == null ? {} : { project: filter }),

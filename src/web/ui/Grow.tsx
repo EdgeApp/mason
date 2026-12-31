@@ -373,15 +373,29 @@ interface Swap {
 const swaps: Swap[] = []
 
 /**
+ * How wide a width box's new content is at rest, before the box is held: no
+ * wider than its line has room for. A hair more, since a length's text form
+ * rounds, and content a hair wider than its limit would wrap.
+ */
+function roomOf(box: HTMLElement): string | undefined {
+  const content = [...box.children].find((element) => !isGhost(element))
+  if (content == null) return undefined
+  const width = Number.parseFloat(getComputedStyle(content).width)
+  return Number.isFinite(width) ? `${width + 0.05}px` : undefined
+}
+
+/**
  * Begins every swap of a commit at once: all the writes together and all the
  * reads together, so a poll that changes twenty cells works the page's styles
  * out twice, not twice a cell.
  *
- * A box is held at its old size (its height, or width) before anything lays
- * the new content out, so no frame draws it at its own size first; its
- * observer then moves the size from there. It is held before its styles are
- * read, since a page with container queries lays out to answer them: at the
- * new content's size, a shorter page would lose its scroll position. Under Reduce Motion the size has
+ * A box is held at its old size (its height, or width) before any frame
+ * draws the new content at its own size; its observer then moves the size
+ * from there. A height is held before its styles are read, since a page with
+ * container queries lays out to answer them: at the new content's size, a
+ * shorter page would lose its scroll position. A width is held after, for
+ * that layout says how wide the new content is on its line (`--m-room`): one
+ * that wraps there does so from its first frame. Under Reduce Motion the size has
  * no transition and goes straight to the new content's. The old content is
  * kept in the box, drawn over the new where it was while it fades out, with
  * or without the size's motion, so the two cross-fade; it is removed when
@@ -391,24 +405,36 @@ const swaps: Swap[] = []
 function beginSwaps(): void {
   const begun = swaps.splice(0)
   const free = begun.filter(({ box, axis }) => box.style[axis] === '')
-  for (const { box, axis, size } of free) box.style[axis] = `${size}px`
+  for (const { box, axis, size } of free)
+    if (axis === 'height') box.style.height = `${size}px`
+  // One already on its way is not laid out at rest: its content is as wide as it asks.
+  for (const { box, axis } of begun)
+    if (axis === 'width') box.style.removeProperty('--m-room')
   const moves = free.map(
     ({ box }) => durationMs(getComputedStyle(box).transitionDuration) > 0,
   )
-  free.forEach(({ box, axis }, n) => {
+  const rooms = free.map(({ box, axis }, n) =>
+    axis === 'width' && moves[n] === true ? roomOf(box) : undefined,
+  )
+  free.forEach(({ box, axis, size }, n) => {
+    const room = rooms[n]
     if (moves[n] === true) {
+      if (axis === 'width') box.style.width = `${size}px`
+      if (room != null) box.style.setProperty('--m-room', room)
       box.dataset.resizing = ''
       box.dataset.locked = ''
     } else box.style[axis] = ''
   })
   if (document.hidden) return
   const ghosts: HTMLElement[] = []
-  for (const { box, removed } of begun)
+  for (const { box, axis, size, removed } of begun)
     for (const element of removed) {
       if (!(element instanceof HTMLElement) || element.isConnected) continue
       element.dataset.ghost = ''
       element.setAttribute('aria-hidden', 'true')
       element.inert = true
+      // Wrapped as it was.
+      if (axis === 'width') element.style.maxWidth = `${size + 0.05}px`
       box.append(element)
       ghosts.push(element)
     }
@@ -440,7 +466,8 @@ function beginSwaps(): void {
  * page was laid out anew, and nothing in it changed.
  * With `axis="width"` it is inline and follows its content's width instead,
  * for a value that swaps in a line (a state pill, a count), so what follows
- * it on the line moves rather than jumps.
+ * it on the line moves rather than jumps. It moves for a keyed swap alone:
+ * content that stays changes width with the room its line has.
  */
 export function Resize({
   children,
@@ -469,6 +496,7 @@ export function Resize({
     const box = wrapper.current
     if (box == null) return
     box.style[axis] = ''
+    if (axis === 'width') box.style.removeProperty('--m-room')
     delete box.dataset.resizing
     delete box.dataset.locked
   }
@@ -512,7 +540,7 @@ export function Resize({
       // A box already on its way keeps moving, to where its content now is:
       // let go to follow it, the rest of the way would be one jump.
       const own = box.style[axis] !== '' && !locked
-      const relaid = rewrapped && box.style[axis] === ''
+      const relaid = (rewrapped || axis === 'width') && box.style[axis] === ''
       // A locked box (a keyed swap) was locked only with a transition.
       if (
         ((nested || tail) && !own) ||

@@ -25,7 +25,7 @@ import {
 } from '../shared/api/index.js'
 import { NODE_CARDS_PATH } from '../shared/api/nodes.js'
 import type { LiveFrame } from '../shared/live.js'
-import type { Role } from '../shared/permissions.js'
+import type { Permission, Role } from '../shared/permissions.js'
 import { FakeLiveSource } from '../test/fakeLiveSource.js'
 import { proofLog } from '../test/proofLog.js'
 import {
@@ -255,6 +255,88 @@ describe('Master web API: the pages’ reads', function () {
       (await get('/api/v2/dashboard', { key: f.keys.scoped })).status,
       403,
     )
+  })
+
+  it('U7 the dashboard tells administrators alone why the Apple ID needs a sign-in, and no node lists it', async () => {
+    const { apple, keys, registry, scheduler, settings } = master.master!
+    const noticeFor = async (
+      who: Who,
+      node: RunningNode = master,
+    ): Promise<string | undefined> => {
+      const reply = await f.request(node, 'GET', '/api/v2/dashboard', who)
+      assert.equal(reply.status, 200, reply.text)
+      return shape(asDashboardData, reply.json).appleNotice
+    }
+    const { fingerprint } = registry
+      .list()
+      .find((node) => node.role === 'worker')!
+    const own = { id: 'android', title: 'Accept the licences', done: false }
+    const reconciled =
+      master.master!.nodeStates.methods().events!['node.reconciled']!
+    const link = registry.link(fingerprint)!
+    const stored = scheduler.inventoryOf(fingerprint)!
+    /** What each node's page lists, in full and as the Nodes page reads it. */
+    const listed = async (): Promise<string[]> => {
+      const ids: string[] = []
+      for (const route of ['/api/v2/nodes', NODE_CARDS_PATH])
+        for (const node of (await get(route, as('admin'))).json)
+          for (const item of node.checklist) ids.push(item.id)
+      return ids
+    }
+    const signedOut = apple.status.bind(apple)
+    assert.equal(signedOut().appleId, undefined)
+    const key = (permissions?: Permission[]): Who => ({
+      key: keys.create(localOperator, {
+        role: 'admin',
+        name: `apple ${permissions?.join() ?? 'all'}`,
+        ...(permissions == null ? {} : { permissions }),
+      }).token,
+    })
+    const whole = key()
+    const without = key(['projects.read'])
+    reconciled({ inventory: { ...stored, checklist: [own] }, log: '' }, link)
+    try {
+      // Never signed in, and no node type wants an Xcode: nothing to do.
+      assert.equal(await noticeFor(as('admin')), undefined)
+      await settings.set(localOperator, 'nodeTypes', {
+        'mac-xcode': { software: { xcode: ['26.1'], xcodeDefault: '26.1' } },
+      })
+      const appleId = 'builds@example.com'
+      const states: Array<[ReturnType<typeof signedOut>, string]> = [
+        [
+          { state: 'signedOut' },
+          'Sign in to an Apple ID for Xcode downloads: run mason apple sign-in on the master',
+        ],
+        ...(
+          [
+            ['expired', `The Apple ID session for ${appleId} has lapsed`],
+            ['needsCode', `Apple asks for a two-factor code for ${appleId}`],
+            ['failed', `Apple refused the sign-in for ${appleId}`],
+          ] as const
+        ).map(([state, notice]): [ReturnType<typeof signedOut>, string] => [
+          { appleId, state, notice },
+          notice,
+        ]),
+      ]
+      for (const [status, notice] of states) {
+        apple.status = (): typeof status => status
+        assert.equal(await noticeFor(as('admin')), notice, status.state)
+        assert.equal(await noticeFor(whole), notice, status.state)
+        for (const who of [as('manager'), as('developer'), without])
+          assert.equal(await noticeFor(who), undefined, status.state)
+        assert.equal(await noticeFor(f.on('host', 'admin'), f.host), undefined)
+        assert.deepEqual(await listed(), ['android', 'android'], status.state)
+      }
+      apple.status = (): ReturnType<typeof signedOut> => ({
+        appleId,
+        state: 'signedIn',
+      })
+      assert.equal(await noticeFor(as('admin')), undefined)
+    } finally {
+      apple.status = signedOut
+      await settings.set(localOperator, 'nodeTypes', {})
+      reconciled({ inventory: stored, log: '' }, link)
+    }
   })
 
   it('GET /api/v2/queue: the running and queued stages, within a key’s scopes', async () => {

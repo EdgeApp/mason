@@ -807,8 +807,7 @@ export class Master {
       nodeType: (name): NodeType | undefined =>
         storedNodeType(this.settings.value('nodeTypes')?.[name]),
       appleXcodes: (): AppleXcode[] => this.apple.cachedXcodes(),
-      masterChecklist: (): ChecklistItem[] =>
-        masterChecklist(this.apple.status(), this.nodeStates.wantsXcode()),
+      masterChecklist: (): ChecklistItem[] => this.appleSteps(),
       inventoryStored: (fingerprint): void => {
         storedFacts.forget(fingerprint)
       },
@@ -2303,6 +2302,16 @@ export class Master {
     return undefined
   }
 
+  /** The Apple ID's sign-in, while a person must see to it. */
+  private appleSteps(): ChecklistItem[] {
+    return masterChecklist(this.apple.status(), this.nodeStates.wantsXcode())
+  }
+
+  /** Why an administrator must sign the Apple ID in, for Projects & apps; undefined while none need to. */
+  appleWarning(): string | undefined {
+    return this.appleSteps()[0]?.title
+  }
+
   /** A node's last inventory summary and update state, for the nodes API. */
   nodeDetails(
     fingerprint: string,
@@ -2311,12 +2320,9 @@ export class Master {
     const inventory = this.scheduler.inventoryOf(fingerprint)
     const update = this.updates.state(fingerprint)
     const nomac = this.registry.get(fingerprint)?.host.startsWith('nomac:')
-    const checklist = [
-      ...(inventory?.checklist ?? []).map((item) =>
-        nomac === true && item.id === 'helper' ? NOMAC_HELPER : item,
-      ),
-      ...masterChecklist(this.apple.status(), this.nodeStates.wantsXcode()),
-    ]
+    const checklist = (inventory?.checklist ?? []).map((item) =>
+      nomac === true && item.id === 'helper' ? NOMAC_HELPER : item,
+    )
     const managedBy = this.nodeManager(fingerprint)
     const monitor = this.nodeMonitors.view(fingerprint)
     return {

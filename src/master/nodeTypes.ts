@@ -234,7 +234,11 @@ export interface NodeProgress {
   log?: string
 }
 
-/** A manual step on the master (the Apple ID code), shown on every node it blocks. */
+/**
+ * What only a person can do on the master, sign the Apple ID in, and what of a
+ * stage waits for it: it holds a stage back on every node, and administrators
+ * see it on Projects & apps and in Settings, not on a node.
+ */
 export function masterChecklist(
   apple: AppleStatus,
   wantsXcode: boolean,

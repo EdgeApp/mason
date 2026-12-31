@@ -307,7 +307,11 @@ export function masterReader(
     approvalRoles: (job, stage) =>
       master.scheduler.approvalRoles(job, stage) as ViewerRole[] | undefined,
     notices: () => master.notices(),
-    dashboard: () => ({
+    dashboard: (actor) => ({
+      // Managers have it in their notifications.
+      ...(actor.role === 'admin' && can(actor, 'apple.change')
+        ? { appleNotice: master.appleWarning() }
+        : {}),
       nodes: cluster(master).nodes,
       repositories: new Map(
         (

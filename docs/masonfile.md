@@ -196,7 +196,9 @@ A Linux type lists `apt` (or `dnf`) packages and `docker: true` instead of
 Xcode and Homebrew. Anything a stage's `tools` asks for beyond its type is
 installed on demand. When a node needs something only a person can do, the
 master shows it on the node's page as a checklist item with instructions, and
-does not assign stages that depend on it until it is done.
+does not assign stages that depend on it until it is done. The sign-in of the
+Apple ID for Xcode downloads holds stages back the same way, but is on no
+node's page: administrators see it on Projects & apps and in Settings.
 
 A stage waits in `queued` until a matching node is free. If no paired node or
 cloud pool could ever match, the run fails at setup validation with the unmet

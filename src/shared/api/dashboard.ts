@@ -116,6 +116,8 @@ export interface DashboardData {
   }>
   /** The master's workers; the host has none. */
   nodes?: WorkerNode[]
+  /** Why the Apple ID for Xcode downloads needs a sign-in: for the master's administrators alone. */
+  appleNotice?: string
 }
 
 export const asWorkerNode = asObject<WorkerNode>({
@@ -219,4 +221,5 @@ export const asDashboardData = asObject<DashboardData>({
     }),
   ),
   nodes: asOptional(asArray(asWorkerNode)),
+  appleNotice: asOptional(asString),
 })

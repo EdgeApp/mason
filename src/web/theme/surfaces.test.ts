@@ -530,6 +530,8 @@ const GAP_PARENTS = [
   '.m-howto > li > div',
   '.m-testdevices__card',
   '.m-testdevices__text',
+  '.m-stat',
+  '.m-runchips--stack',
 ]
 const GAP_IS = `:is(${GAP_PARENTS.join(', ')})`
 
@@ -1077,6 +1079,48 @@ describe('The Devices tab’s table and cards', () => {
     ])
       assert.equal(value(last, 'transition'), 'none', last)
     assert.match(value('.m-resize--width', 'transition') ?? '', /^width /)
+  })
+
+  it('wraps what is wider than its line at large text: a pill or a value, a banner’s title, a commit’s message and a form’s field', () => {
+    const inline = '.m-resize.m-resize--width'
+    assert.equal(value('.m-resize--width', 'max-width'), '100%')
+    assert.equal(value(`${inline} > *`, 'min-width'), '0')
+    assert.equal(value(`${inline} > *`, 'max-width'), undefined)
+    assert.equal(value(`${inline} > *`, 'flex-shrink'), undefined)
+    assert.equal(
+      value(`${inline}[data-resizing] > *`, 'max-width'),
+      'var(--m-room, none)',
+    )
+    assert.equal(value('.m-banner__title', 'overflow-wrap'), 'anywhere')
+    const chip = '.m-approw__platforms > .m-chip'
+    assert.equal(value(chip, 'white-space'), 'normal')
+    assert.equal(value(chip, 'overflow-wrap'), 'anywhere')
+    assert.equal(value('.m-commit', 'flex-wrap'), 'wrap')
+    assert.equal(value('.m-commit__msg', 'flex'), '1 1 5rem')
+    assert.equal(
+      value('.m-settings__team > .m-list__main', 'flex-basis'),
+      '8rem',
+    )
+    assert.equal(value('.m-settings__team .m-btn', 'flex-wrap'), 'wrap')
+    assert.equal(
+      value('.m-settings__checkform .m-field', 'min-width'),
+      'min(14rem, 100%)',
+    )
+  })
+
+  it('keeps a header’s pill at its own height while its box eases to it', () => {
+    assert.equal(value('.m-project__hook', 'display'), 'flex')
+    assert.equal(value('.m-project__hook', 'align-items'), 'flex-start')
+  })
+
+  it('takes a gap of its own into a line that comes and goes below a row’s, so an empty one takes no room', () => {
+    assert.equal(value('.m-list__main', 'gap'), '2px')
+    assert.equal(value('.m-list__extra', 'margin-top'), '-2px')
+    assert.equal(value('.m-list__extra > :not(:empty)', 'padding-top'), '2px')
+    assert.equal(
+      value('.m-approw__platforms:not(:empty)', 'padding-top'),
+      'calc(var(--m-space-2) + 2px)',
+    )
   })
 
   it('keeps the preparation line’s space, and a card’s padding, gap and divider, inside their Reveals', () => {

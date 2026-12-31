@@ -6,7 +6,7 @@ import {
   type ReactNode,
 } from 'react'
 import { cx } from './cx.js'
-import { durationMs, useLeaving } from './Grow.js'
+import { durationMs, Reveal, useLeaving } from './Grow.js'
 import { Icon } from './Icon.js'
 import type { IconName } from './icons.js'
 
@@ -15,8 +15,8 @@ export interface StatTileProps {
   icon?: IconName
   value: ReactNode
   /** A unit after the value (`GB`), smaller and secondary. */
-  unit?: string
-  /** The line under the value. */
+  unit?: ReactNode
+  /** The line under the value; in a tile without a gauge it grows in and collapses. */
   foot?: ReactNode
   /** A gauge on the right, for a value with a range. */
   gauge?: ReactNode
@@ -60,7 +60,7 @@ export function StatTile({
       </div>
       {number}
       {children}
-      {footer}
+      <Reveal open={foot != null}>{footer}</Reveal>
     </div>
   )
 }
