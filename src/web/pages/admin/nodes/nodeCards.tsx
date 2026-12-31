@@ -794,7 +794,10 @@ export function PairNodeSheet({
   )
 }
 
-/** Every paired node, or why none shows. */
+/**
+ * Every paired node, or why none shows. When a later read fails the cards
+ * stay, under the reason: their figures may no longer be current.
+ */
 export function NodeList({
   read,
   canChange,
@@ -807,31 +810,39 @@ export function NodeList({
   onEdit: (node: Node) => void
 }): JSX.Element {
   const state = readState(read)
+  const failure = (
+    <section className="m-card" aria-label="Nodes">
+      <CardError
+        what="The nodes"
+        message={read.error?.message ?? ''}
+        retry={read.reload}
+      />
+    </section>
+  )
   return (
-    <Resize>
-      <div key={state} className="m-swap m-stack m-stack--lg">
-        {state === 'read' ? (
-          <NodeCards
-            nodes={read.data ?? []}
-            canChange={canChange}
-            onPair={onPair}
-            onEdit={onEdit}
-          />
-        ) : (
-          <section className="m-card" aria-label="Nodes">
-            {state === 'failed' ? (
-              <CardError
-                what="The nodes"
-                message={read.error?.message ?? ''}
-                retry={read.reload}
-              />
-            ) : (
+    <>
+      <Reveal open={state === 'read' && read.error != null} unclipped>
+        {failure}
+      </Reveal>
+      <Resize>
+        <div key={state} className="m-swap m-stack m-stack--lg">
+          {state === 'read' && (
+            <NodeCards
+              nodes={read.data ?? []}
+              canChange={canChange}
+              onPair={onPair}
+              onEdit={onEdit}
+            />
+          )}
+          {state === 'failed' && failure}
+          {state === 'loading' && (
+            <section className="m-card" aria-label="Nodes">
               <CardLoading label="Loading the nodes" />
-            )}
-          </section>
-        )}
-      </div>
-    </Resize>
+            </section>
+          )}
+        </div>
+      </Resize>
+    </>
   )
 }
 
