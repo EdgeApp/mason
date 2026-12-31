@@ -25,6 +25,7 @@ import {
   isBusy,
   labelsShown,
   linuxNode,
+  nodeHour,
   nodeReading,
   nodeTypes,
   openNodes,
@@ -45,6 +46,7 @@ import {
   nodeSummary,
   nodeTools,
 } from './nodeCards.js'
+import { monitorFigures, Network } from './monitor.js'
 import { nodesPoll } from './Nodes.js'
 import { nodeTypeSummary } from './nodeTypes.js'
 import {
@@ -74,7 +76,9 @@ describe('Nodes', () => {
     )
     within(bern).getByText('Idle', { selector: '.m-status' })
     assert.equal(
-      text(within(bern).getByText('Now').nextElementSibling),
+      text(
+        within(bern).getByText('Now', { selector: 'dt' }).nextElementSibling,
+      ),
       'Idle · Mason 0.6.0 · macOS 15.1 arm64 · 120.4 GB free',
     )
     within(bern).getByText('26.1, 16.4')
@@ -94,7 +98,9 @@ describe('Nodes', () => {
     })
     assert.equal(run.getAttribute('href'), '/runs/ec24b917')
     assert.equal(
-      text(within(android).getByText('Now').nextElementSibling),
+      text(
+        within(android).getByText('Now', { selector: 'dt' }).nextElementSibling,
+      ),
       'Running ec24b917 build-android · Mason 0.6.0 · Linux 24.04 x64 · 48.2 GB free',
     )
     assert.equal(within(android).queryByText('Xcode'), null)
@@ -636,6 +642,153 @@ describe('How busy each node is', () => {
     assert(reads(app) > before)
     assert.equal(field.value, 'berne')
     assert(field.isConnected)
+  })
+})
+
+describe('Each node’s last hour of load', () => {
+  const OFFLINE = 'No readings while the node is offline.'
+  const group = (): HTMLElement =>
+    screen.getByRole('group', { name: 'Last hour' })
+  const plot = (name: string): HTMLElement | null =>
+    within(card(name)).queryByRole('group', {
+      name: new RegExp(`^Load of ${name} over the last hour`),
+    })
+  const strokes = (scope: ParentNode): Array<string | null> =>
+    [...scope.querySelectorAll('.m-load__stroke')].map((stroke) =>
+      stroke.getAttribute('data-line'),
+    )
+  const quarry = workerNode({
+    id: 9,
+    fingerprint: 'fp-new',
+    name: 'quarry',
+    history: nodeHour(1),
+  })
+
+  it('U5 a worker, a busy node, one just paired and the host each have the graph after their facts, an offline one the words', async () => {
+    openNodes({
+      [PATHS.nodes]: [
+        workerNode({ monitor: nodeReading(), history: nodeHour() }),
+        linuxNode({ monitor: nodeReading(), history: nodeHour(12) }),
+        hostNode({
+          status: 'idle',
+          monitor: nodeReading(),
+          history: nodeHour(),
+        }),
+        quarry,
+        workerNode({
+          id: 10,
+          fingerprint: 'fp-off',
+          name: 'slate',
+          connected: false,
+          status: 'offline',
+          history: nodeHour(5),
+        }),
+      ],
+    })
+    await screen.findByRole('article', { name: 'bern' })
+    for (const name of ['bern', 'mason-android-1771', 'builds', 'quarry']) {
+      const body = plot(name)!.closest('.m-nodes__body')!
+      assert(body.previousElementSibling!.matches('header'), name)
+      assert(body.nextElementSibling!.matches('.m-nodes__monitor'), name)
+      assert(body.firstElementChild!.matches('.m-nodes__facts'), name)
+      assert(body.lastElementChild!.contains(plot(name)), name)
+      assert.equal(within(card(name)).queryByText(OFFLINE), null)
+    }
+    assert.match(
+      plot('bern')!.getAttribute('aria-label')!,
+      /Latest: CPU 12%, memory 8\.4%, upload 1\.7 Mbps, download 26 kbps\./,
+    )
+    assert.equal(plot('slate'), null)
+    const words = within(card('slate')).getByText(OFFLINE)
+    assert(words.closest('.m-nodes__body') != null && swaps(words))
+  })
+
+  it('U5 the table has each line’s stroke by its heading or its figure', async () => {
+    openNodes({ [PATHS.nodes]: [workerNode({ monitor: nodeReading() })] })
+    await screen.findByRole('article', { name: 'bern' })
+    const table = within(card('bern')).getByRole('table')
+    const [cpu, memory, network] = table.querySelectorAll('th')
+    assert.deepEqual(
+      [cpu, memory, network].map((cell) => strokes(cell!)),
+      [['cpu'], ['memory'], []],
+    )
+    assert.deepEqual(strokes(table.querySelector('tbody')!), [
+      'received',
+      'sent',
+    ])
+    // The VMs tab's cell, which has no graph to name.
+    const vm = render(<Network figures={monitorFigures(nodeReading())} />)
+    assert.deepEqual(strokes(vm.container), [])
+  })
+
+  it('U5 one row of switches comes with the first card and goes with the last, under the reason a read failed', async () => {
+    const app = openNodes({ [PATHS.nodes]: [] })
+    await screen.findByText('No nodes are paired.')
+    assert.equal(screen.queryByRole('group', { name: 'Last hour' }), null)
+    const again = (nodes: unknown): void => {
+      app.node.set(PATHS.nodes, nodes)
+      act(() => app.invalidations.invalidate('status'))
+    }
+    again([workerNode({ history: nodeHour() }), quarry])
+    await screen.findByRole('article', { name: 'quarry' })
+    const reveal = revealOf(group())
+    assert(reveal.hasAttribute('data-open'))
+    const network = within(group()).getByRole('button', { name: 'Network' })
+    const off = (): number =>
+      document.querySelectorAll('.m-load__line[data-off]').length
+    fireEvent.click(network)
+    assert.equal(off(), 4, 'both of its lines on both cards')
+    fireEvent.click(network)
+    assert.equal(off(), 0)
+    again({ status: 500, body: { error: 'Locked' } })
+    const reason = await screen.findByText(
+      'The nodes could not be read: Locked',
+    )
+    const follows = (a: Element, b: Element): boolean =>
+      (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+    assert(follows(reason, group()) && follows(group(), card('bern')))
+    again([workerNode({ history: nodeHour() })])
+    await until(
+      () => screen.queryByRole('article', { name: 'quarry' }) == null,
+      'one card left',
+    )
+    assert(reveal.hasAttribute('data-open'))
+    await collapses(
+      reveal,
+      () => again([]),
+      () => screen.queryByRole('group', { name: 'Last hour' }) == null,
+    )
+  })
+
+  it('U5 a poll with no new reading leaves the graph as it is, and one with a reading slides it', async () => {
+    const app = openNodes({
+      [PATHS.nodes]: [
+        workerNode({ monitor: nodeReading(), history: nodeHour() }),
+      ],
+    })
+    await screen.findByRole('article', { name: 'bern' })
+    const run = (): Element => card('bern').querySelector('.m-load__run')!
+    const again = (node: object): void => {
+      app.node.set(PATHS.nodes, [node])
+      act(() => app.invalidations.invalidate('status'))
+    }
+    const first = run()
+    const older = nodeHour().map(([age, ...rest]) => [age + 30, ...rest])
+    again({
+      ...workerNode({ monitor: nodeReading() }),
+      history: older,
+      slots: 3,
+    })
+    await within(card('bern')).findByText(/3 slots/)
+    assert.equal(run(), first)
+    again(
+      workerNode({
+        monitor: nodeReading({ at: nodeReading().at + 120_000 }),
+        history: nodeHour(),
+      }),
+    )
+    await until(() => run() !== first, 'the new reading drawn')
+    assert(run().matches('.m-load__run--slides'))
   })
 })
 
