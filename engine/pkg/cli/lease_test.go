@@ -716,8 +716,8 @@ func TestTargetNode_UnknownNode(t *testing.T) {
 }
 
 // leaseMaster is an httptest Mason master for a browser lease: it holds a
-// selector lease's POST for hold, or until its waits route has answered
-// every one of reasons, and answers GET leases/waits/<id> with the next
+// selector lease's POST for hold, or, with none, until the CLI asks its waits
+// route again after the last of reasons, and answers GET leases/waits/<id> with the next
 // reason ("" none yet, "503" a restarting engine, "404" no waiter at that
 // moment), unless noWaits, when
 // that route is a daemon's "no route" (or notFound: the master's 404).
@@ -796,7 +796,13 @@ func newLeaseMaster(t *testing.T, m *leaseMaster) *leaseMaster {
 			_ = json.Unmarshal(body, &req)
 			if req.Select != nil {
 				end := time.Now().Add(m.hold)
-				for time.Now().Before(end) || m.servedCount() < len(m.reasons) {
+				// With no hold the lease lands at the poll after the last
+				// reason, by when the CLI has printed it.
+				polls := len(m.reasons)
+				if m.hold == 0 && polls > 0 {
+					polls++
+				}
+				for time.Now().Before(end) || m.servedCount() < polls {
 					if time.Since(end) > 10*time.Second {
 						break
 					}
