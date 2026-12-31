@@ -2956,7 +2956,7 @@ export const host: StatusInfo = {
 **`GET /api/v2/notifications`** lists the approvals waiting for the caller
 (those whose roles include theirs, `admin` and `manager` when the approval
 names none), and on the master, for managers and
-administrators, its notices (the Apple two-factor code, the cloud budget,
+administrators, its notices (the Apple ID's sign-in, the cloud budget,
 node checklists, Apple setup, the backup reminder):
 
 ```ts

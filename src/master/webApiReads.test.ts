@@ -257,7 +257,7 @@ describe('Master web API: the pages’ reads', function () {
     )
   })
 
-  it('U7 the dashboard tells administrators alone why the Apple ID needs a sign-in, and no node lists it', async () => {
+  it('U7 the dashboard tells administrators alone why the Apple ID needs a sign-in, managers have it in their notifications, and no node lists it', async () => {
     const { apple, keys, registry, scheduler, settings } = master.master!
     const noticeFor = async (
       who: Who,
@@ -267,6 +267,15 @@ describe('Master web API: the pages’ reads', function () {
       assert.equal(reply.status, 200, reply.text)
       return shape(asDashboardData, reply.json).appleNotice
     }
+    /** Whether the bell of someone of this role has the notice. */
+    const bellHas = async (
+      role: 'manager' | 'admin',
+      notice: string,
+    ): Promise<boolean> =>
+      shape(
+        asNotifications,
+        (await get('/api/v2/notifications', as(role))).json,
+      ).some(({ kind, text }) => kind === 'notice' && text === notice)
     const { fingerprint } = registry
       .list()
       .find((node) => node.role === 'worker')!
@@ -324,6 +333,8 @@ describe('Master web API: the pages’ reads', function () {
         assert.equal(await noticeFor(whole), notice, status.state)
         for (const who of [as('manager'), as('developer'), without])
           assert.equal(await noticeFor(who), undefined, status.state)
+        for (const role of ['manager', 'admin'] as const)
+          assert.equal(await bellHas(role, notice), true, status.state)
         assert.equal(await noticeFor(f.on('host', 'admin'), f.host), undefined)
         assert.deepEqual(await listed(), ['android', 'android'], status.state)
       }
@@ -332,6 +343,8 @@ describe('Master web API: the pages’ reads', function () {
         state: 'signedIn',
       })
       assert.equal(await noticeFor(as('admin')), undefined)
+      for (const [, notice] of states)
+        assert.equal(await bellHas('manager', notice), false)
     } finally {
       apple.status = signedOut
       await settings.set(localOperator, 'nodeTypes', {})
