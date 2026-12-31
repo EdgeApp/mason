@@ -242,12 +242,23 @@ type Driver struct {
 // maestro-d
 const noCodeSignClone = "MacAppCodeSignClone"
 
+// noCrashTrace keeps a process of the browser that crashes from looking up the
+// names for its stack traces before it ends. On Linux that takes Mason's
+// Chromium half a second, and ten on a busy machine, and Chrome tells of the
+// crash only when the process has ended: until then a step on the page waits
+// for an answer that never comes. A process that fails a check of its own still
+// prints which one. One that a signal ends prints nothing, so a failed start's
+// error tells how the browser ended (startPipeBrowser); go-rod's launch, with a
+// DevTools port, does not know.
+// maestro-d
+const noCrashTrace = "disable-in-process-stack-traces"
+
 // baseLauncher is Chrome with a clean profile, the password manager off, and
 // no throttling of a page that is covered or in the background: on a Mac
 // running several browsers at once, Chrome otherwise suspends a covered
 // window's renderer, its timers stop, and every CDP call to it hangs until
-// the protocol timeout. On macOS it also makes no code-sign copy of itself
-// (noCodeSignClone).
+// the protocol timeout. A page that crashes is told of at once (noCrashTrace).
+// On macOS it also makes no code-sign copy of itself (noCodeSignClone).
 func baseLauncher(headless bool) *launcher.Launcher {
 	l := launcher.New().Headless(headless).
 		Set("no-first-run").
@@ -258,7 +269,8 @@ func baseLauncher(headless bool) *launcher.Launcher {
 		Set("disable-backgrounding-occluded-windows").
 		Set("disable-renderer-backgrounding").
 		Set("disable-component-update").
-		Set("password-store", "basic")
+		Set("password-store", "basic").
+		Set(noCrashTrace) // maestro-d
 	// maestro-d: Append keeps go-rod's own disabled features.
 	if runtime.GOOS == "darwin" {
 		l = l.Append("disable-features", noCodeSignClone)

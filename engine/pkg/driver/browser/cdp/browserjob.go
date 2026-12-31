@@ -212,8 +212,12 @@ func launchRetrying(newLauncher func() *launcher.Launcher, ownsProfile bool, awa
 type browserProcess struct {
 	pid  int
 	dir  string        // the user-data-dir
-	exit chan struct{} // closed once the browser has exited and its output is read
-	kill func()
+	gone chan struct{} // closed once the browser itself has exited
+	exit chan struct{} // closed once its output is read too, which a process it left behind can hold open
+	// ended is how a browser started directly ended, such as "signal:
+	// segmentation fault"; it is set once gone is closed.
+	ended string
+	kill  func()
 }
 
 // startProcess starts the browser l describes, in a job when inJob is set.
@@ -225,17 +229,24 @@ func startProcess(ctx context.Context, l *launcher.Launcher, inJob bool, output 
 		return nil, errors.New("no browser binary")
 	}
 	env, _ := l.GetFlags(flags.Env) // nil is this process's own
-	p := &browserProcess{dir: l.Get(flags.UserDataDir), exit: make(chan struct{})}
+	p := &browserProcess{dir: l.Get(flags.UserDataDir), gone: make(chan struct{}), exit: make(chan struct{})}
 	if inJob {
 		return p, p.startInJob(ctx, launchjob.Spec{Path: bin, Args: l.FormatArgs(), Env: env, Dir: l.Get(flags.WorkingDir), ExtraFiles: files}, output)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, err
 	}
 	cmd := exec.Command(bin, l.FormatArgs()...)
 	cmd.ExtraFiles = files
 	cmd.Dir = l.Get(flags.WorkingDir)
 	cmd.Env = env
-	cmd.Stdout, cmd.Stderr = output, output
+	cmd.Stdout, cmd.Stderr = w, w
 	setProcessGroup(cmd)
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	_ = w.Close()
+	if err != nil {
+		_ = r.Close()
 		return nil, err
 	}
 	p.pid = cmd.Process.Pid
@@ -247,6 +258,13 @@ func startProcess(ctx context.Context, l *launcher.Launcher, inJob bool, output 
 	}
 	go func() {
 		_ = cmd.Wait()
+		p.ended = cmd.ProcessState.String()
+		close(p.gone)
+	}()
+	go func() {
+		_, _ = io.Copy(output, r)
+		_ = r.Close()
+		<-p.gone
 		close(p.exit)
 	}()
 	return p, nil
@@ -279,6 +297,7 @@ func (p *browserProcess) startInJob(ctx context.Context, s launchjob.Spec, outpu
 	}()
 	go func() {
 		<-job.Exited()
+		close(p.gone)
 		select {
 		case <-copied:
 		case <-time.After(lastOutputWait):

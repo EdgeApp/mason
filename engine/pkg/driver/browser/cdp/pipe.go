@@ -17,6 +17,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/launcher/flags"
@@ -73,6 +74,17 @@ func startPipeBrowser(ctx context.Context, l *launcher.Launcher, inJob bool) (*p
 	}
 	p := &pipeBrowser{browserProcess: proc, in: ourIn, out: ourOut, br: bufio.NewReader(ourOut)}
 	if err := p.ready(ctx); err != nil {
+		// Only of a browser that ended by itself, not of one killed here. It
+		// closes its pipe a moment before it is gone.
+		if ctx.Err() == nil {
+			select {
+			case <-p.gone:
+				if p.ended != "" {
+					err = fmt.Errorf("%w; the browser ended with %s", err, p.ended)
+				}
+			case <-time.After(lastOutputWait):
+			}
+		}
 		p.Kill()
 		if p.exitsWithin(cleanupWait) {
 			if msg := strings.TrimSpace(output.String()); msg != "" {
@@ -94,7 +106,7 @@ const pipeOutputTail = 2048
 func (p *pipeBrowser) ready(ctx context.Context) error {
 	req := fmt.Sprintf(`{"id":%d,"method":"Browser.getVersion"}`, pipeReadyID)
 	if err := p.Send([]byte(req)); err != nil {
-		return fmt.Errorf("the browser's DevTools pipe: %w", err)
+		return fmt.Errorf("the browser exited before it answered on its DevTools pipe: %w", err)
 	}
 	done := make(chan error, 1)
 	go func() {
