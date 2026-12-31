@@ -54,21 +54,23 @@ describe('The reaper', () => {
 
   it('ticks at start and on its timer, one pass at a time, and stops', async () => {
     let passes = 0
+    let thrice = (): void => undefined
+    const third = new Promise<void>((resolve) => (thrice = resolve))
     const reaper = new Reaper({ now: Date.now, tickMs: 20 })
     reaper.register({
       kind: 'count',
       due: () => {
-        passes++
+        if (++passes === 3) thrice()
         return []
       },
       reap: async () => undefined,
     })
     reaper.start()
     assert.equal(passes, 1)
-    await delay(70)
+    // However late the timer is; one that never ticks times out.
+    await third
     await reaper.stop()
     const seen = passes
-    assert(seen >= 3, String(seen))
     await delay(40)
     assert.equal(passes, seen)
   })
