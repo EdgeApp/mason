@@ -33,6 +33,8 @@ export interface DashboardSource {
   repositories?: Map<number, { repository: string; webhook: boolean }>
   /** Each project's push branches (or patterns), whose builds its card lists first. */
   pinned?: Map<number, readonly string[]>
+  /** Why the caller must sign the Apple ID in; the master's administrators alone. */
+  appleNotice?: string | undefined
 }
 
 export type { DashboardData, DashboardFilter, ProjectCard, QueueEntry }
@@ -253,5 +255,6 @@ export function dashboardData(
     queue,
     builds,
     ...(source.nodes == null ? {} : { nodes: source.nodes }),
+    ...(source.appleNotice == null ? {} : { appleNotice: source.appleNotice }),
   }
 }

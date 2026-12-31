@@ -164,7 +164,7 @@ export interface Submit {
 }
 
 /** Shows the whole of a failure that has focus, once the `Reveal` it is in has grown. */
-function bringIntoView(shown: HTMLElement): void {
+export function bringIntoView(shown: HTMLElement): void {
   const show = (behavior: ScrollBehavior): void => {
     if (document.activeElement === shown)
       shown.scrollIntoView?.({ block: 'nearest', behavior })

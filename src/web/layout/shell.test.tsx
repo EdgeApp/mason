@@ -17,6 +17,8 @@ import {
   type Harness,
 } from '../test/render.js'
 import { overviewFixture, runsFixture } from '../test/projects.js'
+import { settingsReplies } from '../test/settings.js'
+import { triggerResize } from '../test/setup.js'
 import { APPEARANCE_KEY } from '../theme/theme-boot.js'
 import { glyph } from '../ui/icons.js'
 import { opensPalette } from './AppShell.js'
@@ -1178,6 +1180,115 @@ describe('Pages in the shell', () => {
       assert.deepEqual(scrolls, [[0, 0]])
     } finally {
       window.scrollTo = original
+    }
+  })
+
+  it('U8 starts a page at the element its address names, and keeps it there as the page grows until the viewer looks elsewhere', async () => {
+    const calls: string[] = []
+    const { scrollTo } = window
+    window.scrollTo = (() => calls.push('top')) as typeof window.scrollTo
+    const element = window.HTMLElement.prototype
+    const own = Object.getOwnPropertyDescriptor(element, 'scrollIntoView')
+    element.scrollIntoView = function (this: HTMLElement, options): void {
+      if (this.id !== 'apple-session') return
+      calls.push(this.id)
+      assert.deepEqual(options, { block: 'start', behavior: 'instant' })
+    }
+    const elsewhere = async (path: string, title: string): Promise<void> => {
+      await act(async () => void where.navigate(path))
+      await page(title)
+    }
+    const grow = (): void =>
+      triggerResize(document.getElementById('main')!, 900)
+    try {
+      renderApp({
+        path: '/artifacts',
+        replies: shellReplies('admin', 'master', settingsReplies()),
+      })
+      await until(
+        () => document.getElementById('main') != null,
+        'the first page',
+      )
+      const looks: Array<() => Event> = [
+        (): Event => new window.Event('wheel', { bubbles: true }),
+        (): Event => new window.Event('touchstart', { bubbles: true }),
+        (): Event => new window.Event('pointerdown', { bubbles: true }),
+        (): Event =>
+          new window.KeyboardEvent('keydown', { key: 'a', bubbles: true }),
+      ]
+      for (const look of looks) {
+        calls.length = 0
+        await elsewhere('/settings#apple-session', 'Settings')
+        assert.equal(calls[0], 'top')
+        const landed = calls.length
+        grow()
+        assert.equal(calls.length, landed + 1)
+        assert.equal(calls.at(-1), 'apple-session')
+        document.body.dispatchEvent(look())
+        grow()
+        assert.equal(calls.length, landed + 1, look().type)
+        await act(async () => void where.navigate('/artifacts'))
+        await until(() => where.path === '/artifacts', 'the other page')
+      }
+      // Leaving the page lets go too, and a hash naming nothing stays at the top.
+      await elsewhere('/settings#apple-session', 'Settings')
+      calls.length = 0
+      await act(async () => void where.navigate('/artifacts'))
+      await until(() => where.path === '/artifacts', 'the other page')
+      assert.deepEqual(calls, ['top'])
+      grow()
+      assert.deepEqual(calls, ['top'])
+      await elsewhere('/settings#nothing-here', 'Settings')
+      grow()
+      assert.deepEqual(calls, ['top', 'top'])
+    } finally {
+      window.scrollTo = scrollTo
+      if (own == null)
+        delete (element as { scrollIntoView?: unknown }).scrollIntoView
+      else Object.defineProperty(element, 'scrollIntoView', own)
+    }
+  })
+
+  it('U8 opens the app at the element its address names, and holds it there, taking no focus', async () => {
+    const calls: string[] = []
+    const { scrollTo } = window
+    window.scrollTo = (() => calls.push('top')) as typeof window.scrollTo
+    const element = window.HTMLElement.prototype
+    const own = Object.getOwnPropertyDescriptor(element, 'scrollIntoView')
+    element.scrollIntoView = function (this: HTMLElement): void {
+      calls.push(this.id)
+    }
+    const grow = (): void =>
+      triggerResize(document.getElementById('main')!, 900)
+    try {
+      renderApp({
+        path: '/settings#nodeTypes',
+        replies: shellReplies('admin', 'master', settingsReplies()),
+      })
+      const title = await page('Settings')
+      grow()
+      assert(calls.length > 0)
+      assert(calls.every((call) => call === 'nodeTypes'))
+      assert.notEqual(document.activeElement, title)
+      const held = calls.length
+      document.body.dispatchEvent(new window.Event('wheel', { bubbles: true }))
+      grow()
+      assert.equal(calls.length, held)
+      // Without one it stays where the browser put it.
+      cleanup()
+      calls.length = 0
+      renderApp({
+        path: '/settings',
+        replies: shellReplies('admin', 'master', settingsReplies()),
+      })
+      await page('Settings')
+      grow()
+      assert.deepEqual(calls, [])
+    } finally {
+      window.scrollTo = scrollTo
+      if (own == null)
+        delete (element as { scrollIntoView?: unknown }).scrollIntoView
+      else Object.defineProperty(element, 'scrollIntoView', own)
     }
   })
 

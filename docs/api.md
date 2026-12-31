@@ -1415,9 +1415,10 @@ node that cannot read its figures says why in its log.
 `inventory.system`, whose log and package list can be long; the Nodes page
 reads it every 30 seconds. Any other `brief` is a 400.
 
-`checklist` lists manual steps that block the node; `reconcile` (the
-progress of its software) and `update` appear when there is something to
-report.
+`checklist` lists manual steps on the node that hold stages back. The Apple
+ID's sign-in is not among them: administrators have it as the dashboard's
+`appleNotice`. `reconcile` (the progress of its software) and `update` appear
+when there is something to report.
 
 **`POST /api/v2/nodes`** takes `{ "address": "192.168.1.20:9310", "key":
 "mason1:mldsa65:…" }`: the node's address and the pairing key it printed on
@@ -2987,7 +2988,11 @@ branch, push branches first, with how many branches have one), the queue,
 the latest builds, each with the `run` that published it while that run is
 kept, and, on the master only, `nodes`: its workers, each `idle`, `busy` or
 `offline`, a busy one with the `run` it is working on. A cloud machine's
-name carries its provider: `NoMac: <session>` or `DO: <droplet>`.
+name carries its provider: `NoMac: <session>` or `DO: <droplet>`. On the
+master an administrator's answer also has `appleNotice`, one sentence, while
+the Apple ID for Xcode downloads needs a sign-in: its session lapsed, Apple
+asks for a code or refused it, or none is signed in and a node type wants an
+Xcode. An API key needs `apple.change` for it too.
 
 **`GET /api/v2/queue`** answers the queue panel's entries, as the `/live`
 `queue` event carries them.

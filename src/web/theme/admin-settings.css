@@ -31,7 +31,7 @@
   width: 12rem;
 }
 .m-settings__checkform .m-field {
-  min-width: 14rem;
+  min-width: min(14rem, 100%);
 }
 .m-settings__budgetform .m-field {
   width: 14rem;
@@ -52,6 +52,14 @@
 }
 .m-settings__team {
   align-items: flex-start;
+}
+/* Below its pill where they do not fit side by side: a phone at large text. */
+.m-settings__team > .m-list__main {
+  flex-basis: 8rem;
+}
+/* Its button's icon goes above words that do not fit beside it. */
+.m-settings__team .m-btn {
+  flex-wrap: wrap;
 }
 .m-settings__readonly {
   margin: 0;

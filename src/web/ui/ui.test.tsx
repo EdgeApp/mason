@@ -808,6 +808,58 @@ describe('Platforms, stat tiles and filter pills', () => {
     )
   })
 
+  it('U8 a stat tile’s foot stays until it has closed, and a run chip keeps its link as what it says changes', async () => {
+    const { StatTile } = await import('./StatTile.js')
+    const { MoreChip, RunChip } = await import('./RunChip.js')
+    const { MemoryRouter } = await import('react-router')
+    const style = document.createElement('style')
+    style.textContent = '.m-grow { transition-duration: 0.2s; }'
+    document.head.append(style)
+    const draw = (
+      foot: string | undefined,
+      status: string | undefined,
+      to: string | undefined,
+      more: number,
+    ): JSX.Element => (
+      <MemoryRouter>
+        <StatTile label="Projects" value="2" foot={foot} />
+        <RunChip
+          branch="develop"
+          number={7}
+          {...(status == null ? {} : { status })}
+          {...(to == null ? {} : { to })}
+        />
+        <MoreChip count={more} to="/runs" name={`${more} more`} />
+      </MemoryRouter>
+    )
+    try {
+      const { rerender } = render(draw(undefined, 'queued', '/runs/7', 2))
+      const foot = (): Element | null => document.querySelector('.m-stat__foot')
+      assert.equal(foot(), null)
+      rerender(draw('fixture', 'queued', '/runs/7', 2))
+      assert.equal(foot()!.textContent, 'fixture')
+      const link = screen.getByRole('link', { name: 'develop, Run 7, Queued' })
+      const more = screen.getByRole('link', { name: '2 more' })
+      rerender(draw(undefined, 'running', '/runs/7', 3))
+      assert.equal(foot()!.textContent, 'fixture', 'held while it closes')
+      fireEvent.transitionEnd(foot()!.closest('.m-grow')!, {
+        propertyName: 'grid-template-rows',
+      })
+      assert.equal(foot(), null)
+      assert(
+        screen.getByRole('link', { name: 'develop, Run 7, Running' }) === link,
+      )
+      assert(screen.getByRole('link', { name: '3 more' }) === more)
+      assert.equal(more.textContent, '+3 more')
+      // One that loses its run is no link, and swaps whole.
+      rerender(draw(undefined, undefined, undefined, 3))
+      const plain = screen.getByRole('img', { name: 'develop, Run 7' })
+      assert(!link.isConnected && plain.closest('.m-arrive') != null)
+    } finally {
+      style.remove()
+    }
+  })
+
   it('U18 a meter’s label uses the text it is given, and its parts fill the bar though they add up to less than 1', async () => {
     const { Meter } = await import('./StatTile.js')
     render(
@@ -1792,6 +1844,46 @@ describe('Resize', () => {
       assert.equal(box().hasAttribute('data-resizing'), false)
       fireEvent.animationEnd(old)
       assert.equal(old.isConnected, false)
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('with axis="width" keeps content that wraps as wide as its line lets it, from the swap to its end, and does not chase one that stays', () => {
+    const style = document.createElement('style')
+    style.textContent =
+      '.m-resize > [data-ghost] { animation-duration: 100ms; } .b { width: 120px; }'
+    document.head.append(style)
+    try {
+      const draw = (key: string): JSX.Element => (
+        <Resize axis="width">
+          <span key={key} className={key}>
+            {key}
+          </span>
+        </Resize>
+      )
+      const room = (): string => box().style.getPropertyValue('--m-room')
+      const { rerender } = render(draw('a'))
+      const old = document.querySelector('.a') as HTMLElement
+      act(() => triggerResize(old, 20, 48))
+      box().style.transitionDuration = '220ms'
+      rerender(draw('b'))
+      assert.equal(box().style.width, '48px')
+      assert.equal(room(), '120.05px')
+      assert.equal(old.style.maxWidth, '48.05px')
+      act(() => triggerResize(document.querySelector('.b')!, 40, 120))
+      assert.equal(box().style.width, '120px')
+      fireEvent.transitionEnd(box(), { propertyName: 'width' })
+      assert.equal(room(), '')
+      // The window narrows: the same content wraps again, at once.
+      act(() => triggerResize(document.querySelector('.b')!, 60, 90))
+      assert.equal(box().style.width, '')
+      assert.equal(box().hasAttribute('data-resizing'), false)
+      // One that swaps mid-move is as wide as it asks.
+      rerender(draw('a'))
+      rerender(draw('b'))
+      assert.equal(box().style.width, '90px')
+      assert.equal(room(), '')
     } finally {
       style.remove()
     }

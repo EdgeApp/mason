@@ -1682,7 +1682,8 @@ export async function use(ctx: Stage) {
           20000,
           'the waiting stage',
         )
-        // The Apple ID is not signed in: the master's checklist blocks downloads.
+        // The Apple ID is not signed in: downloads wait for it, though no
+        // node lists it.
         // Another branch (one run per branch at a time) runs meanwhile.
         const other = await run('exact', 'nofile')
         assert.equal(other.status, 'succeeded')
@@ -1690,13 +1691,17 @@ export async function use(ctx: Stage) {
         const details = master.nodeDetails(c.fingerprint('mac-a')) as Json
         assert.deepEqual(
           details.checklist.map((item: Json) => item.id).sort(),
-          ['apple', 'xcode-launch:25.0'],
+          ['xcode-launch:25.0'],
         )
         assert.deepEqual(
           (master.nodeDetails(c.fingerprint('mac-b')) as Json).checklist
             .map((item: Json) => item.id)
             .sort(),
-          ['apple', 'helper', 'xcode-launch:25.0', 'xcode-launch:26.1'],
+          ['helper', 'xcode-launch:25.0', 'xcode-launch:26.1'],
+        )
+        assert.equal(
+          master.appleWarning(),
+          'Sign in to an Apple ID for Xcode downloads: run mason apple sign-in on the master',
         )
 
         assert.equal(
@@ -1713,6 +1718,7 @@ export async function use(ctx: Stage) {
           (await master.appleCode(admin, apple.code)).state,
           'signedIn',
         )
+        assert.equal(master.appleWarning(), undefined)
         const done = await finish(waiting)
         assert.equal(done.status, 'succeeded', master.scheduler.logs(waiting))
         assert.equal(use(done).output.node, 'mac-a')
