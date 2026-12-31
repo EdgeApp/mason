@@ -571,7 +571,7 @@ describe('How busy each node is', () => {
     assert.equal(card('bern'), bern, 'the same card throughout')
   })
 
-  it('U6 reads nothing while the page is hidden, and keeps the cards when a later read fails', async () => {
+  it('U6 reads nothing while the page is hidden, and keeps the cards under the reason when a later read fails', async () => {
     const app = openNodes({
       [PATHS.nodes]: [workerNode({ monitor: nodeReading() })],
     })
@@ -595,11 +595,32 @@ describe('How busy each node is', () => {
     hide(false)
     await until(() => reads(app) > before + 1, 'read and failed, twice')
     assert.equal(figures('bern')[0], '12%1.9 2.8 2.4')
-    assert.equal(screen.queryByText(/The nodes could not be read/), null)
-    app.node.set(PATHS.nodes, [
-      workerNode({ monitor: nodeReading({ cpuPercent: 50 }) }),
-    ])
+    const reason = screen.getByText('The nodes could not be read: Locked')
+    const grown = reason.closest<HTMLElement>('.m-grow')!
+    assert(grown.hasAttribute('data-open'), 'the reason has grown in')
+    const bern = card('bern')
+    assert(
+      grown.compareDocumentPosition(bern) & Node.DOCUMENT_POSITION_FOLLOWING,
+      'above the cards',
+    )
+    app.node.set(PATHS.nodes, { status: 403, body: { error: 'Refused' } })
+    const refused = 'The nodes could not be read: Refused'
+    await until(() => screen.queryByText(refused) != null, 'the new reason')
+    const asked = reads(app)
+    await wait(200)
+    assert.equal(reads(app), asked, 'a refusal ends the polling')
+    await collapses(
+      grown,
+      () => {
+        app.node.set(PATHS.nodes, [
+          workerNode({ monitor: nodeReading({ cpuPercent: 50 }) }),
+        ])
+        fireEvent.click(within(grown).getByRole('button', { name: 'Retry' }))
+      },
+      () => screen.queryByText(refused) == null,
+    )
     await until(() => figures('bern')[0]!.startsWith('50%'), 'read once more')
+    assert.equal(card('bern'), bern, 'the same card throughout')
   })
 
   it('U6 keeps what is typed in an open sheet as the nodes are read again', async () => {
