@@ -1316,11 +1316,14 @@ export async function work(ctx: Stage) {
     )
     // Removing the pool retires its machines.
     db.prepare(
-      "INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at) VALUES('mldsa65:gone','','','worker','203.0.113.8',9310,'mason-big-1',0)",
-    ).run()
+      "INSERT INTO nodes(fingerprint,public_key,certificate_hash,role,host,port,name,added_at,version) VALUES('mldsa65:gone','','','worker','203.0.113.8',9310,'mason-big-1',0,?)",
+    ).run(version)
     db.prepare(
       "UPDATE cloud_machines SET state='ready',fingerprint='mldsa65:gone' WHERE pool='big'",
     ).run()
+    // A whole pass leaves it: the first may join one already under way.
+    await master.pools.tick()
+    await master.pools.tick()
     // The Pools panel lists each pool's machines with their state.
     const panel = await c.api('GET', '/api/v2/cloud/pools', undefined, admin)
     assert.deepEqual(

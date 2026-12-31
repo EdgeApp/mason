@@ -2,7 +2,7 @@
 // the cloud host and nodes, pools, the budget, accounts, catalogs, node
 // types and the host setting), and the app opened at either for a role.
 import assert from 'node:assert/strict'
-import { fireEvent, within } from '@testing-library/react'
+import { act, fireEvent, within } from '@testing-library/react'
 import type { CloudAccountView, CloudCatalog } from '../../shared/api/cloud.js'
 import type { ConditionerView } from '../../shared/api/conditioners.js'
 import type {
@@ -577,6 +577,71 @@ export function setLabels(
 /** The `Reveal` a thing is in. */
 export const revealOf = (element: Element): HTMLElement =>
   element.closest<HTMLElement>('.m-grow')!
+
+/** The growth of the `Reveal` round an error, which jsdom does not run: held until it is ended or cancelled. */
+export const growths = (): {
+  /** Whether an open `Reveal` is growing when it is asked. */
+  runs: (now: boolean) => void
+  end: () => Promise<void>
+  cancel: () => Promise<void>
+  /** How many are waited for. */
+  waiting: () => number
+  undo: () => void
+} => {
+  const prototype = window.Element.prototype
+  let running = true
+  let waits: Array<{ end: () => void; cancel: () => void }> = []
+  prototype.getAnimations = function (this: Element): Animation[] {
+    if (!running || !this.matches('.m-grow--reach[data-open]')) return []
+    const other = { transitionProperty: 'opacity' }
+    const growth = {
+      transitionProperty: 'grid-template-rows',
+      get finished(): Promise<void> {
+        return new Promise((resolve, reject) =>
+          waits.push({ end: resolve, cancel: () => reject(new Error('cut')) }),
+        )
+      },
+    }
+    return [other, growth] as unknown as Animation[]
+  }
+  const all = async (how: 'end' | 'cancel'): Promise<void> => {
+    const now = waits
+    waits = []
+    await act(async () => {
+      for (const wait of now) wait[how]()
+    })
+  }
+  return {
+    runs: (now): void => {
+      running = now
+    },
+    end: async (): Promise<void> => {
+      running = false
+      await all('end')
+      running = true
+    },
+    cancel: async (): Promise<void> => await all('cancel'),
+    waiting: (): number => waits.length,
+    undo: (): void => void Reflect.deleteProperty(prototype, 'getAnimations'),
+  }
+}
+
+/** What is scrolled into view, which jsdom cannot do. */
+export const scrolls = (): { shown: Element[]; undo: () => void } => {
+  const shown: Element[] = []
+  const prototype = window.HTMLElement.prototype
+  const real = Object.getOwnPropertyDescriptor(prototype, 'scrollIntoView')
+  prototype.scrollIntoView = function (this: HTMLElement): void {
+    shown.push(this)
+  }
+  return {
+    shown,
+    undo: (): void => {
+      if (real == null) Reflect.deleteProperty(prototype, 'scrollIntoView')
+      else Object.defineProperty(prototype, 'scrollIntoView', real)
+    },
+  }
+}
 
 /**
  * What `change` takes away collapses first: its Reveal is leaving with its

@@ -357,3 +357,31 @@ func TestConcurrentDeviceWrites(t *testing.T) {
 		t.Fatalf("lost concurrent edit: %+v, %v", cfg, err)
 	}
 }
+
+// Another program holding config.json for a moment (a reader, a virus
+// scanner) loses no edit: Windows refuses to replace a file held open.
+func TestConcurrentDeviceWritesHeldFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ConfigFileName)
+	if _, err := UpsertDevice(path, "before", DeviceFields{}); err != nil {
+		t.Fatal(err)
+	}
+	held, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	time.AfterFunc(100*time.Millisecond, func() { released <- held.Close() })
+	if _, err := UpsertDevice(path, "during", DeviceFields{}); err != nil {
+		t.Errorf("an edit while config.json is held: %v", err)
+	}
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil || !slices.Equal(cfg.Shared, []string{"before", "during"}) {
+		t.Fatalf("devices after the edit: %+v, %v", cfg, err)
+	}
+	if left, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".config-*.tmp")); err != nil || len(left) != 0 {
+		t.Fatalf("temporary files left: %v, %v", left, err)
+	}
+}

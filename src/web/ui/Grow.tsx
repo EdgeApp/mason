@@ -714,16 +714,29 @@ export function KeyedGroup({
   )
 }
 
-/** The rows of a table a picture holds: more than a window shows of one. */
+/** The rows of a table, or the items of a list, a picture holds: more than a window shows of one. */
 export const PICTURE_ROWS = 40
 
 /**
- * A copy of an element without the rows of a table past `PICTURE_ROWS`,
- * which are never copied. The columns are as wide as the whole table made
- * them.
+ * Whether a picture holds a thing: it is not past the first `PICTURE_ROWS`
+ * of any long table or list it is in.
+ */
+const isPictured = (thing: Element, long: readonly Element[]): boolean =>
+  long.every(
+    (list) =>
+      !list.contains(thing) ||
+      [...list.children]
+        .slice(0, PICTURE_ROWS)
+        .some((row) => row.contains(thing)),
+  )
+
+/**
+ * A copy of an element without the rows of a table, or the items of a list,
+ * past `PICTURE_ROWS`, which are never copied. A table's columns are as wide
+ * as the whole table made them.
  */
 function copyOf(element: Element, long: readonly Element[]): Element {
-  if (!long.some((body) => element.contains(body)))
+  if (!long.some((list) => element.contains(list)))
     return element.cloneNode(true) as Element
   const copy = element.cloneNode(false) as Element
   const children = [...element.childNodes]
@@ -735,7 +748,10 @@ function copyOf(element: Element, long: readonly Element[]): Element {
     )
   if (element instanceof HTMLTableElement) {
     const heads = copy.querySelectorAll<HTMLElement>('th')
-    element.querySelectorAll('th').forEach((head, n) => {
+    const drawn = [...element.querySelectorAll('th')].filter((head) =>
+      isPictured(head, long),
+    )
+    drawn.forEach((head, n) => {
       heads[n]!.style.boxSizing = 'border-box'
       heads[n]!.style.width = `${head.getBoundingClientRect().width}px`
     })
@@ -747,21 +763,16 @@ function copyOf(element: Element, long: readonly Element[]): Element {
  * A picture of an element as it is drawn, to fade out over what it becomes:
  * a copy with each select's choice (which a copy does not take), without the
  * ids and names that would make it answer for the original's fields. Of a
- * long table it holds the first rows alone, so its cost has a bound.
+ * long table or list it holds the first rows or items alone, so its cost has
+ * a bound.
  */
 function pictureOf(element: Element): Element {
-  const long = [...element.querySelectorAll('tbody')].filter(
-    (body) => body.children.length > PICTURE_ROWS,
+  const long = [...element.querySelectorAll('tbody, ol, ul')].filter(
+    (list) => list.children.length > PICTURE_ROWS,
   )
   const picture = copyOf(element, long)
   const selects = [...element.querySelectorAll('select')].filter((select) =>
-    long.every(
-      (body) =>
-        !body.contains(select) ||
-        [...body.children]
-          .slice(0, PICTURE_ROWS)
-          .some((row) => row.contains(select)),
-    ),
+    isPictured(select, long),
   )
   picture.querySelectorAll('select').forEach((select, n) => {
     select.selectedIndex = selects[n]!.selectedIndex

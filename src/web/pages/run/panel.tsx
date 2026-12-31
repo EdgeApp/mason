@@ -11,13 +11,15 @@ import { absoluteTime, bytes, clock, duration } from '../../../shared/format.js'
 import { stepTree } from '../../../shared/steps.js'
 import { Button } from '../../ui/Button.js'
 import { Count } from '../../ui/Badge.js'
+import { cx } from '../../ui/cx.js'
+import { SteadyGroup, useLeaving } from '../../ui/Grow.js'
 import { Icon } from '../../ui/Icon.js'
 import { LogViewer } from '../../ui/LogViewer.js'
 import type { LogOpen, LogStore } from '../../ui/logStore.js'
 import { Sheet } from '../../ui/Sheet.js'
 import { StatusPill } from '../../ui/StatusPill.js'
 import { statusOf } from '../../ui/status.js'
-import { ApprovalBox, RestartAction, type Unavailable } from './actions.js'
+import { ApprovalReveal, RestartAction, type Unavailable } from './actions.js'
 import { stageTitle, type StageView, type StepView } from './model.js'
 import { SETUP } from './runLive.js'
 import { StageGlyph } from './stages.js'
@@ -165,6 +167,13 @@ export function StagePanel(props: StagePanelProps): JSX.Element {
     onChanged,
   } = props
   const [fullScreen, setFullScreen] = useState(false)
+  // The page has a box for each other waiting stage. As a choice moves one
+  // here or back, this one's height and the page's change together
+  // (`ApprovalReveal`), so what is below both stays where it is.
+  const approvals = useLeaving(
+    stage?.status === 'awaiting_approval' ? [stage] : [],
+    (entry) => entry.name,
+  )
   const artifacts =
     stage == null
       ? []
@@ -233,97 +242,117 @@ export function StagePanel(props: StagePanelProps): JSX.Element {
       </Sheet>
     </>
   )
-  // The whole run's log needs no card: only its title sits above the log.
-  if (stage == null && shown == null)
-    return (
-      <section className="m-stack m-stagepanel" aria-labelledby="stage-title">
-        <h2
-          className="m-t-title2 m-row m-stagepanel__whole-head"
-          id="stage-title"
-        >
-          <Icon name="receipt_long" />
-          Whole run
-        </h2>
-        {logParts()}
-      </section>
-    )
+  // The whole run's log needs no card: only its title sits above the log. Its
+  // elements are the card's own, so a box that is leaving goes on collapsing.
+  const whole = stage == null && shown == null
+  // Setup is no workflow stage a run restarts from.
+  const restarts = stage != null && stage.name !== SETUP && canRestart
+  // The panel changes in three groups, each cross-fading as its height eases:
+  // the head, the facts, and the steps with the artifacts. The approval boxes
+  // stand between them, since each moves by a `Reveal` of its own. Restart's
+  // reason changes the head whole: it may wrap, so nothing in it travels.
+  const head = JSON.stringify([
+    stage?.name ?? null,
+    shown?.name ?? null,
+    restarts ? (offline?.reason ?? finished) : null,
+  ])
   return (
     <section className="m-stack m-stagepanel" aria-labelledby="stage-title">
-      <div className="m-card">
-        <div className="m-card__body m-stack">
-          <div className="m-row m-row--between m-stagepanel__head">
-            <h2 className="m-t-title2 m-row" id="stage-title">
-              {stage != null ? (
-                <>
-                  <StageGlyph status={stage.status} />
-                  {stageTitle(stage.name)}
-                </>
-              ) : following && shown != null ? (
-                <>
-                  <StageGlyph status={shown.status} />
-                  {stageTitle(shown.name)}
-                  <span className="m-t-subhead m-secondary">
-                    following the running stage
-                  </span>
-                </>
-              ) : null}
-            </h2>
-            {/* Setup is no workflow stage a run restarts from. */}
-            {stage != null && stage.name !== SETUP && canRestart && (
-              <RestartAction
-                run={run}
-                stage={stage.name}
-                finished={finished}
-                unavailable={offline}
-              />
+      <div className={cx('m-stagepanel__card', !whole && 'm-card')}>
+        <div
+          className={cx('m-stagepanel__body m-stack', !whole && 'm-card__body')}
+        >
+          <SteadyGroup id={head}>
+            {whole ? (
+              <h2
+                className="m-t-title2 m-row m-stagepanel__whole-head"
+                id="stage-title"
+              >
+                <Icon name="receipt_long" />
+                Whole run
+              </h2>
+            ) : (
+              <div className="m-row m-row--between m-stagepanel__head">
+                <h2 className="m-t-title2 m-row" id="stage-title">
+                  {stage != null ? (
+                    <>
+                      <StageGlyph status={stage.status} />
+                      {stageTitle(stage.name)}
+                    </>
+                  ) : following && shown != null ? (
+                    <>
+                      <StageGlyph status={shown.status} />
+                      {stageTitle(shown.name)}
+                      <span className="m-t-subhead m-secondary">
+                        following the running stage
+                      </span>
+                    </>
+                  ) : null}
+                </h2>
+                {restarts && (
+                  <RestartAction
+                    run={run}
+                    stage={stage.name}
+                    finished={finished}
+                    unavailable={offline}
+                  />
+                )}
+              </div>
             )}
-          </div>
-          {stage != null && <Facts stage={stage} now={now} />}
-          {stage?.status === 'awaiting_approval' && (
-            <ApprovalBox
-              key={stage.name}
+          </SteadyGroup>
+          <SteadyGroup id={stage?.name ?? ''} className="m-stagepanel__facts">
+            {stage != null && <Facts stage={stage} now={now} />}
+          </SteadyGroup>
+          {approvals.map(({ key, item, present, onClosed }) => (
+            <ApprovalReveal
+              key={key}
+              open={present}
+              moved={item.name !== stage?.name}
+              onClosed={onClosed}
               run={run}
-              stage={stage.name}
+              stage={item.name}
               canDecide={canDecide}
               unavailable={offline}
               onDecided={onChanged}
             />
-          )}
+          ))}
         </div>
-        {/* Setup has no steps: its whole log is below. */}
-        {shown != null && shown.name !== SETUP && (
-          <details className="m-disclosure m-stagepanel__steps" open>
-            <summary className="m-t-headline">
-              <span className="m-stagepanel__grow">Steps</span>
-              <Count count={steps.length} />
-            </summary>
-            <StepList steps={steps} step={step} stepHref={stepHref} />
-            {step != null && (
-              <p className="m-stagepanel__whole">
-                <Link to={stepHref(undefined)}>
-                  The whole log of {shown.name}
-                </Link>
-              </p>
-            )}
-          </details>
-        )}
-        {artifacts.length > 0 && (
-          <div className="m-card__body m-stagepanel__artifacts">
-            <h3 className="m-t-eyebrow">Artifacts of {stage!.name}</h3>
-            <ul className="m-list">
-              {artifacts.map((artifact) => (
-                <li className="m-row" key={artifact.name}>
-                  <a className="m-t-mono-sm" href={artifact.url}>
-                    {artifact.name}
-                  </a>
-                  <span className="m-t-subhead m-tertiary">
-                    {artifact.kind} · {bytes(artifact.size)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
+        <SteadyGroup id={JSON.stringify([stage?.name, shown?.name])}>
+          {/* Setup has no steps: its whole log is below. */}
+          {shown != null && shown.name !== SETUP && (
+            <details className="m-disclosure m-stagepanel__steps" open>
+              <summary className="m-t-headline">
+                <span className="m-stagepanel__grow">Steps</span>
+                <Count count={steps.length} />
+              </summary>
+              <StepList steps={steps} step={step} stepHref={stepHref} />
+              {step != null && (
+                <p className="m-stagepanel__whole">
+                  <Link to={stepHref(undefined)}>
+                    The whole log of {shown.name}
+                  </Link>
+                </p>
+              )}
+            </details>
+          )}
+          {artifacts.length > 0 && (
+            <div className="m-card__body m-stagepanel__artifacts">
+              <h3 className="m-t-eyebrow">Artifacts of {stage!.name}</h3>
+              <ul className="m-list">
+                {artifacts.map((artifact) => (
+                  <li className="m-row" key={artifact.name}>
+                    <a className="m-t-mono-sm" href={artifact.url}>
+                      {artifact.name}
+                    </a>
+                    <span className="m-t-subhead m-tertiary">
+                      {artifact.kind} · {bytes(artifact.size)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </SteadyGroup>
       </div>
       {logParts()}
     </section>

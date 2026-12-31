@@ -316,6 +316,16 @@ export async function until(
   }
 }
 
+/** Sets what `Date.now` tells to `at`, from where it runs on; `new Date()` still tells the real time. Returns the restore. */
+export function setClock(at: Date): () => void {
+  const real = Date.now
+  const shift = at.getTime() - real()
+  Date.now = (): number => real() + shift
+  return (): void => {
+    Date.now = real
+  }
+}
+
 /** Sets which media queries match, for a tier or a preference; returns the restore. */
 export function matchMedia(matches: (query: string) => boolean): () => void {
   const original = window.matchMedia

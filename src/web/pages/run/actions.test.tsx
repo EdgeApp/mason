@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
-import { after, afterEach, before, describe, it } from 'mocha'
-import type { RunPage } from '../../../shared/api/index.js'
+import { after, afterEach, before, beforeEach, describe, it } from 'mocha'
+import type { RunPage, StatusInfo } from '../../../shared/api/index.js'
 import { fakeLogLayout } from '../../test/layout.js'
-import { until, where } from '../../test/render.js'
+import { growths, held, isBusy, revealOf, scrolls } from '../../test/nodes.js'
+import { matchMedia, until, where } from '../../test/render.js'
 import { heading, open, RUN_PATH, runFixture } from '../../test/runs.js'
+import { triggerResize } from '../../test/setup.js'
 import { WORKFLOW_SETTLE_MS } from './actions.js'
 import { paramDefaults, typedParams } from './params.js'
 
@@ -992,3 +994,690 @@ describe('The Request run sheet', () => {
 /** Whether the sheet's branches read has answered (its options or "Nothing matches." can show). */
 const branchReadsDone = (): boolean =>
   document.querySelector('.m-palette__status .m-spinner') == null
+
+/** Gives every `Reveal` the transition the app's styles do; jsdom loads none. Returns the undoing. */
+const withTransitions = (): (() => void) => {
+  const style = document.createElement('style')
+  style.textContent = '.m-grow { transition-duration: 0.22s; }'
+  document.head.append(style)
+  return (): void => style.remove()
+}
+/** Ends a `Reveal`'s own growing or collapsing. */
+const settle = (reveal: Element): void => {
+  fireEvent.transitionEnd(reveal, { propertyName: 'grid-template-rows' })
+}
+const isOpen = (reveal: Element): boolean => reveal.hasAttribute('data-open')
+
+const APPROVE_PATH = 'POST /api/v2/runs/r1/approve'
+const approvalBox = (): HTMLElement =>
+  screen.getByRole('region', { name: 'approve waits for your approval' })
+
+describe('A refused run action', () => {
+  let restore: () => void
+  before(() => {
+    restore = fakeLogLayout()
+  })
+  after(() => restore())
+
+  type Held = ReturnType<typeof held>['reply']
+  /** A page opened on an action: where it is, its button, and another field there. */
+  interface Started {
+    scope: HTMLElement
+    button: HTMLElement
+    other: HTMLElement
+  }
+  /** Each action that shows its refusal inline: its page opened, and the button that asks for it. */
+  const actions = [
+    {
+      name: 'Approve',
+      path: APPROVE_PATH,
+      start: async (reply: Held): Promise<Started> => {
+        open('/runs/r1', { [RUN_PATH]: waiting(), [APPROVE_PATH]: reply })
+        await heading('Build 26110902')
+        const scope = approvalBox()
+        return {
+          scope,
+          button: within(scope).getByRole('button', { name: /Approve/ }),
+          other: field(scope, 'notes'),
+        }
+      },
+    },
+    {
+      name: 'Request',
+      path: 'POST /api/v2/runs',
+      start: async (reply: Held): Promise<Started> => {
+        open('/runs/r1', {
+          [RUN_PATH]: appRun('com.example.alpha'),
+          [BRANCHES_PATH]: branchesReply(),
+          'POST /api/v2/runs': reply,
+        })
+        const scope = await openSheet()
+        return {
+          scope,
+          button: within(scope).getByRole('button', { name: /^Request$/ }),
+          other: within(scope).getByLabelText('Workflow'),
+        }
+      },
+    },
+  ]
+
+  for (const { name, start } of actions) {
+    it(`${name}: has focus on its error even when timers run before React draws, and again for the same words`, async () => {
+      const answer = held()
+      const { scope, button } = await start(answer.reply)
+      const real = globalThis.setTimeout
+      // Every zero-delay callback runs at once, as if the computer were too busy to draw first.
+      globalThis.setTimeout = ((
+        run: (...args: unknown[]) => void,
+        ms?: number,
+        ...args: unknown[]
+      ): unknown => {
+        if (ms !== 0) return real(run, ms, ...args)
+        run(...args)
+        return undefined
+      }) as typeof setTimeout
+      try {
+        for (const time of ['first', 'second']) {
+          act(() => button.focus())
+          fireEvent.click(button)
+          await until(() => isBusy(button), `the ${time} request`)
+          answer.answer(409, { error: 'Not now' })
+          await until(
+            () =>
+              document.activeElement?.classList.contains('m-field__error') ===
+              true,
+            `focus on the ${time} failure`,
+          )
+          assert.ok(scope.contains(document.activeElement))
+          assert.match(document.activeElement!.textContent!, /Not now$/)
+        }
+      } finally {
+        globalThis.setTimeout = real
+      }
+    })
+
+    it(`${name}: brings its error into view when its growth ends, is cut short or never runs, and not as it closes`, async () => {
+      const answer = held()
+      const { scope, button } = await start(answer.reply)
+      const undo = withTransitions()
+      const growth = growths()
+      const seen = scrolls()
+      /** Refused again with the same words: the box that holds them closes and opens. */
+      const refuse = async (): Promise<Element> => {
+        act(() => button.focus())
+        fireEvent.click(button)
+        await until(() => isBusy(button), 'the busy button')
+        answer.answer(409, { error: 'Not now' })
+        const isError = (): boolean =>
+          document.activeElement?.classList.contains('m-field__error') === true
+        await until(isError, 'focus on the error')
+        assert.ok(scope.contains(document.activeElement))
+        return document.activeElement!
+      }
+      try {
+        await refuse()
+        assert.deepEqual([growth.waiting(), seen.shown.length], [1, 0])
+        await growth.end()
+        assert.equal(seen.shown.length, 1)
+        // Reopened before its closing had moved it: nothing grows, or ends.
+        growth.runs(false)
+        const again = await refuse()
+        assert.deepEqual([growth.waiting(), seen.shown.length], [0, 2])
+        assert.ok(seen.shown[1] === again)
+        // Another growth in place of the first, then that one cut short for good.
+        growth.runs(true)
+        await refuse()
+        await growth.cancel()
+        assert.deepEqual([growth.waiting(), seen.shown.length], [1, 2])
+        growth.runs(false)
+        await growth.cancel()
+        assert.equal(seen.shown.length, 3)
+        // Cut short because it closes: the error is on its way out.
+        growth.runs(true)
+        const last = await refuse()
+        delete revealOf(last).dataset.open
+        await growth.cancel()
+        assert.ok(document.activeElement === last)
+        assert.deepEqual([growth.waiting(), seen.shown.length], [0, 3])
+      } finally {
+        seen.undo()
+        growth.undo()
+        undo()
+      }
+    })
+
+    it(`${name}: brings its error into view once it has grown, and leaves focus in a field the person has gone on to`, async () => {
+      const answer = held()
+      const { scope, button, other } = await start(answer.reply)
+      const undo = withTransitions()
+      const growth = growths()
+      const { shown: seen, undo: unwatch } = scrolls()
+      const refuse = async (
+        words: string,
+        meanwhile = (): void => undefined,
+      ): Promise<HTMLElement> => {
+        act(() => button.focus())
+        fireEvent.click(button)
+        await until(() => isBusy(button), 'the busy button')
+        act(meanwhile)
+        answer.answer(409, { error: words })
+        const line = await within(scope).findByText(words)
+        // Focus moves in an effect that may run after the text is drawn.
+        await act(async () => {})
+        return line.closest<HTMLElement>('.m-field__error')!
+      }
+      try {
+        const error = await refuse('Not now')
+        assert.ok(document.activeElement === error, 'the error has focus')
+        assert.ok(revealOf(error).classList.contains('m-grow--reach'))
+        assert.equal(seen.length, 0)
+        await growth.end()
+        assert.equal(seen.length, 1)
+        assert.ok(seen[0] === error, 'the error is shown')
+        // A click beside the fields goes nowhere: it leaves focus on the page,
+        // or on the sheet itself (its text, its footer) or its title. Behind
+        // an open sheet the page takes no click.
+        const sheet = scope.closest('dialog')
+        // Chrome puts focus on a sheet that is clicked; jsdom needs a tabindex.
+        if (sheet != null) sheet.tabIndex = -1
+        const places =
+          sheet == null
+            ? [document.querySelector<HTMLElement>('main')!]
+            : [sheet, sheet.querySelector<HTMLElement>('h2[tabindex="-1"]')!]
+        for (const [n, place] of places.entries()) {
+          const again = await refuse(`Again ${n}`, () => {
+            place.focus()
+            assert.ok(document.activeElement === place)
+          })
+          assert.ok(document.activeElement === again, 'the error has focus')
+          await growth.end()
+          assert.ok(seen.at(-1) === again, 'the error is shown')
+        }
+        const shown = seen.length
+        assert.equal(shown, 1 + places.length)
+        // A popover opened meanwhile has focus, on its title or on itself, and keeps it.
+        const popover = document.createElement('dialog')
+        popover.tabIndex = -1
+        popover.open = true
+        popover.innerHTML = '<h2 tabindex="-1">Notifications</h2>'
+        document.body.append(popover)
+        try {
+          for (const [n, part] of [
+            popover.querySelector('h2')!,
+            popover,
+          ].entries()) {
+            await refuse(`Meanwhile ${n}`, () => part.focus())
+            assert.ok(
+              document.activeElement === part,
+              'the popover keeps focus',
+            )
+          }
+        } finally {
+          popover.remove()
+        }
+        await refuse('Later', () => other.focus())
+        await growth.end()
+        assert.ok(document.activeElement === other, 'the field keeps focus')
+        assert.equal(seen.length, shown)
+      } finally {
+        unwatch()
+        growth.undo()
+        undo()
+      }
+    })
+  }
+
+  it('shows only the pressed decision busy, and the other disabled, while it is out', async () => {
+    const answer = held()
+    const { scope } = await actions[0]!.start(answer.reply)
+    const approve = within(scope).getByRole('button', { name: /Approve/ })
+    const reject = within(scope).getByRole('button', { name: /Reject/ })
+    for (const [pressed, other] of [
+      [approve, reject],
+      [reject, approve],
+    ] as const) {
+      fireEvent.click(pressed)
+      await until(() => isBusy(pressed), 'the pressed button busy')
+      assert.equal(isBusy(other), false)
+      assert.equal(other.hasAttribute('disabled'), true)
+      answer.answer(409, { error: 'Not now' })
+      await until(() => !isBusy(pressed), 'the answer')
+      assert.equal(other.hasAttribute('disabled'), false)
+    }
+  })
+})
+
+describe('An approval’s box', () => {
+  let restore: () => void
+  let undo: () => void
+  // For each test: another file's hook empties the page's head after every one.
+  beforeEach(() => {
+    restore = fakeLogLayout()
+    undo = withTransitions()
+  })
+  afterEach(() => {
+    undo()
+    restore()
+  })
+
+  /** The waiting run with its approval in another state. */
+  const approvalAs = (status: string): RunPage => {
+    const run = waiting()
+    return {
+      ...run,
+      stages: [run.stages[0]!, { ...run.stages[1]!, status }],
+    }
+  }
+  /** The master has the run as `run` now, and /live says so. */
+  const becomes = async (
+    app: ReturnType<typeof open>,
+    run: RunPage,
+  ): Promise<void> => {
+    app.node.set(RUN_PATH, run)
+    await act(async () =>
+      app.live.socket.frame({
+        key: 'run:r1',
+        event: 'stages',
+        data: run.stages.map(({ name, kind, status, attempt }) => ({
+          name,
+          kind,
+          status,
+          attempt,
+        })),
+      }),
+    )
+  }
+  const box = (): HTMLElement | null =>
+    document.querySelector<HTMLElement>('[data-approval="approve"]')
+  /** Holds each animation frame until `nextFrame`; `release` gives the browser's back. */
+  const heldFrames = (): {
+    nextFrame: () => Promise<void>
+    release: () => void
+  } => {
+    const names = ['requestAnimationFrame', 'cancelAnimationFrame'] as const
+    const real = names.map(
+      (name) => Object.getOwnPropertyDescriptor(globalThis, name)!,
+    )
+    let count = 0
+    const frames = new Map<number, FrameRequestCallback>()
+    const fakes = [
+      (run: FrameRequestCallback): number => {
+        frames.set(++count, run)
+        return count
+      },
+      (id: number): void => void frames.delete(id),
+    ]
+    names.forEach((name, n) =>
+      Object.defineProperty(globalThis, name, {
+        configurable: true,
+        value: fakes[n],
+      }),
+    )
+    return {
+      nextFrame: async () =>
+        await act(async () => {
+          const due = [...frames.values()]
+          frames.clear()
+          for (const run of due) run(performance.now())
+        }),
+      release: () =>
+        names.forEach((name, n) =>
+          Object.defineProperty(globalThis, name, real[n]!),
+        ),
+    }
+  }
+
+  for (const [where, address] of [
+    ['on the run page', '/runs/r1'],
+    ['in the stage panel', '/runs/r1?stage=approve'],
+  ] as const) {
+    it(`${where}: is open at once on a page that opens on it, collapses once decided, takes no decision meanwhile, and is dropped once it has settled`, async () => {
+      const app = open(address, {
+        [RUN_PATH]: waiting(),
+        [APPROVE_PATH]: { id: 'r1', number: 182 },
+      })
+      await heading('Build 26110902')
+      const shown = box()!
+      const reveal = revealOf(shown)
+      assert.equal(isOpen(reveal), true)
+      assert.ok(shown.closest('[inert]') == null, 'in reach')
+      await act(async () => app.live.socket.accept())
+      await becomes(app, approvalAs('succeeded'))
+      await until(() => !isOpen(reveal), 'the box collapsing')
+      assert.ok(box() === shown, 'the box is still drawn as it collapses')
+      assert.ok(shown.closest('[inert]') != null, 'out of reach')
+      for (const name of [/Approve/, /Reject/])
+        await act(async () =>
+          within(shown).getByRole('button', { name }).click(),
+        )
+      assert.equal(app.node.requests.includes(APPROVE_PATH), false)
+      // Something inside it settling does not end it.
+      settle(shown.querySelector('.m-grow')!)
+      assert.ok(box() === shown)
+      settle(reveal)
+      assert.ok(box() == null, 'no box')
+    })
+
+    it(`${where}: grows in when its stage starts to wait`, async () => {
+      const app = open(address, { [RUN_PATH]: approvalAs('queued') })
+      await heading('Build 26110902')
+      assert.ok(box() == null, 'no box')
+      await act(async () => app.live.socket.accept())
+      const { nextFrame, release } = heldFrames()
+      try {
+        await becomes(app, waiting())
+        // The arrival is drawn closed first, in the page's list as in the panel's.
+        assert.ok(box() == null, 'no box')
+        const reveal = document.querySelector(
+          address === '/runs/r1'
+            ? '.m-page > .m-grow:not([data-open])'
+            : '.m-stagepanel__body > .m-grow:not([data-open])',
+        )
+        assert.ok(reveal != null, 'its Reveal, closed')
+        await nextFrame()
+        assert.equal(isOpen(reveal), true)
+        assert.ok(revealOf(box()!) === reveal)
+      } finally {
+        release()
+      }
+    })
+  }
+
+  const boxIn = (place: 'page' | 'panel'): HTMLElement | undefined =>
+    [
+      ...document.querySelectorAll<HTMLElement>('[data-approval="approve"]'),
+    ].find(
+      (one) => (one.closest('.m-stagepanel') != null) === (place === 'panel'),
+    )
+  // Chosen from the whole run and left for it, whose panel has no card; then
+  // chosen again, and left for another stage.
+  const choices = [
+    ['/runs/r1?stage=approve', 'page', 'panel'],
+    ['/runs/r1', 'panel', 'page'],
+    ['/runs/r1?stage=approve', 'page', 'panel'],
+    ['/runs/r1?stage=checkout', 'panel', 'page'],
+  ] as const
+
+  it('moves between the page and the stage panel as its stage is chosen or left: from one frame on, one collapses, taking no decision, while the other grows in', async () => {
+    const app = open('/runs/r1', { [RUN_PATH]: waiting() })
+    await heading('Build 26110902')
+    const { nextFrame, release } = heldFrames()
+    try {
+      for (const [address, from, to] of choices) {
+        const leaving = boxIn(from)!
+        assert.equal(isOpen(revealOf(leaving)), true)
+        await act(async () => where.navigate(address))
+        assert.ok(boxIn(from) === leaving, `still drawn in the ${from}`)
+        assert.equal(isOpen(revealOf(leaving)), true)
+        assert.ok(leaving.closest('[inert]') != null, 'out of reach at once')
+        assert.ok(boxIn(to) == null, `no box in the ${to} yet`)
+        await act(async () =>
+          within(leaving)
+            .getByRole('button', { name: /Approve/ })
+            .click(),
+        )
+        await nextFrame()
+        assert.equal(isOpen(revealOf(leaving)), false)
+        assert.equal(isOpen(revealOf(boxIn(to)!)), true)
+        assert.ok(boxIn(to)!.closest('[inert]') == null, 'the other in reach')
+        assert.notEqual(
+          boxIn(to)!.getAttribute('aria-labelledby'),
+          leaving.getAttribute('aria-labelledby'),
+        )
+        await act(async () =>
+          within(leaving)
+            .getByRole('button', { name: /Approve/ })
+            .click(),
+        )
+        assert.equal(app.node.requests.includes(APPROVE_PATH), false)
+        settle(revealOf(leaving))
+        assert.ok(boxIn(from) == null, `no box left in the ${from}`)
+        assert.equal(document.querySelectorAll('.m-approval').length, 1)
+      }
+    } finally {
+      release()
+    }
+  })
+
+  it('moves at once under Reduce Motion, where a fading box would keep its height beside the other', async () => {
+    const back = matchMedia((query) => query.includes('reduced-motion'))
+    open('/runs/r1', { [RUN_PATH]: waiting() })
+    await heading('Build 26110902')
+    const { nextFrame, release } = heldFrames()
+    try {
+      for (const [address, from, to] of choices) {
+        await act(async () => where.navigate(address))
+        assert.ok(boxIn(from) != null && boxIn(to) == null)
+        await nextFrame()
+        assert.ok(boxIn(from) == null, `no box left in the ${from}`)
+        assert.equal(isOpen(revealOf(boxIn(to)!)), true)
+      }
+    } finally {
+      release()
+      back()
+    }
+  })
+
+  it('grows the line for a master that cannot be reached in under its buttons, and out with its words kept', async () => {
+    const status = (online: boolean): StatusInfo => ({
+      node: 'host',
+      link: { online, maintenance: false },
+      banners: [],
+    })
+    const app = open(
+      '/runs/r1',
+      { [RUN_PATH]: waiting(), '/api/v2/status': status(true) },
+      { node: 'host' },
+    )
+    await heading('Build 26110902')
+    await act(async () => app.live.socket.accept())
+    const tell = async (online: boolean): Promise<void> =>
+      await act(async () =>
+        app.live.socket.frame({
+          key: 'shell-status',
+          event: 'status',
+          data: status(online),
+        }),
+      )
+    await tell(true)
+    const reveal = approvalBox().lastElementChild!
+    assert.equal(reveal.classList.contains('m-grow'), true)
+    assert.equal(
+      reveal.previousElementSibling!.classList.contains('m-btngroup'),
+      true,
+    )
+    assert.equal(isOpen(reveal), false)
+    assert.equal(reveal.textContent, '')
+    await tell(false)
+    assert.equal(isOpen(reveal), true)
+    assert.match(reveal.textContent!, /^The master is unreachable/)
+    await tell(true)
+    assert.equal(isOpen(reveal), false)
+    assert.match(reveal.textContent!, /^The master is unreachable/)
+    settle(reveal)
+    assert.equal(reveal.textContent, '')
+  })
+})
+
+describe('The stage panel’s own content', () => {
+  let restore: () => void
+  let style: HTMLStyleElement
+  beforeEach(() => {
+    restore = fakeLogLayout()
+    style = document.createElement('style')
+    style.textContent =
+      '.m-resize { transition-duration: 0.22s; } .m-resize > [data-ghost] { animation-duration: 100ms; }'
+    document.head.append(style)
+  })
+  afterEach(() => {
+    style.remove()
+    restore()
+  })
+
+  const panel = (): HTMLElement =>
+    document.querySelector<HTMLElement>('.m-stagepanel')!
+  /** The boxes whose height eases: round the head, the facts, and the steps with the artifacts. */
+  const boxes = (): HTMLElement[] => [
+    ...panel().querySelectorAll<HTMLElement>('.m-resize--steady'),
+  ]
+  /** The picture of what a box held before, fading out over what it holds now. */
+  const picture = (box: HTMLElement): HTMLElement | null =>
+    box.querySelector<HTMLElement>(':scope > [data-ghost]')
+  const heights = (): string[] => boxes().map((box) => box.style.height)
+  /** Lays the boxes' contents out at these heights. */
+  const layOut = (...sizes: number[]): void =>
+    act(() =>
+      boxes().forEach((box, n) =>
+        triggerResize(box.firstElementChild!, sizes[n]!, 600),
+      ),
+    )
+  /** Ends each box's own motion, and the fade of what it held. */
+  const finish = (): void =>
+    act(() => {
+      for (const box of boxes()) {
+        fireEvent.transitionEnd(box, { propertyName: 'height' })
+        const old = picture(box)
+        if (old != null) fireEvent.animationEnd(old)
+      }
+    })
+
+  it('cross-fades and eases its height as a stage is chosen or left for the whole run, round the same log', async () => {
+    open('/runs/r1', { [RUN_PATH]: waiting() })
+    await heading('Build 26110902')
+    assert.equal(boxes().length, 3)
+    layOut(24, 0, 0)
+    assert.deepEqual(heights(), ['', '', ''])
+    const log = panel().querySelector('.m-log__body')!
+    for (const [address, title, old, sizes, was] of [
+      [
+        '/runs/r1?stage=checkout',
+        'checkout',
+        ['Whole run', '', ''],
+        [32, 44, 90],
+        [24, 0, 0],
+      ],
+      [
+        '/runs/r1?stage=approve',
+        'approve',
+        ['checkout', 'Succeeded', 'Steps'],
+        [32, 40, 60],
+        [32, 44, 90],
+      ],
+      [
+        '/runs/r1',
+        'Whole run',
+        ['approve', 'Waiting', 'Steps'],
+        [24, 0, 0],
+        [32, 40, 60],
+      ],
+    ] as const) {
+      await act(async () => where.navigate(address))
+      // Held at the old heights, the old content over the new.
+      assert.deepEqual(
+        heights(),
+        was.map((height) => `${height}px`),
+      )
+      boxes().forEach((box, n) => {
+        const shown = picture(box)!
+        assert.ok(shown.textContent!.includes(old[n]!), old[n])
+        assert.equal(shown.inert, true)
+        assert.ok(shown.querySelector('[id]') == null, 'no id twice')
+      })
+      const titles = panel().querySelectorAll('#stage-title')
+      assert.equal(titles.length, 1)
+      assert.ok(titles[0]!.textContent!.includes(title), title)
+      layOut(...sizes)
+      // One whose new content is as tall as the old has nowhere to go.
+      assert.deepEqual(
+        heights(),
+        sizes.map((height, n) => (height === was[n] ? '' : `${height}px`)),
+      )
+      finish()
+      assert.deepEqual(heights(), ['', '', ''])
+      assert.ok(boxes().every((box) => picture(box) == null))
+      assert.ok(
+        panel().querySelector('.m-log__body') === log,
+        'the log is not mounted again',
+      )
+    }
+  })
+
+  it('starts nothing on a read that changes nothing, and keeps Steps closed from stage to stage', async () => {
+    const app = open('/runs/r1?stage=checkout', { [RUN_PATH]: waiting() })
+    await heading('Build 26110902')
+    await act(async () => app.live.socket.accept())
+    layOut(32, 44, 90)
+    const steps = panel().querySelector('details')!
+    steps.open = false
+    for (let read = 0; read < 2; read++)
+      await act(async () =>
+        app.live.socket.frame({
+          key: 'run:r1',
+          event: 'stages',
+          data: waiting().stages.map(({ name, kind, status, attempt }) => ({
+            name,
+            kind,
+            status,
+            attempt,
+          })),
+        }),
+      )
+    assert.deepEqual(heights(), ['', '', ''])
+    assert.ok(boxes().every((box) => picture(box) == null))
+    await act(async () => where.navigate('/runs/r1?stage=approve'))
+    assert.ok(panel().querySelector('details') === steps)
+    assert.equal(steps.open, false)
+    // Still in the page, where the browser's find reaches and opens it.
+    assert.ok(steps.querySelector('.m-steps, .m-steps__none') != null)
+  })
+
+  it('cross-fades the head alone as the master is lost and comes back, with Restart the same button', async () => {
+    const status = (online: boolean): StatusInfo => ({
+      node: 'host',
+      link: { online, maintenance: false },
+      banners: [],
+    })
+    const app = open(
+      '/runs/r1?stage=checkout',
+      { [RUN_PATH]: runFixture(), '/api/v2/status': status(true) },
+      { node: 'host' },
+    )
+    await heading('Build 26110902')
+    await act(async () => app.live.socket.accept())
+    layOut(76, 44, 90)
+    const restart = within(panel()).getByRole('button', { name: /Restart/ })
+    restart.focus()
+    for (const [online, was, now] of [
+      [false, 76, 112],
+      [true, 112, 76],
+    ] as const) {
+      await act(async () =>
+        app.live.socket.frame({
+          key: 'shell-status',
+          event: 'status',
+          data: status(online),
+        }),
+      )
+      const [head, ...rest] = boxes()
+      assert.equal(head!.style.height, `${was}px`)
+      assert.equal(
+        picture(head!)!.textContent!.includes('The master is unreachable'),
+        online,
+      )
+      assert.equal(
+        head!.firstElementChild!.textContent!.includes(
+          'The master is unreachable',
+        ),
+        !online,
+      )
+      assert.ok(rest.every((box) => picture(box) == null))
+      layOut(now, 44, 90)
+      assert.deepEqual(heights(), [`${now}px`, '', ''])
+      finish()
+      assert.deepEqual(heights(), ['', '', ''])
+      assert.ok(
+        within(panel()).getByRole('button', { name: /Restart/ }) === restart,
+      )
+    }
+  })
+})
