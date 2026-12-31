@@ -14,6 +14,7 @@ import { cutMeshName, MESH_NAME_MAX, nodeName } from '../node/engine.js'
 import { migrateMaster } from './schema.js'
 import { SETUP_LABEL } from '../pipeline/graph.js'
 import { withoutScreen } from './testDevicesSettings.js'
+import type { NodeManager } from '../shared/api/admin.js'
 import { BUILDER_LABEL, IN_PROCESS, ON_PREM_TYPE } from '../shared/api/nodes.js'
 
 export interface NodeRecord {
@@ -78,6 +79,23 @@ export function meshMember(row: {
   host: string
 }): boolean {
   return !row.removed && row.host !== IN_PROCESS
+}
+
+/**
+ * Who removes a node, when not a person (`NodeView.managedBy`): the master
+ * its own worker, a pool its machines, Cloud the nodes it made.
+ */
+export function managerOf(
+  node: Pick<NodeRecord, 'host' | 'fingerprint'>,
+  made: {
+    pooled: Pick<ReadonlySet<string>, 'has'>
+    cloud: Pick<ReadonlySet<string>, 'has'>
+  },
+): NodeManager | undefined {
+  if (node.host === IN_PROCESS) return 'master'
+  if (made.pooled.has(node.fingerprint)) return 'pool'
+  if (made.cloud.has(node.fingerprint)) return 'cloud'
+  return undefined
 }
 
 /** A mesh name: 1–32 of a-z, 0-9 and -. */
