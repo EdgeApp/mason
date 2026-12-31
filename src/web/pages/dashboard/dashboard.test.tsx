@@ -1115,6 +1115,61 @@ describe('U8 Projects & apps while it is open', () => {
     )
   })
 
+  it('a live event draws again only the rows and cards that show what it changed', async () => {
+    const app = dashboardFor()
+    await loaded()
+    await act(async () => app.live.socket.accept())
+    // A row's or a card's link is made each time it is drawn, from its name.
+    const drawn = new Map<string, number>()
+    const real = globalThis.encodeURIComponent
+    const during = async (event: () => void): Promise<string[]> => {
+      drawn.clear()
+      globalThis.encodeURIComponent = (text): string => {
+        drawn.set(String(text), (drawn.get(String(text)) ?? 0) + 1)
+        return real(text)
+      }
+      try {
+        await act(async () => event())
+        await act(async () => await new Promise((done) => setTimeout(done, 40)))
+      } finally {
+        globalThis.encodeURIComponent = real
+      }
+      return [
+        'com.example.alpha',
+        'com.example.beta',
+        'website',
+        'tools',
+      ].filter((name) => drawn.has(name))
+    }
+    const status = (run: string, to: string) => (): void =>
+      app.live.socket.frame({
+        key: `run-status:${run}`,
+        event: 'run',
+        data: { status: to },
+      })
+    // The status it already shows, then one build's, then one run's.
+    assert.deepEqual(await during(status('build-run-0', 'running')), [])
+    assert.deepEqual(await during(status('build-run-0', 'failed')), [
+      'com.example.alpha',
+    ])
+    assert.deepEqual(await during(status('run-282', 'failed')), ['tools'])
+    // The queue is drawn by its panel and by cards that show runs.
+    app.node.set('/api/v2/dashboard', () => new Promise(() => undefined))
+    const frame = (data: QueueEntry[]) => (): void =>
+      app.live.socket.frame({ key: 'dashboard-queue', event: 'queue', data })
+    assert.deepEqual(await during(frame(queued.slice(0, 1))), [
+      'website',
+      'tools',
+    ])
+    // The filter draws a card it narrows once, and none it leaves as it is.
+    const field = screen.getByRole('searchbox', { name: 'Filter app IDs' })
+    const type = (value: string) => (): void =>
+      void fireEvent.change(field, { target: { value } })
+    await during(type('example.a'))
+    assert.deepEqual(await during(type('example.al')), [])
+    assert(!drawn.has('fixture'))
+  })
+
   it('a stage joins, starts above an older one and leaves, the others keeping their elements and focus following it', async () => {
     moving()
     const older = stage('older', { number: 401 })
