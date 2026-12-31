@@ -2,10 +2,20 @@
 // the master's own engine and every paired node, each with how many devices
 // it shares and how many browsers it offers, whether it applied its
 // configuration, and WebDriverAgent's signing when it shares an iPhone, and
-// the host's iPhone screen-capture permission when it has one. Each opens the
-// node's editor (NodeEditor.tsx). Closing the editor reads every line again
-// in place: a line keeps its content and height while it reloads.
-import { useEffect, useRef, useState, type JSX } from 'react'
+// the host's iPhone screen-capture permission when it has one. A whole row is
+// the button that opens the node's editor (NodeEditor.tsx). Closing the editor
+// reads every line again in place: a line keeps its content and height while
+// it reloads. A node paired meanwhile grows its row in, and one removed
+// collapses it.
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type JSX,
+} from 'react'
 import { asNodeViews, NODES_PATH } from '../../../shared/api/admin.js'
 import { absoluteTime } from '../../../shared/format.js'
 import {
@@ -15,11 +25,12 @@ import {
   type NodeDevicesView,
 } from '../../../shared/api/testDevices.js'
 import { useResource, type Resource } from '../../hooks/useResource.js'
-import { Button } from '../../ui/Button.js'
 import { Card } from '../../ui/Card.js'
 import { EmptyState } from '../../ui/EmptyState.js'
-import { Resize } from '../../ui/Grow.js'
+import { Resize, Reveal, useLeaving } from '../../ui/Grow.js'
+import { Icon } from '../../ui/Icon.js'
 import { StatusPill } from '../../ui/StatusPill.js'
+import { Shifting } from '../admin/nodes/parts.js'
 import { NodeEditor } from './NodeEditor.js'
 
 /**
@@ -201,16 +212,27 @@ export function wdaState(view: NodeDevicesView): {
   }
 }
 
-/** "1 shared device · 3 shared browsers". */
-export const sharedCounts = (devices: number, browsers: number): string =>
-  `${devices === 1 ? '1 shared device' : `${devices} shared devices`} · ${
-    browsers === 1 ? '1 shared browser' : `${browsers} shared browsers`
-  }`
+/** "1 shared device", "3 shared browsers": what changes fades in place, and the line still wraps between words. */
+function Shared({
+  count,
+  what,
+}: {
+  count: number
+  what: 'device' | 'browser'
+}): JSX.Element {
+  return (
+    <>
+      <Shifting value={count} /> shared{' '}
+      <Shifting value={count === 1 ? what : `${what}s`} />
+    </>
+  )
+}
 
 /**
  * One node's line: its name, shared devices and browsers, applied state and
- * WDA, and Edit. A change of `reloads` reads it again, keeping what it shows
- * meanwhile; its first load grows from "Loading…" to the line (`Resize`).
+ * WDA, all of it the button that opens the editor. A change of `reloads`
+ * reads it again, keeping what it shows meanwhile; its first load grows from
+ * "Loading…" to the line, or to why it failed (`Resize`).
  */
 function NodeLine({
   fingerprint,
@@ -232,68 +254,96 @@ function NodeLine({
     reload()
   }, [reloads, reload])
   return (
-    <li className="m-list__row">
-      <Resize className="m-testdevices__resize">
-        {view == null ? (
-          <div className="m-testdevices__line" key="loading">
-            <span className="m-secondary">
-              {read.error?.message ?? 'Loading…'}
-            </span>
-          </div>
-        ) : (
-          <Line key="line" view={view} onEdit={() => onEdit(fingerprint)} />
-        )}
-      </Resize>
-    </li>
+    <Resize>
+      {view == null ? (
+        <div
+          className="m-list__row m-testdevices__line m-arrive"
+          key={read.error == null ? 'loading' : `failed ${read.error.message}`}
+        >
+          <span className="m-secondary">
+            {read.error?.message ?? 'Loading…'}
+          </span>
+        </div>
+      ) : (
+        <Line
+          key="line"
+          fingerprint={fingerprint}
+          name={view.node.name}
+          master={view.node.role === 'master'}
+          meshName={view.node.meshName}
+          devices={view.shared.length}
+          browsers={view.browsers}
+          pills={JSON.stringify(
+            [appliedState(view), wdaState(view), captureState(view)]
+              .filter((pill) => pill != null)
+              .map(({ status, label }) => ({ status, label })),
+          )}
+          onEdit={onEdit}
+        />
+      )}
+    </Resize>
   )
 }
 
-/** A read line's content. */
-function Line({
-  view,
+/**
+ * A read line: one button, named for what it does and described by what it
+ * shows. It is drawn again only when something it shows changes, not at each
+ * poll of a node that settles.
+ */
+const Line = memo(function Line({
+  fingerprint,
+  name,
+  master,
+  meshName,
+  devices,
+  browsers,
+  pills,
   onEdit,
 }: {
-  view: NodeDevicesView
-  onEdit: () => void
+  fingerprint: string
+  name: string
+  master: boolean
+  meshName: string | null | undefined
+  devices: number
+  browsers: number
+  /** Each pill's status and label, as JSON, so equal ones compare equal. */
+  pills: string
+  onEdit: (fingerprint: string) => void
 }): JSX.Element {
-  const applied = appliedState(view)
-  const wda = wdaState(view)
-  const capture = captureState(view)
+  const described = useId()
+  const shown = JSON.parse(pills) as Array<{ status: string; label: string }>
   return (
-    <div className="m-testdevices__line">
-      <div className="m-list__main">
+    <button
+      type="button"
+      className="m-list__row m-testdevices__line m-arrive"
+      aria-haspopup="dialog"
+      aria-label={`Edit ${name}`}
+      aria-describedby={described}
+      onClick={() => onEdit(fingerprint)}
+    >
+      <span className="m-list__main" id={described}>
         <strong>
-          {view.node.name}
-          {view.node.role === 'master' && (
-            <span className="m-secondary"> · master</span>
-          )}
+          {name}
+          {master && <span className="m-secondary"> · master</span>}
         </strong>
         <span className="m-secondary">
-          {sharedCounts(view.shared.length, view.browsers)}
-          {view.node.meshName != null && ` · ${view.node.meshName}`}
+          <Shared count={devices} what="device" />
+          {' · '}
+          <Shared count={browsers} what="browser" />
+          {meshName != null && ` · ${meshName}`}
         </span>
-        <div className="m-row">
-          <StatusPill status={applied.status} label={applied.label} quiet />
-          {wda != null && (
-            <StatusPill status={wda.status} label={wda.label} quiet />
-          )}
-          {capture != null && (
-            <StatusPill status={capture.status} label={capture.label} quiet />
-          )}
-        </div>
-      </div>
-      <Button
-        size="sm"
-        variant="tinted"
-        icon="edit"
-        aria-label={`Edit ${view.node.name}`}
-        onClick={onEdit}
-      >
-        Edit
-      </Button>
-    </div>
+        <Resize>
+          <span className="m-row m-arrive" key={pills}>
+            {shown.map(({ status, label }, at) => (
+              <StatusPill key={at} status={status} label={label} quiet />
+            ))}
+          </span>
+        </Resize>
+      </span>
+      <Icon name="chevron_right" className="m-chev" />
+    </button>
   )
-}
+})
 
 export function NodesTab(): JSX.Element {
   const nodes = useResource(NODES_PATH, asNodeViews)
@@ -306,8 +356,14 @@ export function NodesTab(): JSX.Element {
   const opened = useRef(false)
   opened.current = open
   const [reloads, setReloads] = useState(0)
-  const paired = (nodes.data ?? []).filter(
-    // The in-process co-worker is the master's own engine, listed first.
+  const edit = useCallback((chosen: string): void => {
+    setEditing(chosen)
+    setOpen(true)
+  }, [])
+  // The in-process co-worker is the master's own engine, listed first: until
+  // the master's read says which node that is, no paired node is listed.
+  const known = own.data != null || own.error != null
+  const paired = (known ? (nodes.data ?? []) : []).filter(
     (node) => node.fingerprint !== own.data?.node.fingerprint,
   )
   const fingerprints = [
@@ -316,28 +372,38 @@ export function NodesTab(): JSX.Element {
       .map((node) => node.fingerprint)
       .filter((fingerprint, n, all) => all.indexOf(fingerprint) === n),
   ]
+  const rows = useLeaving(fingerprints, (fingerprint) => fingerprint)
+  const failed = nodes.data == null ? nodes.error : undefined
   return (
     <>
       <Card flush title="Nodes" label="Nodes">
-        {nodes.error != null && nodes.data == null ? (
-          <EmptyState icon="error" tone="danger" title="The nodes did not load">
-            {nodes.error.message}
-          </EmptyState>
-        ) : (
-          <ul className="m-list">
-            {fingerprints.map((fingerprint) => (
-              <NodeLine
-                key={fingerprint}
-                fingerprint={fingerprint}
-                reloads={reloads}
-                onEdit={(chosen) => {
-                  setEditing(chosen)
-                  setOpen(true)
-                }}
-              />
-            ))}
-          </ul>
-        )}
+        <Resize>
+          <div className="m-swap" key={failed == null ? 'list' : 'failed'}>
+            {failed != null ? (
+              <EmptyState
+                icon="error"
+                tone="danger"
+                title="The nodes did not load"
+              >
+                {failed.message}
+              </EmptyState>
+            ) : (
+              <ul className="m-list m-nodes__rows">
+                {rows.map(({ key, item, present, onClosed }) => (
+                  <li key={key}>
+                    <Reveal open={present} onClosed={onClosed} reach>
+                      <NodeLine
+                        fingerprint={item}
+                        reloads={reloads}
+                        onEdit={edit}
+                      />
+                    </Reveal>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </Resize>
       </Card>
       {editing != null && (
         <NodeEditor
