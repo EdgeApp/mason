@@ -26,6 +26,26 @@ export function movedKeys(
   return moved
 }
 
+/**
+ * The keys with each that repeats told apart: two workers may have one name,
+ * and each row needs a key of its own.
+ */
+export function distinctKeys(keys: readonly string[]): string[] {
+  const taken = new Set(keys)
+  const seen = new Set<string>()
+  return keys.map((key) => {
+    if (!seen.has(key)) {
+      seen.add(key)
+      return key
+    }
+    let nth = 2
+    while (taken.has(`${key} (${nth})`)) nth++
+    const own = `${key} (${nth})`
+    taken.add(own)
+    return own
+  })
+}
+
 /** What in a row can take focus. */
 const controlsOf = (row: Element | null | undefined): HTMLElement[] => [
   ...(row?.querySelectorAll<HTMLElement>('a, button') ?? []),
@@ -58,7 +78,7 @@ export function useRows<T>(
     null,
   )
 
-  const keys = items.map((item) => String(keyOf(item)))
+  const keys = distinctKeys(items.map((item) => String(keyOf(item))))
   const moved = movedKeys(order.current, keys)
   const times = (key: string): number => moves.current.get(key) ?? 0
   const keyAfter = (key: string, count: number): string =>
@@ -69,7 +89,7 @@ export function useRows<T>(
       keyAfter(key, times(key) + (moved.includes(key) ? 1 : 0)),
     ]),
   )
-  const rows = useLeaving(items, (item) => drawn.get(String(keyOf(item)))!)
+  const rows = useLeaving(items, (_, at) => drawn.get(keys[at]!)!)
   const nameOf = (key: string | number): string => `${id} ${key}`
 
   useLayoutEffect(() => {
