@@ -63,7 +63,11 @@ export function CardLoading({
   )
 }
 
-/** A card's body when its read failed: why, and Retry; `inside` a body that has the inset already. */
+/**
+ * A card's body when its read failed: why, and Retry; `inside` a body that has
+ * the inset already. Failing again for another reason, the new one fades in
+ * over the old while the height eases; Retry stays, and keeps focus.
+ */
 export function CardError({
   what,
   message,
@@ -77,9 +81,11 @@ export function CardError({
 }): JSX.Element {
   return (
     <div className={cx(!inside && 'm-card__body', 'm-stack')}>
-      <FormError>
-        {what} could not be read: {message}
-      </FormError>
+      <SwapText text={message}>
+        <FormError>
+          {what} could not be read: {message}
+        </FormError>
+      </SwapText>
       <div>
         <Button variant="secondary" size="sm" icon="refresh" onClick={retry}>
           Retry

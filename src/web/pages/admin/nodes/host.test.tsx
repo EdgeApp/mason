@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
+import { NODE_CARDS_PATH } from '../../../../shared/api/nodes.js'
 import { nodeInfo, until } from '../../../test/render.js'
 import { text } from '../../../test/projects.js'
 import { diskLocation, spaceLocation } from '../../../test/settings.js'
@@ -1020,10 +1021,13 @@ describe('No host yet', () => {
       address: 'builds.example.com:9310',
       key: 'mason1:host',
     })
-    const before = reads(app, PATHS.nodes)
+    const before = reads(app, NODE_CARDS_PATH)
     pair.answer(201, { name: 'builds' })
     await screen.findByText('The host is paired')
-    await until(() => reads(app, PATHS.nodes) > before, 'the nodes read again')
+    await until(
+      () => reads(app, NODE_CARDS_PATH) > before,
+      'the nodes read again',
+    )
     cleanup()
     openNodes({
       ...noHost,

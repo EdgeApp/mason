@@ -1,8 +1,9 @@
 // How busy a machine is, as its monitor last said, for the VMs tab's rows and
-// cards: what a reading's figures say, and the CPU, Memory and Network cells
-// that draw them, each a figure with a second line under it. A new figure
-// fades in over the old; a second line grows in with the first reading and
-// collapses with none. The cells' styles are in test-devices.css.
+// cards and the Nodes page's cards: what a reading's figures say, and the CPU,
+// Memory and Network cells that draw them, each a figure with a second line
+// under it. A new figure fades in over the old; a second line grows in with
+// the first reading and collapses with none. The cells' styles are in
+// test-devices.css.
 import { Fragment, type JSX, type ReactNode } from 'react'
 import type { TestMachineMonitor } from '../../../../shared/api/testMachines.js'
 import { bitRate, percent } from '../../../../shared/format.js'

@@ -12,7 +12,10 @@ import type {
   PoolMachine,
 } from '../../shared/api/nodes.js'
 import type { BrowserCounts } from '../../shared/api/testDevices.js'
-import type { TestMachineSpend } from '../../shared/api/testMachines.js'
+import type {
+  TestMachineMonitor,
+  TestMachineSpend,
+} from '../../shared/api/testMachines.js'
 import type { Role } from '../../shared/permissions.js'
 import type {
   ProxmoxFacts,
@@ -29,6 +32,23 @@ import {
 } from './render.js'
 
 export const NOW = Date.now()
+
+/** What a node last said of how busy it is: a 64 GB computer, 61% of its disk in use. */
+export const nodeReading = (
+  fields: Partial<TestMachineMonitor> = {},
+): TestMachineMonitor => ({
+  at: NOW - 20_000,
+  cpuPercent: 12.4,
+  cpuPeakPercent: 48.2,
+  load: [1.9, 2.8, 2.44],
+  memoryUsedBytes: 5.4 * 2 ** 30,
+  memoryTotalBytes: 64 * 2 ** 30,
+  diskUsedBytes: 61e9,
+  diskTotalBytes: 100e9,
+  receivedKbps: 26.2,
+  sentKbps: 1700,
+  ...fields,
+})
 
 /** A worker, a busy Linux one, as `GET /api/v2/nodes` lists it. */
 export const workerNode = (fields: Partial<NodeCard> = {}): NodeCard => ({

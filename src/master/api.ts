@@ -85,8 +85,11 @@ export interface ApiContext {
   credentials?: Credentials
   settings: Settings
   registry: NodeRegistry
-  /** What the master knows about a node beyond its record: inventory and update state. */
-  nodeDetails?: (fingerprint: string) => Record<string, unknown>
+  /** What the master knows about a node beyond its record: inventory and update state; `brief` without its software's log and package list. */
+  nodeDetails?: (
+    fingerprint: string,
+    options: { brief: boolean },
+  ) => Record<string, unknown>
   /** Who removes a node, when not a person. */
   nodeManager?: (fingerprint: string) => NodeManager | undefined
   /**
@@ -97,7 +100,7 @@ export interface ApiContext {
    */
   relayReaches?: (actor: Actor, machine: string) => boolean
   /** Every node with its details and what it is doing: busy or idle, and its running stage. */
-  nodes?: () => unknown[]
+  nodes?: (options: { brief: boolean }) => unknown[]
   /** The UDM conditioners: `masonudm1:` keys pair here, and `/api/v2/conditioners`. */
   conditioners?: ConditionerRegistry
   /** The cluster mesh: its CA, members and revoked serials (`GET /api/v2/mesh`). */
@@ -508,13 +511,17 @@ export function masterApi(context: ApiContext): Router {
 
   router.get(
     '/api/v2/nodes',
-    json((_req, res) => {
+    json((req, res) => {
       allow(actorOf(res), 'nodes.read')
+      const { brief: asked } = req.query
+      if (asked != null && asked !== '1')
+        throw new Error('brief is 1 or absent')
+      const options = { brief: asked === '1' }
       return (
-        context.nodes?.() ??
+        context.nodes?.(options) ??
         context.registry.list().map((node) => ({
           ...node,
-          ...context.nodeDetails?.(node.fingerprint),
+          ...context.nodeDetails?.(node.fingerprint, options),
         }))
       )
     }),

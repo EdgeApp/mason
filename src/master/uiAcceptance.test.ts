@@ -5116,6 +5116,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
   const n14SampleScript = (
     reads: Record<string, string>,
     ms: number,
+    next = 'requestAnimationFrame(() => setTimeout(read, 0))',
   ): string => `
     const t0 = performance.now()
     const state = { list: [], done: false }
@@ -5133,7 +5134,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       else state.done = true
     }
     // Read after each frame is painted, once Resize's observer has run.
-    const next = () => requestAnimationFrame(() => setTimeout(read, 0))
+    const next = () => ${next}
     next()
   `
   /**
@@ -8578,6 +8579,454 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       used?.end()
       for (const page of pages) await page.close()
       await rig.close()
+    }
+  })
+
+  /** Waits, for a motion to end or a page to settle. */
+  const pause = async (ms = 700): Promise<void> =>
+    await new Promise((resolve) => setTimeout(resolve, ms))
+  /** Samples `reads` on every frame for `ms` while `act` runs and until `done` holds. */
+  const paintedFrames = async (
+    page: Browser,
+    what: string,
+    reads: Record<string, string>,
+    ms: number,
+    act: () => Promise<void>,
+    done: string,
+  ): Promise<N14Frame[]> => {
+    await atRest(page, reads, what)
+    // Read last among the page's size observers, just before each paint: a
+    // read after it can land between an answer drawn and its first paint.
+    await page.script(
+      n14SampleScript(
+        reads,
+        ms,
+        'requestAnimationFrame(() => { const last = new ResizeObserver(() => { last.disconnect(); read() }); last.observe(document.documentElement) })',
+      ),
+    )
+    await holds(page, 'window.masonN14.list.length >= 3', 'sampling')
+    const from = Date.now()
+    await act()
+    await holds(page, done, what)
+    assert(Date.now() - from < ms - 1_000, `${what} within the frames`)
+    for (const until = from + ms; Date.now() < until; ) await pause(250)
+    await holds(page, 'window.masonN14.done === true', `${what}: frames`)
+    return JSON.parse(
+      await value(page, 'JSON.stringify(window.masonN14.list)'),
+    ) as N14Frame[]
+  }
+
+  it('N26 each node’s card ends with a line and how busy it is: a figure fades to its next, the second lines grow in with a first reading, the load takes a second line where it needs one, and every figure is whole on a phone', async () => {
+    const none = { platform: 'win32' as const }
+    const n26 = await cluster(path.join(root, 'n26'), {
+      workers: [
+        { name: 'granite', monitor: none },
+        { name: 'quarry', monitor: none, setup: false },
+        { name: 'basalt', monitor: none, setup: false, labels: ['hold'] },
+        { name: 'slate', monitor: none, setup: false },
+      ],
+    })
+    const master = n26.master.master!
+    const gate = path.join(root, 'n26-gate')
+    const pages: Browser[] = []
+    try {
+      await n26.startHost('builds', { monitor: none })
+      const p = clientParameters(
+        Buffer.from('n26-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Ada Admin',
+        username: 'ada',
+        role: 'admin',
+        emails: ['ada@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+          clientParameters: p,
+        },
+      })
+      // basalt is busy with a stage that runs until the gate's file is there.
+      const repo = n26.repo('fixtures/hold')
+      repo.commit({
+        'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.workflow('hold', { triggers: [{ request: true }] }, (w) => {
+    w.stage('hold', { on: { labels: ['hold'] }, run: hold })
+  })
+}
+export async function hold(ctx: Stage) {
+  const { existsSync } = await import('node:fs')
+  while (!existsSync(${JSON.stringify(gate)})) await new Promise((resolve) => setTimeout(resolve, 250))
+}
+`,
+      })
+      master.saveProject(localOperator, 'hold', {
+        name: 'Hold',
+        repository: repo.url,
+        rules: [{ pattern: 'master', mode: 'request' }],
+        apps: [],
+      })
+      const created = await n26.api('POST', '/api/v2/runs', {
+        project: 'hold',
+        branch: 'master',
+        workflow: 'hold',
+      })
+      assert.equal(created.status, 202, created.text)
+      await n26.until(
+        () => master.scheduler.busy(n26.fingerprint('basalt')),
+        120_000,
+        'basalt running the stage',
+      )
+      const GB = 2 ** 30
+      /** A node says how busy it is, over its own link. */
+      const says = (name: string, fields: Record<string, unknown>): void =>
+        void master.nodeMonitors.methods().events!['node.monitor']!(
+          {
+            ageMs: 0,
+            cpuPercent: 38,
+            cpuPeakPercent: 61,
+            load: [1.9, 2.8, 2.4],
+            memoryUsedBytes: 21.6 * GB,
+            memoryTotalBytes: 64 * GB,
+            diskUsedBytes: 610e9,
+            diskTotalBytes: 994e9,
+            receivedKbps: 26,
+            sentKbps: 1700,
+            ...fields,
+          },
+          master.registry.link(n26.fingerprint(name))!,
+        )
+      const everyOne = (): void => {
+        says('granite', {})
+        says('basalt', { cpuPercent: 91, load: [12.4, 10.8, 11.2] })
+        says('builds', { cpuPercent: 3, load: [0.2, 0.1, 0.1] })
+      }
+      says('slate', {})
+      await n26.stopWorker('slate')
+      await n26.until(
+        () => master.registry.link(n26.fingerprint('slate')) == null,
+        20_000,
+        'slate offline',
+      )
+      everyOne()
+
+      trust(n26.master)
+      const card = (name: string): string =>
+        `document.querySelector('[data-node="${name}"]')`
+      const signedIn = async (
+        name: string,
+        size: string,
+        scale: 1 | 2,
+      ): Promise<Browser> => {
+        const page = await browser(name, n26.master, size, { scale })
+        pages.push(page)
+        await masterSignIn(page, 'ada', PASSWORDS.paul!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/nodes')
+        await page.script("document.documentElement.dataset.theme = 'light'")
+        await holds(
+          page,
+          "document.querySelectorAll('.m-nodes__monitor').length === 5",
+          'five nodes',
+        )
+        // A phone's scroll bar lies over the page; this Chrome's takes 15 px.
+        if (page !== pages[0])
+          await page.script(
+            "document.documentElement.style.scrollbarWidth = 'none'",
+          )
+        await pause()
+        return page
+      }
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const cells = async (page: Browser, name: string): Promise<string[]> =>
+        JSON.parse(
+          await value(
+            page,
+            `JSON.stringify([...${card(name)}.querySelectorAll('.m-nodes__monitor td')].map((cell) => [...cell.querySelector('.m-testdevices__text').children].map((line) => line.textContent).filter(Boolean).join(' / ')))`,
+          ),
+        ) as string[]
+      /** Looks away from the page and back, which reads the nodes at once. */
+      const readAgain = async (page: Browser): Promise<void> => {
+        await page.script(
+          "const away = (hidden) => { Object.defineProperty(document, 'hidden', { configurable: true, value: hidden }); document.dispatchEvent(new Event('visibilitychange')) }; away(true); setTimeout(() => away(false), 100)",
+        )
+      }
+      const log: string[] = []
+      // 1. Every card ends with the line, then the table, inside the card.
+      const wide = await signedIn('mason-n26', '1440x900', 2)
+      const ends =
+        "[...document.querySelectorAll('[data-node]')].every((card) => { const wrap = card.lastElementChild; const [a, b] = [card.getBoundingClientRect(), wrap.getBoundingClientRect()]; return wrap.matches('.m-nodes__monitor') && wrap.previousElementSibling.matches('.m-card__body') && getComputedStyle(wrap).borderTopWidth === '1px' && b.left >= a.left && b.right <= a.right && b.bottom <= a.bottom && wrap.scrollWidth <= wrap.clientWidth && parseFloat(getComputedStyle(wrap).borderBottomLeftRadius) === parseFloat(getComputedStyle(card).borderBottomLeftRadius) - 1 })"
+      assert.equal(await value(wide, ends), 'true', 'the line and the table')
+      assert.equal(
+        await value(
+          wide,
+          `[...${card('granite')}.querySelectorAll('th')].map((e) => e.textContent).join()`,
+        ),
+        'CPU,Memory,Network',
+      )
+      assert.deepEqual(await cells(wide, 'granite'), [
+        '38% / 1.9 2.8 2.4',
+        '34% / Disk 61%',
+        '↓ 26 kbps / ↑ 1.7 Mbps',
+      ])
+      assert.equal((await cells(wide, 'basalt'))[0], '91% / 12.4 10.8 11.2')
+      assert.equal((await cells(wide, 'builds'))[0], '3.0% / 0.2 0.1 0.1')
+      for (const name of ['quarry', 'slate'])
+        assert.deepEqual(await cells(wide, name), ['—', '—', '—'], name)
+      for (const [name, word] of [
+        ['basalt', 'Busy'],
+        ['slate', 'Offline'],
+      ] as const)
+        assert.equal(
+          await value(
+            wide,
+            `${card(name)}.querySelector('.m-status').textContent.includes('${word}')`,
+          ),
+          'true',
+          word,
+        )
+      await wide.shot('n26-wide.png')
+
+      // 2. The page reads again by itself: the next figure fades in, with no
+      // reload, and nothing else moves.
+      await wide.script('window.masonN26 = true')
+      const cpu = `${card('granite')}.querySelector('td .m-arrive:not([data-ghost])')`
+      const box = (of: string): string => `(${of}).getBoundingClientRect()`
+      const place = (of: string): string => `${box(of)}.top + scrollY`
+      const cell = (name: string, at: number): string =>
+        `${card(name)}.querySelectorAll('td .m-testdevices__text')[${at}]`
+      const still = {
+        card: `${box(card('granite'))}.height`,
+        below: place(card('quarry')),
+        last: place(card('builds')),
+        load: place(`${card('granite')}.querySelector('.m-testdevices__load')`),
+        memory: `${box(cell('granite', 1))}.left`,
+        network: `${box(cell('granite', 2))}.left`,
+      }
+      const faded = await paintedFrames(
+        wide,
+        'The CPU figure',
+        {
+          ...still,
+          opacity: `100 * getComputedStyle(${cpu}).opacity`,
+          next: `${cpu}.textContent === '91%' ? 1 : 0`,
+        },
+        38_000,
+        async () => {
+          says('granite', { cpuPercent: 91 })
+          // Its own read comes within 30 seconds of the last.
+          await pause(5_000)
+        },
+        `${cpu}.textContent === '91%'`,
+      )
+      assert(
+        faded.some((f) => f.next === 1 && f.opacity! > 0 && f.opacity! < 100),
+        'the new figure fades in',
+      )
+      for (const key of Object.keys(still))
+        assert.equal(
+          new Set(faded.map((frame) => frame[key])).size,
+          1,
+          `${key} does not move`,
+        )
+      assert.equal(await value(wide, 'window.masonN26'), 'true', 'no reload')
+      const turn = faded.findIndex((frame) => frame.next === 1)
+      log.push(
+        ...frameLog(
+          'The CPU figure fades to its next, the frames around it',
+          faded.slice(Math.max(0, turn - 5), turn + 40),
+          [`${faded.length} frames in all; nothing else moved in any`],
+        ),
+      )
+
+      // 3. On the smallest phone, filmed: a figure fades, a first reading
+      // grows its second lines in, and averages of 10 and more take a second
+      // line, the cards below moving with each.
+      const small = await signedIn('mason-n26-320', '320x844', 1)
+      everyOne()
+      says('granite', { load: [9.9, 9.8, 9.7] })
+      await readAgain(small)
+      await holds(
+        small,
+        `${card('granite')}.textContent.includes('9.9 9.8 9.7')`,
+        'the load on one line',
+      )
+      const line = (name: string): string =>
+        `${box(`${card(name)}.querySelector('.m-testdevices__text > .m-grow')`)}.height`
+      const show = async (name: string): Promise<void> => {
+        await small.script(
+          `scrollTo({ top: ${place(`${card(name)}.querySelector('.m-nodes__monitor')`)} - 300, behavior: 'instant' })`,
+        )
+        await pause()
+      }
+      await show('granite')
+      await small.command('startRecording', 'n26-cards')
+      await pause()
+      says('granite', { cpuPercent: 64, load: [9.9, 9.8, 9.7] })
+      await readAgain(small)
+      await holds(small, `${cpu}.textContent === '64%'`, 'the next figure')
+      await pause(1_500)
+      await show('quarry')
+      const grown = await paintedFrames(
+        small,
+        'The first reading',
+        { line: line('quarry'), below: place(card('basalt')) },
+        6_000,
+        async () => {
+          says('quarry', { cpuPercent: 12, load: [0.4, 0.3, 0.2] })
+          await readAgain(small)
+        },
+        `${card('quarry')}.querySelector('.m-testdevices__load') != null`,
+      )
+      await show('granite')
+      const wrapped = await paintedFrames(
+        small,
+        'Averages of 10 and more',
+        {
+          line: line('granite'),
+          card: `${box(card('granite'))}.height`,
+          below: place(card('quarry')),
+        },
+        6_000,
+        async () => {
+          says('granite', { cpuPercent: 97, load: [12.4, 10.8, 11.2] })
+          await readAgain(small)
+        },
+        `${card('granite')}.textContent.includes('12.4 10.8 11.2')`,
+      )
+      await small.command('stopRecording')
+      keepRecording('n26-cards', 'node-cards-motion.mp4')
+      const eased = (
+        [
+          [grown, 'line'],
+          [grown, 'below'],
+          [wrapped, 'line'],
+          [wrapped, 'card'],
+          [wrapped, 'below'],
+        ] as const
+      ).map(([frames, key]) => {
+        const m = n14MovesSmoothly(frames, key)
+        assert(m.to > m.from, `${key} grows: ${m.from} → ${m.to}`)
+        return `${key}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+      })
+      log.push(
+        ...frameLog(
+          'A first reading grows its lines in',
+          grown,
+          eased.slice(0, 2),
+        ),
+        ...frameLog('The load takes a second line', wrapped, eased.slice(2)),
+      )
+      writeFileSync(path.join(root, 'n26-cards-frames.log'), log.join('\n'))
+
+      // 4. The widest rates: the table fits its card, CPU starts where the
+      // card's header and body do, and each text is whole in its own cell.
+      const phone = await signedIn('mason-n26-390', '390x844', 2)
+      for (const name of ['granite', 'builds'])
+        says(name, {
+          cpuPercent: 100,
+          load: name === 'granite' ? [12.4, 10.8, 11.2] : [1.9, 2.8, 2.4],
+          memoryUsedBytes: 64 * GB,
+          diskUsedBytes: 994e9,
+          receivedKbps: 999,
+          sentKbps: 998_000,
+        })
+      /** The texts of every table that leave their cell, or are cut by what clips them, the table's scroller aside. */
+      const cut = `JSON.stringify([...document.querySelectorAll('.m-nodes__monitor :is(th, td)')].flatMap((cell) => {
+        const walk = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT)
+        const out = []
+        while (walk.nextNode()) {
+          const range = document.createRange()
+          range.selectNodeContents(walk.currentNode)
+          const text = range.getBoundingClientRect()
+          if (text.width === 0) continue
+          for (let e = walk.currentNode.parentElement; !e.matches('.m-nodes__monitor'); e = e.parentElement) {
+            if (e !== cell && getComputedStyle(e).overflowX === 'visible') continue
+            const box = e.getBoundingClientRect()
+            if (text.left < box.left - 0.5 || text.right > box.right + 0.5 || text.top < box.top - 0.5 || text.bottom > box.bottom + 0.5)
+              out.push([walk.currentNode.textContent, e.className || e.tagName, Math.round(text.right - box.right), Math.round(text.bottom - box.bottom)].join(' '))
+          }
+        }
+        return out
+      }))`
+      const unscrolled =
+        "[...document.querySelectorAll('.m-nodes__monitor')].every((wrap) => wrap.scrollWidth <= wrap.clientWidth)"
+      const left = (selector: string): string =>
+        `(() => { const e = ${card('granite')}.querySelector('${selector}'); const range = document.createRange(); range.selectNodeContents(e); return Math.round(range.getBoundingClientRect().left) })()`
+      for (const [page, width] of [
+        [phone, 390],
+        [small, 320],
+      ] as const) {
+        await readAgain(page)
+        await holds(
+          page,
+          `['granite', 'builds'].every((name) => document.querySelector('[data-node="' + name + '"]').textContent.includes('998 Mbps'))`,
+          'the widest rates',
+        )
+        await pause()
+        assert.equal(
+          (await cells(page, 'granite'))[2],
+          '↓ 999 kbps / ↑ 998 Mbps',
+        )
+        assert.equal(await value(page, cut), '[]', `whole at ${width}`)
+        assert.equal(await value(page, unscrolled), 'true', `fits at ${width}`)
+        const start = await value(page, left('th'))
+        assert.equal(await value(page, left('dt')), start, 'as the body')
+        assert.equal(
+          await value(
+            page,
+            `Math.round(${card('granite')}.querySelector('.m-glyphbox').getBoundingClientRect().left)`,
+          ),
+          start,
+          'as the header',
+        )
+        assert.equal(await value(page, left('.m-testdevices__load')), start)
+      }
+      // At 390 px the usual averages stay on one line; at 320 the larger take two.
+      const lineOf = async (page: Browser, name: string): Promise<number> =>
+        Number(
+          await value(
+            page,
+            `${box(`${card(name)}.querySelector('.m-testdevices__load')`)}.height`,
+          ),
+        )
+      const one = await lineOf(phone, 'builds')
+      assert.equal(await lineOf(small, 'builds'), one)
+      assert((await lineOf(small, 'granite')) > one * 1.5, 'two lines at 320')
+
+      // 5. Both themes, and text at twice its size, where the table scrolls
+      // in its card on a phone and the page does not.
+      for (const [page, name] of [
+        [wide, 'wide'],
+        [phone, '390'],
+        [small, '320'],
+      ] as const) {
+        await page.script(
+          `${card('granite')}.scrollIntoView({ block: 'start', behavior: 'instant' }); scrollBy(0, -80)`,
+        )
+        for (const look of ['light', 'dark']) {
+          await page.script(
+            `document.documentElement.dataset.theme = '${look}'`,
+          )
+          assert.equal(await value(page, fits), 'true', `${name}, ${look}`)
+          await pause()
+          await page.shot(`n26-${name}-${look}.png`)
+        }
+        await page.script("document.documentElement.style.fontSize = '200%'")
+        await pause()
+        assert.equal(await value(page, fits), 'true', `${name} at 200%`)
+        if (page === phone)
+          assert.equal(await value(page, unscrolled), 'false', 'it scrolls')
+        assert.equal(await value(page, cut), '[]', `whole, ${name} at 200%`)
+        await page.shot(`n26-${name}-200.png`)
+        await page.script("document.documentElement.style.fontSize = ''")
+      }
+    } finally {
+      writeFileSync(gate, '')
+      for (const page of pages) await page.close()
+      await n26.close()
     }
   })
 

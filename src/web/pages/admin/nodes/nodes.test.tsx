@@ -7,10 +7,11 @@ import {
   screen,
   within,
 } from '@testing-library/react'
-import { afterEach, describe, it } from 'mocha'
+import { afterEach, beforeEach, describe, it } from 'mocha'
 import {
   asNodeCard,
   asNodeTypes,
+  NODE_CARDS_PATH,
   SPACES_REGIONS,
 } from '../../../../shared/api/nodes.js'
 import { spacesRegions } from '../../../../master/cloud/regions.js'
@@ -24,6 +25,7 @@ import {
   isBusy,
   labelsShown,
   linuxNode,
+  nodeReading,
   nodeTypes,
   openNodes,
   PATHS,
@@ -43,6 +45,7 @@ import {
   nodeSummary,
   nodeTools,
 } from './nodeCards.js'
+import { nodesPoll } from './Nodes.js'
 import { nodeTypeSummary } from './nodeTypes.js'
 import {
   conditionerBridges,
@@ -281,7 +284,7 @@ describe('Nodes', () => {
     const app = openNodes()
     await screen.findByRole('article', { name: 'bern' })
     const reads = (): number =>
-      app.node.requests.filter((r) => r === `GET ${PATHS.nodes}`).length
+      app.node.requests.filter((r) => r === `GET ${NODE_CARDS_PATH}`).length
     const before = reads()
     act(() => app.invalidations.invalidate('status'))
     await until(() => reads() > before, 'the nodes read again')
@@ -424,6 +427,226 @@ describe('The Nodes page’s cards', () => {
       'Loading the node types',
     ])
       assert(swaps(await screen.findByLabelText(label)), label)
+  })
+})
+
+describe('How busy each node is', () => {
+  const poll = nodesPoll.ms
+  beforeEach(() => {
+    nodesPoll.ms = 30
+  })
+  afterEach(() => {
+    nodesPoll.ms = poll
+    delete (document as { hidden?: boolean }).hidden
+  })
+  /** A node's table, by its name. */
+  const table = (name: string): HTMLElement =>
+    within(card(name)).getByRole('table', { name: `How busy ${name} is` })
+  /** What its CPU, Memory and Network cells read, two lines run together. */
+  const figures = (name: string): string[] =>
+    [...table(name).querySelectorAll('td')].map(
+      (cell) => cell.textContent ?? '',
+    )
+  /** The names of its figures. */
+  const names = (name: string): Array<string | null> =>
+    within(table(name))
+      .queryAllByRole('img')
+      .map((part) => part.getAttribute('aria-label'))
+  const reads = (app: ReturnType<typeof openNodes>): number =>
+    app.node.requests.filter((r) => r === `GET ${NODE_CARDS_PATH}`).length
+  const wait = async (ms: number): Promise<void> => {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, ms))
+    })
+  }
+
+  it('U6 ends every card with the table: a worker, a busy Linux node and the host, and dashes for a node with no reading', async () => {
+    openNodes({
+      [PATHS.nodes]: [
+        workerNode({ monitor: nodeReading() }),
+        linuxNode({
+          monitor: nodeReading({
+            cpuPercent: 91,
+            load: [12.44, 10.8, 11.2],
+            memoryTotalBytes: 7.76 * 2 ** 30,
+          }),
+        }),
+        hostNode({
+          status: 'idle',
+          monitor: nodeReading({
+            cpuPercent: undefined,
+            receivedKbps: undefined,
+            sentKbps: undefined,
+          }),
+        }),
+        workerNode({ id: 9, fingerprint: 'fp-new', name: 'quarry' }),
+        workerNode({
+          id: 10,
+          fingerprint: 'fp-off',
+          name: 'slate',
+          connected: false,
+          status: 'offline',
+        }),
+      ],
+    })
+    await screen.findByRole('article', { name: 'bern' })
+    for (const name of [
+      'bern',
+      'mason-android-1771',
+      'builds',
+      'quarry',
+      'slate',
+    ]) {
+      assert.deepEqual(
+        within(table(name))
+          .getAllByRole('columnheader')
+          .map((heading) => heading.textContent),
+        ['CPU', 'Memory', 'Network'],
+        name,
+      )
+      assert.equal(within(table(name)).getAllByRole('row').length, 2, name)
+      const last = card(name).lastElementChild!
+      assert(last.matches('.m-nodes__monitor'), 'last in its card')
+      assert(last.contains(table(name)))
+    }
+    assert.deepEqual(figures('bern'), [
+      '12%1.9 2.8 2.4',
+      '8%Disk 61%',
+      '↓ 26 kbps↑ 1.7 Mbps',
+    ])
+    assert.deepEqual(names('bern'), [
+      'CPU 12%, peak 48% in the last 2 minutes',
+      'Load average: 1.9 over 1 minute, 2.8 over 5 minutes, 2.4 over 15 minutes',
+      'Memory 5.4 of 64 GB',
+      'Receives 26 kbps',
+      'Sends 1.7 Mbps',
+    ])
+    assert.equal(figures('mason-android-1771')[0], '91%12.4 10.8 11.2')
+    assert.equal(names('mason-android-1771')[2], 'Memory 5.4 of 7.8 GB')
+    assert.deepEqual(figures('builds'), ['—1.9 2.8 2.4', '8%Disk 61%', '—'])
+    for (const name of ['quarry', 'slate']) {
+      assert.deepEqual(figures(name), ['—', '—', '—'], name)
+      assert.deepEqual(names(name), [], name)
+    }
+  })
+
+  it('U6 reads again by itself: a new reading replaces its own figure alone, the second lines go with none and come with the first', async () => {
+    const app = openNodes({
+      [PATHS.nodes]: [workerNode({ monitor: nodeReading() })],
+    })
+    await screen.findByRole('article', { name: 'bern' })
+    const bern = card('bern')
+    const part = (value: string): Element | undefined =>
+      [...table('bern').querySelectorAll('.m-arrive')].findLast(
+        (line) => line.textContent === value,
+      )
+    const kept = ['8%', '61%', '1.9', '2.4', '↓ 26 kbps'].map(
+      (value) => [value, part(value)] as const,
+    )
+    assert(kept.every(([, element]) => element != null))
+    const cpu = part('12%')
+    app.node.set(PATHS.nodes, [
+      workerNode({
+        monitor: nodeReading({ cpuPercent: 97, load: [1.9, 3.1, 2.44] }),
+      }),
+    ])
+    await until(() => part('97%') != null, 'the new CPU')
+    assert.notEqual(part('97%'), cpu)
+    assert(part('3.1') != null)
+    for (const [value, element] of kept)
+      assert.equal(part(value), element, `${value} stays`)
+    const lines = (): HTMLElement[] => [
+      ...table('bern').querySelectorAll<HTMLElement>('.m-grow'),
+    ]
+    assert.equal(lines().length, 3)
+    await collapses(
+      lines()[0]!,
+      () => app.node.set(PATHS.nodes, [workerNode()]),
+      () => figures('bern')[0] === '—',
+    )
+    await until(() => figures('bern').join() === '—,—,—', 'dashes')
+    app.node.set(PATHS.nodes, [workerNode({ monitor: nodeReading() })])
+    await until(() => figures('bern')[0] === '12%1.9 2.8 2.4', 'figures again')
+    assert(lines().every((line) => line.hasAttribute('data-open')))
+    assert.equal(card('bern'), bern, 'the same card throughout')
+  })
+
+  it('U6 reads nothing while the page is hidden, and keeps the cards under the reason when a later read fails', async () => {
+    const app = openNodes({
+      [PATHS.nodes]: [workerNode({ monitor: nodeReading() })],
+    })
+    await screen.findByRole('article', { name: 'bern' })
+    await until(() => reads(app) > 2, 'the nodes read again')
+    const hide = (hidden: boolean): void => {
+      Object.defineProperty(document, 'hidden', {
+        configurable: true,
+        get: () => hidden,
+      })
+      act(() => {
+        document.dispatchEvent(new window.Event('visibilitychange'))
+      })
+    }
+    hide(true)
+    await wait(30)
+    const before = reads(app)
+    await wait(200)
+    assert.equal(reads(app), before, 'none while hidden')
+    app.node.set(PATHS.nodes, { status: 500, body: { error: 'Locked' } })
+    hide(false)
+    await until(() => reads(app) > before + 1, 'read and failed, twice')
+    assert.equal(figures('bern')[0], '12%1.9 2.8 2.4')
+    const reason = screen.getByText('The nodes could not be read: Locked')
+    const grown = reason.closest<HTMLElement>('.m-grow')!
+    assert(grown.hasAttribute('data-open'), 'the reason has grown in')
+    const bern = card('bern')
+    assert(
+      grown.compareDocumentPosition(bern) & Node.DOCUMENT_POSITION_FOLLOWING,
+      'above the cards',
+    )
+    const told = within(grown).getByRole('alert')
+    assert(told.contains(reason), 'it is told')
+    const retry = within(grown).getByRole('button', { name: 'Retry' })
+    retry.focus()
+    const failed = reads(app)
+    await until(() => reads(app) > failed + 1, 'failed the same way, twice')
+    assert(reason.isConnected, 'the same reason is not drawn again')
+    app.node.set(PATHS.nodes, { status: 403, body: { error: 'Refused' } })
+    const refused = 'The nodes could not be read: Refused'
+    await until(() => screen.queryByText(refused) != null, 'the new reason')
+    assert(!reason.isConnected, 'another reason is drawn anew, to cross-fade')
+    assert(swaps(screen.getByText(refused)))
+    assert.equal(within(grown).getAllByRole('alert').length, 1, 'told once')
+    assert(document.activeElement === retry, 'Retry stays, and keeps focus')
+    const asked = reads(app)
+    await wait(200)
+    assert.equal(reads(app), asked, 'a refusal ends the polling')
+    await collapses(
+      grown,
+      () => {
+        app.node.set(PATHS.nodes, [
+          workerNode({ monitor: nodeReading({ cpuPercent: 50 }) }),
+        ])
+        fireEvent.click(within(grown).getByRole('button', { name: 'Retry' }))
+      },
+      () => screen.queryByText(refused) == null,
+    )
+    await until(() => figures('bern')[0]!.startsWith('50%'), 'read once more')
+    assert.equal(card('bern'), bern, 'the same card throughout')
+  })
+
+  it('U6 keeps what is typed in an open sheet as the nodes are read again', async () => {
+    const app = openNodes({ [PATHS.nodes]: [workerNode()] })
+    await screen.findByRole('article', { name: 'bern' })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit bern' }))
+    const sheet = await screen.findByRole('dialog', { name: 'Edit bern' })
+    const field = within(sheet).getByLabelText<HTMLInputElement>(/^Name/)
+    fireEvent.change(field, { target: { value: 'berne' } })
+    const before = reads(app)
+    app.node.set(PATHS.nodes, [workerNode({ monitor: nodeReading() })])
+    await until(() => figures('bern')[0]!.startsWith('12%'), 'a new reading')
+    assert(reads(app) > before)
+    assert.equal(field.value, 'berne')
+    assert(field.isConnected)
   })
 })
 
@@ -632,14 +855,14 @@ describe('Pair a node', () => {
       labels: ['setup', 'android'],
     })
     const reads = app.node.requests.filter(
-      (r) => r === `GET ${PATHS.nodes}`,
+      (r) => r === `GET ${NODE_CARDS_PATH}`,
     ).length
     pair.answer(201, { name: 'linux-3' })
     await screen.findByText('linux-3 paired')
     await until(() => screen.queryByRole('dialog') == null, 'the sheet closed')
     await until(
       () =>
-        app.node.requests.filter((r) => r === `GET ${PATHS.nodes}`).length >
+        app.node.requests.filter((r) => r === `GET ${NODE_CARDS_PATH}`).length >
         reads,
       'the nodes read again',
     )
@@ -947,7 +1170,8 @@ describe('Edit a node', () => {
     await screen.findByText('bern-2 saved')
     await until(() => screen.queryByRole('dialog') == null, 'the sheet closed')
     assert.ok(
-      app.node.requests.filter((r) => r === `GET ${PATHS.nodes}`).length >= 2,
+      app.node.requests.filter((r) => r === `GET ${NODE_CARDS_PATH}`).length >=
+        2,
     )
   })
 
@@ -990,7 +1214,7 @@ describe('Edit a node', () => {
     await within(sheet).findByText('Not allowed')
     // Confirmed, the node is removed and the list read again.
     const reads = (): number =>
-      app.node.requests.filter((r) => r === `GET ${PATHS.nodes}`).length
+      app.node.requests.filter((r) => r === `GET ${NODE_CARDS_PATH}`).length
     const before = reads()
     fireEvent.click(button)
     confirm = await screen.findByRole('alertdialog', {

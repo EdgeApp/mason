@@ -2389,6 +2389,7 @@ export class Master {
     releases: { current: string | undefined } = {
       current: this.updates.current(),
     },
+    { brief = false }: { brief?: boolean } = {},
   ): Record<string, unknown> {
     const inventory = this.scheduler.inventoryOf(fingerprint)
     const update = this.updates.state(fingerprint, releases)
@@ -2405,7 +2406,7 @@ export class Master {
       checklist,
       ...(monitor == null ? {} : { monitor }),
       ...(managedBy == null ? {} : { managedBy }),
-      ...this.nodeStates.details(fingerprint),
+      ...(brief ? {} : this.nodeStates.details(fingerprint)),
       ...(inventory == null
         ? {}
         : {
@@ -2417,7 +2418,9 @@ export class Master {
               freeDisk: inventory.freeDisk,
               xcodes: inventory.xcodes ?? [],
               tools: inventory.tools,
-              ...(inventory.system == null ? {} : { system: inventory.system }),
+              ...(brief || inventory.system == null
+                ? {}
+                : { system: inventory.system }),
               ...(inventory.helper == null ? {} : { helper: inventory.helper }),
               ...(inventory.quarantine == null
                 ? {}
