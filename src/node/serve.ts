@@ -1160,16 +1160,14 @@ export async function startNode(
         ...logMethods.streams,
       },
     })
-    // How busy this computer is, for the Nodes page: on every worker and
-    // host, and on a master with a worker.
-    const monitor =
-      options.role === 'master' && !coWorker
-        ? undefined
-        : new NodeMonitor({
-            ...options.monitor,
-            link: (): Link | undefined => workerLink(),
-            log,
-          })
+    // How busy this computer is. A worker or host sends it over its link, a
+    // master with a worker over that one's too; a master keeps its own.
+    const monitor = new NodeMonitor({
+      ...options.monitor,
+      link: (): Link | undefined => workerLink(),
+      onReading: (reading): void => master?.nodeMonitors.setOwn(reading),
+      log,
+    })
     if (link != null) {
       pairing = new Pairing(dir, identity)
       if (options.newKey) pairing.reset()
@@ -1211,7 +1209,7 @@ export async function startNode(
               log(`The opening sync stopped: ${(error as Error).message}`),
             )
         },
-        onConfigured: (configured) => monitor?.configured(configured),
+        onConfigured: (configured) => monitor.configured(configured),
         ...(options.heartbeatMs == null
           ? {}
           : { heartbeatMs: options.heartbeatMs }),
@@ -1332,7 +1330,7 @@ export async function startNode(
               ...methods.requests,
               'node.configure': (params, link): unknown => {
                 localAssignment = params as typeof localAssignment
-                monitor?.configured(link)
+                monitor.configured(link)
                 return params
               },
             },
@@ -1384,10 +1382,8 @@ export async function startNode(
           )
       }
     }
-    if (monitor != null) {
-      monitor.start()
-      cleanup.push(async () => await monitor.stop())
-    }
+    monitor.start()
+    cleanup.push(async () => await monitor.stop())
     if (options.role === 'master' && !configured())
       setupCode = newSetupCode(dir)
     else if (options.role === 'master') clearSetupCode(dir)

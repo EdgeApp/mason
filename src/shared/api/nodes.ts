@@ -23,8 +23,8 @@ import {
   type BrowserSet,
 } from './testDevices.js'
 
-/** `GET /api/v2/nodes?brief=1`: every node without its software's log and package list, which the Nodes page reads again and again. */
-export const NODE_CARDS_PATH = `${NODES_PATH}?brief=1`
+/** `GET /api/v2/nodes?brief=1&history=1`: every node with its last hour of load and without its software's log and package list, which the Nodes page reads again and again. */
+export const NODE_CARDS_PATH = `${NODES_PATH}?brief=1&history=1`
 /** `PUT /api/v2/nodes/:fingerprint`: a node's name, type, labels and slots. */
 export const nodePath = (fingerprint: string): string =>
   `/api/v2/nodes/${encodeURIComponent(fingerprint)}`
