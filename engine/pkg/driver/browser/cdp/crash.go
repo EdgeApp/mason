@@ -13,7 +13,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
 )
@@ -92,11 +94,32 @@ func (l *networkLog) whileAlive(page *rod.Page, call func(*rod.Page) error) erro
 	return watch.explain(call(page.Context(ctx)))
 }
 
-// evalScript runs a browser script, which the stall watchdog does not end when
-// it names no timeout (ownRunTime).
+// evalScript runs a browser script, in the selected frame while there is one
+// (frame.go). The stall watchdog does not end it when it names no timeout
+// (ownRunTime), but it ends with its frame.
 func (d *Driver) evalScript(js string) (obj *proto.RuntimeRemoteObject, err error) {
-	err = d.netlog.whileAlive(d.page, func(page *rod.Page) (err error) {
+	err = d.netlog.whileAlive(d.page, func(tab *rod.Page) (err error) {
+		ctx := tab.GetContext()
+		if d.frame != nil {
+			present, stop := d.watchFrame(false)
+			defer stop()
+			// It may have gone between the step's look at it and the watch.
+			levels := d.frame.levels
+			defer time.AfterFunc(answerWait, func() {
+				if anyGone(tab.GetContext(), levels) {
+					stop()
+				}
+			}).Stop()
+			var end func()
+			ctx, end = outlive(ctx, present, core.ErrFrameGone)
+			defer end()
+		}
+		page, done := boundPage(ctx, d.doc())
+		defer done()
 		obj, err = page.Eval(js)
+		if err != nil && errors.Is(context.Cause(ctx), core.ErrFrameGone) {
+			return d.frameError(core.ErrFrameGone)
+		}
 		return err
 	})
 	return obj, err

@@ -1,6 +1,7 @@
 package cdp
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -54,13 +55,17 @@ func evalPageRetry(page *rod.Page, opts *rod.EvalOptions) (*proto.RuntimeRemoteO
 	return obj, err
 }
 
-// findPage is the page the finder asks: the current one, or LocateElement's
-// view of it. maestro-d
+// findPage is the page the finder asks: the selected frame's document
+// (frame.go), else the current page, bounded as LocateElement's view of it
+// while that runs. maestro-d
 func (d *Driver) findPage() *rod.Page {
-	if d.locating != nil {
+	switch {
+	case d.locating == nil:
+		return d.doc()
+	case d.frame == nil:
 		return d.locating
 	}
-	return d.page
+	return d.doc().Context(d.locating.GetContext())
 }
 
 // findElement finds an element using the selector with polling until timeout.
@@ -73,9 +78,12 @@ func (d *Driver) findElement(sel flow.Selector, optional bool, stepTimeoutMs int
 
 	var lastErr error
 	for time.Now().Before(deadline) {
-		elem, info, err := d.findElementOnce(sel)
+		elem, info, err := d.findWithin(sel, time.Until(deadline)+frameLookExtra)
 		if err == nil {
 			return elem, info, nil
+		}
+		if errors.Is(err, core.ErrFrameGone) { // maestro-d: no later look finds it
+			return nil, nil, err
 		}
 		lastErr = err
 		if d.locating != nil && d.locating.GetContext().Err() != nil { // maestro-d: LocateElement's read is over
@@ -105,14 +113,28 @@ func (e *elementNotFoundError) Unwrap() error { return e.err }
 // crossOriginHint returns a human-readable suffix listing how many cross-origin
 // iframes the most recent JS-side traversal had to skip, or an empty string if
 // none were skipped (or the helper was never invoked). Same-origin iframe
-// traversal is automatic; cross-origin / OOPIF support requires CDP-level
-// frame enumeration which is not yet implemented (see issue #65).
+// traversal is automatic; a cross-origin frame is searched once switchFrame
+// selects it (frame.go).
 func (d *Driver) crossOriginHint() string {
-	obj, err := d.evalRetry(rod.Eval(`() => (window.__maestro && window.__maestro.getLastCrossOriginSkips && window.__maestro.getLastCrossOriginSkips()) || 0`))
-	if err != nil || obj == nil {
-		return ""
+	const skips = `() => (window.__maestro && window.__maestro.getLastCrossOriginSkips && window.__maestro.getLastCrossOriginSkips()) || 0`
+	n := 0
+	if d.frame != nil { // maestro-d: which may be moving, or busy
+		if _, err := d.lookInFrame(frameLookExtra, func(page *rod.Page) (bool, error) {
+			res, err := page.Eval(skips)
+			if err == nil {
+				n = res.Value.Int()
+			}
+			return true, err
+		}); err != nil {
+			return ""
+		}
+	} else {
+		obj, err := d.evalRetry(rod.Eval(skips))
+		if err != nil || obj == nil {
+			return ""
+		}
+		n = obj.Value.Int()
 	}
-	n := obj.Value.Int()
 	if n <= 0 {
 		return ""
 	}
@@ -120,12 +142,27 @@ func (d *Driver) crossOriginHint() string {
 	if n > 1 {
 		plural = "iframes"
 	}
-	return fmt.Sprintf(" (skipped %d cross-origin %s — full OOPIF support not implemented yet)", n, plural)
+	return fmt.Sprintf(" (skipped %d cross-origin %s; select one with switchFrame)", n, plural)
 }
 
-// findElementOnce performs a single attempt to find an element (no polling).
-// Priority: CSS > attribute selectors > role > ID > text matching.
+// findElementOnce performs a single attempt to find an element (no polling),
+// in the selected frame's present document while one is selected.
 func (d *Driver) findElementOnce(sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
+	return d.findWithin(sel, d.stallLimit())
+}
+
+// findWithin is findElementOnce, where a selected frame has limit to answer
+// before the look. maestro-d
+func (d *Driver) findWithin(sel flow.Selector, limit time.Duration) (*rod.Element, *core.ElementInfo, error) {
+	if d.frame != nil { // frame_find.go
+		return d.findInFrame(sel, min(limit, d.stallLimit()))
+	}
+	return d.matchOnce(sel)
+}
+
+// matchOnce is one look for sel in findPage.
+// Priority: CSS > attribute selectors > role > ID > text matching.
+func (d *Driver) matchOnce(sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
 	switch {
 	// 1. CSS (most specific)
 	case sel.CSS != "":
@@ -215,11 +252,24 @@ func (d *Driver) findCSSCandidate(css string, sel flow.Selector, timeout time.Du
 	}
 }
 
+// cssWait is how long one look polls a CSS selector. maestro-d: a selected
+// frame can be replaced in between, so there the caller's loop polls, which
+// follows it.
+func (d *Driver) cssWait() time.Duration {
+	if d.frame != nil {
+		return 0
+	}
+	return 2 * time.Second
+}
+
 // findByCSS finds an element by CSS selector.
 // Falls back to a same-origin-iframe walk when the top-frame query misses.
 func (d *Driver) findByCSS(sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
 	if sel.EffectiveNth() > 0 {
-		p := d.withTime(d.findPage(), 2*time.Second)
+		p := d.findPage()
+		if d.frame == nil { // maestro-d: the limit stays with the element, past the find
+			p = d.withTime(p, 2*time.Second)
+		}
 		elems, err := p.Elements(sel.CSS)
 		if err != nil {
 			return nil, nil, fmt.Errorf("CSS selector '%s' not found: %w", sel.CSS, err)
@@ -235,7 +285,7 @@ func (d *Driver) findByCSS(sel flow.Selector) (*rod.Element, *core.ElementInfo, 
 		return elem, info, nil
 	}
 
-	visible, first := d.findCSSCandidate(sel.CSS, sel, 2*time.Second)
+	visible, first := d.findCSSCandidate(sel.CSS, sel, d.cssWait())
 	if visible != nil {
 		return visible, d.elementInfo(visible), nil
 	}
@@ -344,10 +394,14 @@ func (d *Driver) findByText(sel flow.Selector) (*rod.Element, *core.ElementInfo,
 		return elem, info, nil
 	}
 
-	// Stage 2: Rod page.Search() — handles Shadow DOM
-	elem, info, err = d.findBySearch(text, sel)
-	if err == nil {
-		return elem, info, nil
+	// Stage 2: Rod page.Search() — handles Shadow DOM. maestro-d: not in a
+	// selected frame, where it searches the whole tab; stage 3 covers the
+	// frame's shadow roots.
+	if d.frame == nil {
+		elem, info, err = d.findBySearch(text, sel)
+		if err == nil {
+			return elem, info, nil
+		}
 	}
 
 	// Stage 3: JS fallback — last resort
@@ -403,17 +457,13 @@ func (d *Driver) findByRole(sel flow.Selector) (*rod.Element, *core.ElementInfo,
 // findByRoleName finds the first visible node of sel.Role whose accessible
 // name equals text ignoring case, else contains it ignoring case.
 func (d *Driver) findByRoleName(text string, sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
-	body, err := d.withTime(d.findPage(), 2*time.Second).Element("body")
+	nodes, err := d.queryAXTree("", sel.Role)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get body: %w", err)
-	}
-	result, err := (&proto.AccessibilityQueryAXTree{ObjectID: body.Object.ObjectID, Role: sel.Role}).Call(d.findPage())
-	if err != nil {
-		return nil, nil, fmt.Errorf("AX tree query failed: %w", err)
+		return nil, nil, err
 	}
 	want := strings.ToLower(strings.TrimSpace(text))
 	var whole, partial []*proto.AccessibilityAXNode
-	for _, n := range result.Nodes {
+	for _, n := range nodes {
 		if n.Name == nil {
 			continue
 		}
@@ -449,22 +499,13 @@ func (d *Driver) findByTextContains(sel flow.Selector) (*rod.Element, *core.Elem
 	text := sel.TextContains
 
 	// Query AX tree for all nodes (no name filter), then match by contains
-	body, err := d.withTime(d.findPage(), 2*time.Second).Element("body")
+	nodes, err := d.queryAXTree("", "")
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get body: %w", err)
-	}
-
-	query := &proto.AccessibilityQueryAXTree{
-		ObjectID: body.Object.ObjectID,
-	}
-	result, err := query.Call(d.findPage())
-	if err != nil {
-		return nil, nil, fmt.Errorf("AX tree query failed: %w", err)
+		return nil, nil, err
 	}
 
 	var matches []*proto.AccessibilityAXNode
-	for i := range result.Nodes {
-		node := result.Nodes[i]
+	for _, node := range nodes {
 		if node.Name != nil && strings.Contains(node.Name.Value.Str(), text) {
 			matches = append(matches, node)
 		}
@@ -495,22 +536,13 @@ func (d *Driver) findByRegex(sel flow.Selector, jsFallback, literal bool) (*rod.
 	}
 
 	// Query AX tree for all nodes, filter by regex
-	body, err := d.withTime(d.findPage(), 2*time.Second).Element("body")
+	nodes, err := d.queryAXTree("", "")
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get body: %w", err)
-	}
-
-	query := &proto.AccessibilityQueryAXTree{
-		ObjectID: body.Object.ObjectID,
-	}
-	result, err := query.Call(d.findPage())
-	if err != nil {
-		return nil, nil, fmt.Errorf("AX tree query failed: %w", err)
+		return nil, nil, err
 	}
 
 	var matches []*proto.AccessibilityAXNode
-	for i := range result.Nodes {
-		node := result.Nodes[i]
+	for _, node := range nodes {
 		if node.Name == nil {
 			continue
 		}
@@ -521,7 +553,7 @@ func (d *Driver) findByRegex(sel flow.Selector, jsFallback, literal bool) (*rod.
 
 	if len(matches) == 0 {
 		if !jsFallback {
-			return nil, nil, fmt.Errorf("no element found for textRegex '%s'", sel.TextRegex)
+			return nil, nil, &noMatchError{fmt.Sprintf("no element found for textRegex '%s'", sel.TextRegex)}
 		}
 		// Fallback: JS textContent regex match
 		return d.findByJSRegex(sel.TextRegex, literal, sel)
@@ -551,7 +583,7 @@ func (d *Driver) findByCSSWithNth(css string, sel flow.Selector, desc string) (*
 		return elem, info, nil
 	}
 
-	visible, first := d.findCSSCandidate(css, sel, 2*time.Second)
+	visible, first := d.findCSSCandidate(css, sel, d.cssWait())
 	if visible != nil {
 		return visible, d.elementInfo(visible), nil
 	}
@@ -593,7 +625,7 @@ func (d *Driver) resolveAXNodes(nodes []*proto.AccessibilityAXNode, sel flow.Sel
 		info := d.elementInfo(elem)
 		return elem, info, nil
 	}
-	return nil, nil, fmt.Errorf("no visible element found for %s", desc)
+	return nil, nil, &noMatchError{fmt.Sprintf("no visible element found for %s", desc)}
 }
 
 // findByJSTextContains finds elements using JS textContent contains as fallback.
@@ -657,32 +689,36 @@ func (d *Driver) findByJSRegex(pattern string, literal bool, sel flow.Selector) 
 	return elem, info, nil
 }
 
-// findByAXTree queries the accessibility tree via CDP for elements matching text and role.
-func (d *Driver) findByAXTree(text, role string, sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
-	// Get the document body's remote object
+// queryAXTree lists the accessibility nodes of the body with this name and
+// role; an empty one matches any.
+func (d *Driver) queryAXTree(name, role string) ([]*proto.AccessibilityAXNode, error) {
+	if d.frame != nil { // maestro-d: frame_find.go
+		return d.queryFrameAXTree(name, role)
+	}
 	body, err := d.withTime(d.findPage(), 2*time.Second).Element("body")
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get body: %w", err)
+		return nil, fmt.Errorf("failed to get body: %w", err)
 	}
-	query := &proto.AccessibilityQueryAXTree{
-		ObjectID:       body.Object.ObjectID,
-		AccessibleName: text,
-	}
-	if role != "" {
-		query.Role = role
-	}
-
-	result, err := query.Call(d.findPage())
+	result, err := proto.AccessibilityQueryAXTree{ObjectID: body.Object.ObjectID, AccessibleName: name, Role: role}.Call(d.findPage())
 	if err != nil {
-		return nil, nil, fmt.Errorf("AX tree query failed: %w", err)
+		return nil, fmt.Errorf("AX tree query failed: %w", err)
+	}
+	return result.Nodes, nil
+}
+
+// findByAXTree queries the accessibility tree via CDP for elements matching text and role.
+func (d *Driver) findByAXTree(text, role string, sel flow.Selector) (*rod.Element, *core.ElementInfo, error) {
+	nodes, err := d.queryAXTree(text, role)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	if len(result.Nodes) == 0 {
+	if len(nodes) == 0 {
 		return nil, nil, fmt.Errorf("no AX nodes found for text '%s' role '%s'", text, role)
 	}
 
 	// Try each AX node until we find a visible one that matches state filters
-	for _, node := range result.Nodes {
+	for _, node := range nodes {
 		if node.BackendDOMNodeID == 0 {
 			continue
 		}
@@ -988,7 +1024,11 @@ func (d *Driver) elementInfo(elem *rod.Element) *core.ElementInfo {
 		info.Text = text
 	}
 
-	if shape, err := elem.Shape(); err == nil && shape != nil && len(shape.Quads) > 0 {
+	if d.frame != nil { // maestro-d
+		if box, err := d.pageBox(elem); err == nil {
+			info.Bounds = box.bounds()
+		}
+	} else if shape, err := elem.Shape(); err == nil && shape != nil && len(shape.Quads) > 0 {
 		box := shape.Box()
 		info.Bounds = core.Bounds{
 			X:      int(box.X),
@@ -1004,7 +1044,7 @@ func (d *Driver) elementInfo(elem *rod.Element) *core.ElementInfo {
 	// elements as visible. The shared helper additionally intersects against
 	// each ancestor iframe's content viewport, which is what scrollUntilVisible
 	// and waitForVisible need to correctly identify scrolled-out targets.
-	if v, err := elem.Eval(`() => window.__maestro._isElementVisible(this)`); err == nil {
+	if v, err := elem.Eval(`(root) => window.__maestro._isElementVisible(this, root)`, d.frameRoot()); err == nil {
 		info.Visible = v.Value.Bool()
 	}
 

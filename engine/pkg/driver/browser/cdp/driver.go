@@ -161,6 +161,13 @@ type Driver struct {
 	choosers fileChooserTracker
 	stopCh   chan struct{}
 
+	// maestro-d: the selected frame, nil for the tab's document, and the
+	// sessions on frames in a process of their own (frame.go). Only the
+	// flow's goroutine uses them.
+	frame         *selectedFrame
+	frameSessions map[proto.TargetTargetID]*rod.Page
+	crashedFrames crashedFrames // any goroutine's
+
 	// Tab management
 	tabLabels map[string]*rod.Page // label → page mapping
 
@@ -207,6 +214,8 @@ type Driver struct {
 
 	// maestro-d: the pointer and keys held between steps (pointerhold.go)
 	hold holdState
+	// maestro-d: where each tab's mouse is (pointerhold.go)
+	mice *mousePlaces
 
 	// maestro-d: the stall watchdog (stall.go)
 	stall stallGuard
@@ -309,7 +318,7 @@ func New(cfg Config) (*Driver, error) {
 		return nil, err
 	}
 	// maestro-d: the network log records from before the first tab opens.
-	d := &Driver{netlog: newNetworkLog(cfg.NetworkLog)}
+	d := &Driver{netlog: newNetworkLog(cfg.NetworkLog), mice: client.mice}
 	d.devtools = newDevtoolsEndpoint(d, client.tap)
 	d.recorder = startRecorder(client, d.netlog, cfg.InitScripts, d.reapplyNetworkConditions)
 	cfg.InitScripts = nil // maestro-d: the recorder keeps them, and a removed one's text goes
@@ -1042,6 +1051,20 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 	defer d.beginStep(step)()         // maestro-d: what happens to a JavaScript dialog (jsdialog.go)
 	followed := d.followForStep(step) // maestro-d: the page's size may have changed (viewport.go)
 
+	run := func() *core.CommandResult { return d.runStep(step) }
+	var result *core.CommandResult
+	if d.frame != nil && usesFrame(step) { // maestro-d: frame.go
+		result = d.inFrame(step, run)
+	} else {
+		result = run()
+	}
+	followed(result) // maestro-d
+	result.Duration = time.Since(start)
+	return result
+}
+
+// runStep hands step to its implementation.
+func (d *Driver) runStep(step flow.Step) *core.CommandResult {
 	var result *core.CommandResult
 	switch s := step.(type) {
 	// Tap commands
@@ -1229,8 +1252,6 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 		}
 	}
 
-	followed(result) // maestro-d
-	result.Duration = time.Since(start)
 	return result
 }
 
@@ -1320,15 +1341,32 @@ func (d *Driver) LocateElement(sel flow.Selector) (*core.ElementInfo, error) {
 	// The find may take its own timeout, whatever pageReadTimeout is.
 	page, held, done := d.readPage(d.calculateTimeout(isOptional(sel.Optional), 0))
 	d.locating = page
-	defer func() { d.locating = nil }()
-	elem, info, err := d.findElement(sel, isOptional(sel.Optional), 0)
-	if err == nil {
-		info.Bounds, err = d.screenshotBounds(page, elem)
+	if d.frame != nil { // maestro-d: a step of its own (frame_find.go)
+		d.frame.undrawn = false
 	}
+	defer func() { d.locating = nil }()
+	info, err := d.locate(page, sel)
 	if err = done(err); err != nil {
 		return nil, heldDialogError("locate element", held, err)
 	}
 	return info, nil
+}
+
+// locate is LocateElement's work on page, its view of the tab. maestro-d: a
+// selected frame may lose its document at any call.
+func (d *Driver) locate(page *rod.Page, sel flow.Selector) (info *core.ElementInfo, err error) {
+	if d.frame != nil {
+		defer func() {
+			if lost := frameLost(recover()); lost != nil {
+				info, err = nil, d.frameError(lost)
+			}
+		}()
+	}
+	elem, info, err := d.findElement(sel, isOptional(sel.Optional), 0)
+	if err == nil {
+		info.Bounds, err = d.screenshotBounds(page, elem)
+	}
+	return info, err
 }
 
 // ScreenshotSize is the size, in CSS pixels, of the page a screenshot covers:
@@ -1371,7 +1409,13 @@ func (d *Driver) screenshotBounds(page *rod.Page, elem *rod.Element) (core.Bound
 	var bounds core.Bounds
 	err := d.withContentLayout(page, func() error {
 		var err error
-		bounds, err = elementBounds(elem.Context(page.GetContext()))
+		elem := elem.Context(page.GetContext())
+		if d.frame != nil { // maestro-d: frame_geometry.go
+			box, err := d.capturedBox(elem)
+			bounds = box.covering()
+			return err
+		}
+		bounds, err = elementBounds(elem)
 		return err
 	})
 	return bounds, err
@@ -1399,17 +1443,72 @@ func elementBounds(elem *rod.Element) (core.Bounds, error) {
 	return core.Bounds{X: int(left), Y: int(top), Width: int(right - left), Height: int(bottom - top)}, nil
 }
 
-// Hierarchy returns the full accessibility tree as JSON.
+// Hierarchy returns the full accessibility tree as JSON: the selected
+// frame's while one is selected (frame.go), else the page's.
 func (d *Driver) Hierarchy() ([]byte, error) {
 	if err := d.stalledRead("hierarchy"); err != nil { // maestro-d: never wait on a stuck page (stall.go)
 		return nil, err
 	}
+	if d.frame != nil { // maestro-d
+		if err := d.followFrame(); err != nil {
+			return nil, err
+		}
+		nodes, err := d.frameHierarchy(d.frame.last())
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(nodes)
+	}
+	nodes, err := d.tabHierarchy()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(nodes)
+}
+
+// PageHierarchy implements core.PageHierarchy: the tab's tree followed by
+// that of each document down to the selected frame, without those of frames
+// that are gone. maestro-d
+func (d *Driver) PageHierarchy() ([]byte, error) {
+	if err := d.stalledRead("hierarchy"); err != nil {
+		return nil, err
+	}
+	gone := d.followFrame()
+	if gone != nil && !errors.Is(gone, core.ErrFrameGone) {
+		return nil, gone
+	}
+	nodes, err := d.tabHierarchy()
+	if err != nil {
+		return nil, err
+	}
+	for i := range d.selectedLevels() {
+		inside, err := d.frameHierarchy(d.frame.levels[i])
+		if err != nil && gone == nil { // it may have moved, or gone, since
+			if gone = d.followFrame(); gone == nil {
+				inside, err = d.frameHierarchy(d.frame.levels[i])
+			} else if !errors.Is(gone, core.ErrFrameGone) {
+				return nil, gone
+			}
+		}
+		if err != nil {
+			if gone != nil {
+				break // the removed frame, and all inside it
+			}
+			return nil, err
+		}
+		nodes = append(nodes, inside...)
+	}
+	return json.Marshal(nodes)
+}
+
+// tabHierarchy is the accessibility tree of the tab's document.
+func (d *Driver) tabHierarchy() ([]*proto.AccessibilityAXNode, error) {
 	page, held, done := d.readPage(0)
 	result, err := proto.AccessibilityGetFullAXTree{}.Call(page)
 	if err = done(err); err != nil {
 		return nil, fmt.Errorf("failed to get AX tree: %w", heldDialogError("hierarchy", held, err))
 	}
-	return json.Marshal(result.Nodes)
+	return result.Nodes, nil
 }
 
 // GetState returns the current browser state. Its orientation is the view's

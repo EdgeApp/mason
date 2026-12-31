@@ -590,6 +590,9 @@ func (d *Driver) whose(ctx context.Context, page *rod.Page, tab *tabView, r view
 		now := state{r.size(), r.ratio, tab.emulated(r) && !r.hidden}
 		switch {
 		case tab.asSent(r) && (!tab.adopted || viewAt(ctx, page, r)):
+			if tab.adopted && ctx.Err() != nil {
+				return r, heldByOther, errUnsettled // the browser did not tell, which viewAt takes for yes
+			}
 			return r, heldByUs, nil
 		case nudges[now.pageSize] && !now.emulated:
 			return r, released, nil
@@ -1251,7 +1254,9 @@ func viewportFollow(step flow.Step) stepFollow {
 		// session's own viewport.
 		*flow.SetAirplaneModeStep, *flow.ToggleAirplaneModeStep, *flow.TravelStep, *flow.AddMediaStep,
 		*flow.ClearKeychainStep, *flow.SetPermissionsStep, *flow.ExtractTextWithAIStep,
-		*flow.OpenTabStep:
+		*flow.OpenTabStep,
+		// Finds a frame in the browser's tree of the page (frame_switch.go).
+		*flow.SwitchFrameStep:
 		return followNone
 	case *flow.OpenLinkStep, *flow.OpenBrowserStep, *flow.LaunchAppStep, *flow.BackStep,
 		*flow.StopAppStep, *flow.KillAppStep, *flow.ClearStateStep:

@@ -155,6 +155,15 @@ func (d *Driver) stepWait(step flow.Step) time.Duration {
 		return msDuration(s.EffectiveTimeoutMs())
 	case *flow.WaitForAnimationToEndStep:
 		return msDuration(orDefault(timeout, defaultAnimationTimeoutMs))
+	case *flow.SwitchFrameStep:
+		if s.Top {
+			return 0
+		}
+		wait := d.calculateTimeout(s.IsOptional(), timeout) + frameSwapWait
+		if d.recorder.hasInitScripts() {
+			wait += maxLoadWait
+		}
+		return wait
 	case *flow.JavascriptDialogStep:
 		return msDuration(s.EffectiveTimeoutMs())
 	case *flow.AddInitScriptStep, *flow.RemoveInitScriptStep:

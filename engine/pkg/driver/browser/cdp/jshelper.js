@@ -187,7 +187,12 @@ window.__maestro = {
   // pre-existing behaviour (and Maestro CLI semantics): visibility is about
   // whether an element is rendered, not whether it currently sits inside
   // the visible portion of the top viewport.
-  _isElementVisible: function(el) {
+  //
+  // The iframes that clip an element are those between its document and the
+  // root one: the document steps work in, `root` iframes below the topmost
+  // document this one can reach (_iframeDepth). Without root it is the
+  // helper's own document. maestro-d
+  _isElementVisible: function(el, root) {
     if (!el || !el.isConnected) return false;
     // Use element's own window — getComputedStyle from a different window
     // may return null for cross-document elements.
@@ -210,7 +215,7 @@ window.__maestro = {
     var style2 = ownerWin.getComputedStyle(el);
     if (style2 && style2.visibility === 'hidden') return false;
     if (this._isInIframe(el)) {
-      return this._intersectsIframeChain(el, rect);
+      return this._intersectsIframeChain(el, rect, root === undefined ? this._iframeDepth(window) : root);
     }
     return true;
   },
@@ -274,11 +279,13 @@ window.__maestro = {
   // Transformed iframe ancestors short-circuit to true — same bail
   // Playwright takes (we follow that decision rather than computing through
   // DOMMatrix), and consistent with the tap path.
-  _intersectsIframeChain: function(el, rect) {
+  // The walk ends at the document `root` iframes deep.
+  _intersectsIframeChain: function(el, rect, root) {
     var left = rect.left, top = rect.top, right = rect.right, bottom = rect.bottom;
     var doc = el.ownerDocument;
     while (doc && doc.defaultView) {
       var w = doc.defaultView;
+      if (this._iframeDepth(w) <= root) return true;
       var iframe;
       try { iframe = w.frameElement; } catch (e) { return true; }
       if (!iframe) return true; // reached top frame
@@ -300,6 +307,31 @@ window.__maestro = {
       doc = iframe.ownerDocument;
     }
     return true;
+  },
+
+  // _iframeDepth: how many iframes w is inside, as far up as this document
+  // may look: a cross-origin parent ends the count. maestro-d
+  _iframeDepth: function(w) {
+    var n = 0;
+    try {
+      for (var f = w.frameElement; f; f = w.frameElement) {
+        n++;
+        w = f.ownerDocument.defaultView;
+      }
+    } catch (e) {}
+    return n;
+  },
+
+  // _ownerIframes: the iframes between el's document and the document root
+  // iframes deep, outermost first. maestro-d
+  _ownerIframes: function(el, root) {
+    var owners = [];
+    var w = el.ownerDocument.defaultView;
+    while (w && this._iframeDepth(w) > root) {
+      owners.unshift(w.frameElement);
+      w = w.frameElement.ownerDocument.defaultView;
+    }
+    return owners;
   },
 
   // Find elements matching selector config and return true if any are visible.
@@ -847,16 +879,24 @@ window.__maestro = {
     var pre = this.expectHitTarget(localPoint, targetElement);
     if (pre !== 'done') return { error: pre.hitTargetDescription };
 
-    var self = this;
     var token = this._hitTargetNextToken++;
+    var state = this._listenForPress(targetElement);
+    if (!state) return { error: '<target window unavailable>' };
+    this._hitTargetState[token] = state;
+    return { token: token };
+  },
+
+  // _listenForPress: the one-shot listener setupHitTargetInterceptor
+  // describes, and the state it fills; null without a window.
+  _listenForPress: function(targetElement) {
+    var self = this;
     var win = targetElement.ownerDocument && targetElement.ownerDocument.defaultView;
-    if (!win) return { error: '<target window unavailable>' };
+    if (!win) return null;
     var inFlutter = this._isInFlutterContext(targetElement);
     var state = {
       captured: false, result: undefined, target: targetElement, win: win,
       inFlutter: inFlutter
     };
-    this._hitTargetState[token] = state;
 
     var listener = function(ev) {
       if (state.captured) return;
@@ -880,7 +920,77 @@ window.__maestro = {
     state.listener = listener;
     win.addEventListener('pointerdown', listener, true);
     win.addEventListener('mousedown', listener, true);
-    return { token: token };
+    return state;
+  },
+
+  // _coveredAt: what a press at point, in el's own viewport, reaches instead
+  // of el, or ''. maestro-d
+  _coveredAt: function(el, point) {
+    var w = el.ownerDocument.defaultView;
+    if (point.x < 0 || point.y < 0 || point.x >= w.innerWidth || point.y >= w.innerHeight) {
+      return 'the edge of the view';
+    }
+    var hit = this.expectHitTarget(point, el);
+    return hit === 'done' ? '' : hit.hitTargetDescription;
+  },
+
+  // _innerDocumentAt: whether a press at point, in el's own viewport, goes to a
+  // document inside el's, whose events el's window never sees. maestro-d
+  _innerDocumentAt: function(el, point) {
+    var hit = this._hitAt(el.ownerDocument, point);
+    return !!hit && /^(IFRAME|FRAME|OBJECT|EMBED)$/.test(hit.tagName);
+  },
+
+  // _hitAt: the element at point in root, a document or a shadow root, and in
+  // the open shadow roots inside it. maestro-d
+  _hitAt: function(root, point) {
+    var hit = root.elementFromPoint(point.x, point.y);
+    while (hit && hit.shadowRoot) {
+      var inner = hit.shadowRoot.elementFromPoint(point.x, point.y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  },
+
+  // _mayBeClosedHost: whether el is of a kind that can have a shadow root, and
+  // shows none: a closed one looks the same. maestro-d
+  _mayBeClosedHost: function(el) {
+    return !!el && !el.shadowRoot &&
+      /-|^(ARTICLE|ASIDE|BLOCKQUOTE|BODY|DIV|FOOTER|H[1-6]|HEADER|MAIN|NAV|P|SECTION|SPAN)$/i.test(el.tagName);
+  },
+
+  // armHitTarget: setupHitTargetInterceptor for the frame switchFrame
+  // selected, with the point already in el's own viewport. The caller keeps
+  // the returned object, whose poll and dispose need nothing of the document
+  // the frame shows later. poll answers pollHitTargetResult's statuses, and
+  // 'blocked' when el is covered and nothing listens. maestro-d
+  armHitTarget: function(el, point) {
+    var covered = this._coveredAt(el, point);
+    if (covered) {
+      return {
+        poll: function() { return { status: 'blocked', hitTargetDescription: covered }; },
+        dispose: function() {}
+      };
+    }
+    // A document sandboxed without scripts runs no listener.
+    var listens = false, probe = new EventTarget();
+    probe.addEventListener('probe', function() { listens = true; });
+    probe.dispatchEvent(new Event('probe'));
+    if (this._innerDocumentAt(el, point)) listens = false;
+    var closed = listens && this._mayBeClosedHost(this._hitAt(el.ownerDocument, point));
+    var state = this._listenForPress(el);
+    return {
+      poll: function() {
+        if (!state.captured) return { status: 'pending', inFlutter: state.inFlutter, listens: listens, mayBeClosedHost: closed };
+        if (state.result === 'done') return { status: 'done' };
+        return { status: 'failed', hitTargetDescription: state.result.hitTargetDescription };
+      },
+      dispose: function() {
+        state.win.removeEventListener('pointerdown', state.listener, true);
+        state.win.removeEventListener('mousedown', state.listener, true);
+      }
+    };
   },
 
   // pollHitTargetResult: returns the captured verify outcome for a token.

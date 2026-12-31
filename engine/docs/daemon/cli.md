@@ -32,6 +32,7 @@ maestro-d setViewport --width 390 --height 844 --deviceScaleFactor 3 --mobile   
 maestro-d addInitScript --name mic --file "$PWD/fakeMic.js" --allFrames   # the browser only: runs before every document's own scripts, from the next one on
 maestro-d addInitScript --name marker --script 'window.__marker = 1'
 maestro-d removeInitScript mic
+maestro-d switchFrame 'https://pay.example/card*'    # the browser: later steps work in that iframe; --top goes back to the page
 maestro-d keyboardVisible --json | jq .data.visible
 maestro-d startSampler memory --appId com.example.app --intervalMs 500
 maestro-d stopSampler memory --json | jq .data.mean

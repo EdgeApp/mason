@@ -244,17 +244,23 @@ func (d *Driver) openDialog(page *rod.Page) *core.JavascriptDialogInfo {
 // dialog is held, and ended by the tab's crash, so the read fails instead of
 // hanging. done ends the read and says why it failed.
 func (d *Driver) readPage(wait time.Duration) (page *rod.Page, held *core.JavascriptDialogInfo, done func(error) error) {
-	limit := wait + pageReadTimeout
+	ctx, held, done := d.readContext(d.page.GetContext(), wait+pageReadTimeout)
+	return d.page.Context(ctx), held, done
+}
+
+// readContext is ctx for a read of the tab or a frame in it: readPage's, with
+// limit for its time.
+func (d *Driver) readContext(ctx context.Context, limit time.Duration) (bounded context.Context, held *core.JavascriptDialogInfo, done func(error) error) {
 	if held = d.openDialog(d.page); held != nil {
 		limit = heldDialogReadTimeout
 	}
 	watch := d.netlog.crashes(d.page.TargetID)
-	ctx, stop := context.WithTimeout(d.page.GetContext(), limit)
+	ctx, stop := context.WithTimeout(ctx, limit)
 	ctx, cancel := watch.until(ctx)
 	if watch.crashed { // since stalledRead looked
 		cancel()
 	}
-	return d.page.Context(ctx), held, func(err error) error {
+	return ctx, held, func(err error) error {
 		defer stop()
 		defer cancel()
 		if err != nil && watch.crashed {
@@ -278,6 +284,7 @@ func heldDialogError(what string, info *core.JavascriptDialogInfo, err error) er
 // answer. what names the navigation, done is the message of one that
 // finished and failed the message of one that failed.
 func (d *Driver) navigateHoldingDialogs(page *rod.Page, what, done, failed string, navigate func(*rod.Page) error) *core.CommandResult {
+	d.leaveFrame() // frame.go
 	d.watchDialogs(page)
 	t := &d.dialogs
 	t.mu.Lock()

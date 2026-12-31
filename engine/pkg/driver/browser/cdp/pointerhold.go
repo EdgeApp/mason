@@ -32,11 +32,57 @@ import (
 const releaseOnCloseWait = 2 * time.Second
 
 // heldPointer is the pointer pointerDown pressed: its kind, the tab it
-// pressed on and where it is now.
+// pressed on and, for a touch, where it is now (heldAt).
 type heldPointer struct {
 	kind string // flow.PointerMouse or flow.PointerTouch
 	page *rod.Page
 	x, y float64
+}
+
+// mousePlaces is where the mouse of each tab is, by the tab's session. Every
+// step moves it, through go-rod's Mouse or, in a frame, past that, which then
+// has it at another place.
+type mousePlaces struct {
+	mu sync.Mutex
+	at map[string]proto.Point
+}
+
+func (m *mousePlaces) moved(session string, at proto.Point) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.at == nil {
+		m.at = map[string]proto.Point{}
+	}
+	m.at[session] = at
+}
+
+func (m *mousePlaces) place(session string) (at proto.Point, ok bool) {
+	if m == nil {
+		return at, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	at, ok = m.at[session]
+	return at, ok
+}
+
+// mousePosition is where page's mouse is.
+func (d *Driver) mousePosition(page *rod.Page) proto.Point {
+	if at, ok := d.mice.place(string(page.SessionID)); ok {
+		return at
+	}
+	return page.Mouse.Position()
+}
+
+// heldAt is where the held pointer is. Any step may have moved a mouse.
+func (d *Driver) heldAt(h *heldPointer) proto.Point {
+	if h.kind == flow.PointerTouch {
+		return proto.NewPoint(h.x, h.y)
+	}
+	return d.mousePosition(h.page)
 }
 
 // heldKey is a key keyDown pressed, on its tab.
@@ -89,7 +135,7 @@ func (d *Driver) pointerDown(step *flow.PointerDownStep) *core.CommandResult {
 	d.hold.mu.Lock()
 	defer d.hold.mu.Unlock()
 	if h := d.hold.pointer; h != nil {
-		err := fmt.Errorf("pointerDown: a %s is already held at (%.0f, %.0f); release it with pointerUp first", h.kind, h.x, h.y)
+		err := fmt.Errorf("pointerDown: a %s is already held at (%.0f, %.0f); release it with pointerUp first", h.kind, d.heldAt(h).X, d.heldAt(h).Y)
 		return errorResult(err, err.Error())
 	}
 	page := d.page
@@ -140,16 +186,16 @@ func (d *Driver) pointerMove(step *flow.PointerMoveStep) *core.CommandResult {
 	}
 	if h == nil {
 		// A free mouse moves as a hover, from where the tab's mouse is.
-		mouse := d.page.Mouse
-		from := mouse.Position()
+		from := d.mousePosition(d.page)
 		for _, p := range pointerPath(from.X, from.Y, x, y, steps) {
-			if err := mouse.MoveTo(proto.NewPoint(p[0], p[1])); err != nil {
+			if err := d.page.Mouse.MoveTo(proto.NewPoint(p[0], p[1])); err != nil {
 				return errorResult(err, fmt.Sprintf("pointerMove: failed to move the mouse: %v", err))
 			}
 		}
 		return successResult(fmt.Sprintf("Moved the mouse to (%.0f, %.0f)", x, y), nil)
 	}
-	for _, p := range pointerPath(h.x, h.y, x, y, steps) {
+	from := d.heldAt(h)
+	for _, p := range pointerPath(from.X, from.Y, x, y, steps) {
 		if h.kind == flow.PointerTouch {
 			err = d.dispatchTouch(h.page, proto.InputDispatchTouchEventTypeTouchMove, p[0], p[1])
 		} else {
@@ -185,10 +231,10 @@ func (d *Driver) pointerUp(step *flow.PointerUpStep) *core.CommandResult {
 		err := fmt.Errorf("pointerUp: the held pointer is a %s, not a %s", h.kind, kind)
 		return errorResult(err, err.Error())
 	}
-	if !moveFirst {
-		x, y = h.x, h.y
-	}
 	if h.kind == flow.PointerTouch {
+		if !moveFirst {
+			x, y = h.x, h.y
+		}
 		if moveFirst && (x != h.x || y != h.y) {
 			err = d.dispatchTouch(h.page, proto.InputDispatchTouchEventTypeTouchMove, x, y)
 		}
@@ -196,8 +242,13 @@ func (d *Driver) pointerUp(step *flow.PointerUpStep) *core.CommandResult {
 			err = d.dispatchTouchEnd(h.page)
 		}
 	} else {
-		if moveFirst && (x != h.x || y != h.y) {
-			err = h.page.Mouse.MoveTo(proto.NewPoint(x, y))
+		at := d.heldAt(h)
+		if !moveFirst {
+			x, y = at.X, at.Y
+		}
+		// go-rod's Mouse releases where it was moved to last.
+		if to := proto.NewPoint(x, y); to != at || to != h.page.Mouse.Position() {
+			err = h.page.Mouse.MoveTo(to)
 		}
 		if err == nil {
 			err = h.page.Mouse.Up(proto.InputMouseButtonLeft, 1)
@@ -274,11 +325,11 @@ func (d *Driver) releaseHeld(wait time.Duration) error {
 		if h.kind == flow.PointerTouch {
 			err = d.dispatchTouchEnd(page)
 		} else {
-			none := 0
+			none, at := 0, d.heldAt(h)
 			err = proto.InputDispatchMouseEvent{
 				Type:       proto.InputDispatchMouseEventTypeMouseReleased,
-				X:          h.x,
-				Y:          h.y,
+				X:          at.X,
+				Y:          at.Y,
 				Button:     proto.InputMouseButtonLeft,
 				Buttons:    &none,
 				ClickCount: 1,

@@ -22,6 +22,7 @@ type pageChoosers struct {
 	watched bool
 	seq     int                          // choosers opened so far
 	last    *proto.PageFileChooserOpened // the latest, until uploadFile fills it
+	at      time.Time                    // when it opened
 	opened  chan struct{}                // closed (and replaced) when one opens
 }
 
@@ -65,13 +66,29 @@ func (d *Driver) watchFileChoosers(page *rod.Page) {
 		t.mu.Lock()
 		pc := t.pageLocked(page)
 		pc.seq++
-		pc.last = e
+		pc.last, pc.at = e, time.Now()
 		close(pc.opened)
 		pc.opened = make(chan struct{})
 		t.mu.Unlock()
 		return false
 	})
 	go wait()
+}
+
+// sessionPage is the page whose session the selected frame's document is in:
+// the frame's own, that of the nearest frame above it with one, or the tab.
+func (d *Driver) sessionPage() *rod.Page {
+	if page := d.frameSessions[d.doc().TargetID]; page != nil {
+		return page
+	}
+	return d.page
+}
+
+// forgetFileChoosers drops the state of a session that ended.
+func (d *Driver) forgetFileChoosers(id proto.TargetTargetID) {
+	d.choosers.mu.Lock()
+	defer d.choosers.mu.Unlock()
+	delete(d.choosers.pages, id)
 }
 
 // chooserMark is how many choosers page has opened, for awaitChooser.
@@ -83,8 +100,7 @@ func (d *Driver) chooserMark(page *rod.Page) int {
 }
 
 // awaitChooser waits up to timeout for a chooser page opened after mark,
-// takes it and returns it; nil when none opened. With mark < 0 a chooser
-// already open and not yet filled is taken at once.
+// takes it and returns it; nil when none opened.
 func (d *Driver) awaitChooser(page *rod.Page, mark int, timeout time.Duration) *proto.PageFileChooserOpened {
 	t := &d.choosers
 	deadline := time.NewTimer(timeout)
@@ -92,7 +108,7 @@ func (d *Driver) awaitChooser(page *rod.Page, mark int, timeout time.Duration) *
 	for {
 		t.mu.Lock()
 		pc := t.pageLocked(page)
-		if pc.last != nil && (mark < 0 || pc.seq > mark) {
+		if pc.last != nil && pc.seq > mark {
 			e := pc.last
 			pc.last = nil
 			t.mu.Unlock()
@@ -104,6 +120,32 @@ func (d *Driver) awaitChooser(page *rod.Page, mark int, timeout time.Duration) *
 		case <-opened:
 		case <-deadline.C:
 			return nil
+		}
+	}
+}
+
+// awaitOpenChooser waits up to timeout for a chooser open on one of pages and
+// not yet filled, takes the one that opened last and returns it with its page;
+// nil when there is none.
+func (d *Driver) awaitOpenChooser(timeout time.Duration, pages ...*rod.Page) (*rod.Page, *proto.PageFileChooserOpened) {
+	t := &d.choosers
+	take := func() (from *rod.Page, e *proto.PageFileChooserOpened) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		var latest *pageChoosers
+		for _, page := range pages {
+			if pc := t.pageLocked(page); pc.last != nil && (latest == nil || pc.at.After(latest.at)) {
+				from, latest = page, pc
+			}
+		}
+		if latest != nil {
+			e, latest.last = latest.last, nil
+		}
+		return from, e
+	}
+	for deadline := time.Now().Add(timeout); ; time.Sleep(pressPoll) {
+		if from, e := take(); e != nil || time.Now().After(deadline) {
+			return from, e
 		}
 	}
 }

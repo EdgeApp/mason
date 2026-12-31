@@ -1330,6 +1330,27 @@ func TestFollowViewport_UnsettledOnAPageLetGo(t *testing.T) {
 	wantView(t, d, 390, 844)
 }
 
+// A follow whose limit ends while the browser is asked for the view's size does
+// not take the page for held.
+func TestFollowViewport_UnsettledWithoutTheViewsSize(t *testing.T) {
+	f := chromeWindow()
+	d := viewDriver(t, f, phone)
+	f.other(&fakeMetrics{W: 1440, H: 900})
+	d.follow(d.page, time.Second)
+	f.other(nil)
+	f.load()
+	f.take()
+	f.with(func() { f.unheard = "Input.synthesizeTapGesture" })
+	if d.follow(d.page, 20*time.Millisecond) {
+		t.Error("the follow was done")
+	}
+	f.with(func() { f.unheard = "" }) // not asked yet, on a slow machine
+	wantCalls(t, f, "")
+	d.follow(d.page, time.Second)
+	wantCalls(t, f, "clear; set 390x844 r0 mfalse")
+	wantView(t, d, 390, 844)
+}
+
 // A client that lets go while the page is being left: the new document has
 // its size from this session alone.
 func TestFollowViewport_ANewDocumentAfterALetGo(t *testing.T) {
@@ -1348,9 +1369,12 @@ func TestFollowViewport_ANewDocumentAfterALetGo(t *testing.T) {
 		wantCalls(t, f, "") // still held
 		f.other(nil)
 		f.load()
+		settle := viewportSettle
+		viewportSettle = time.Second // one pause may outlast the 30 ms of these tests
 		if d.follow(d.page, 15*time.Millisecond) {
 			t.Error("a follow too short to tell was done")
 		}
+		viewportSettle = settle
 		wantCalls(t, f, "")
 		d.follow(d.page, time.Second)
 		wantCalls(t, f, "clear; set 390x844 r0 mfalse")
