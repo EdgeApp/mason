@@ -114,6 +114,28 @@ describe('scripts/tokens.mjs', () => {
     }
   })
 
+  it('U5 gives upload a colour of its own on the load graph in both themes, 3:1 on a card', () => {
+    const css = readFileSync(committed, 'utf8')
+    assert.deepEqual(
+      [...css.matchAll(/--m-load-sent: ([^;]+);/g)].map(([, colour]) => colour),
+      ['#5eead4', '#0891b2'],
+    )
+    for (const [theme, faint] of [
+      ['dark', '#26304a'],
+      ['light', '#c8f0f8'],
+    ] as const) {
+      const run = generate('--set', `${theme}.load-sent=${faint}`)
+      assert.equal(run.status, 1)
+      assert.match(
+        run.stderr,
+        new RegExp(
+          `^${theme}: \\| \`load-sent\` \\| \`surface\` \\| [0-9.]+ \\*\\*FAIL\\*\\* \\| 3 `,
+          'm',
+        ),
+      )
+    }
+  })
+
   it('refuses an argument it does not know', () => {
     const run = spawnSync(
       process.execPath,
