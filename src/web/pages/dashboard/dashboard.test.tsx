@@ -28,7 +28,7 @@ import {
   QueuePanel,
   withQueued,
 } from './Dashboard.js'
-import { movedKeys } from './rows.js'
+import { distinctKeys, movedKeys } from './rows.js'
 
 afterEach(() => cleanup())
 
@@ -1070,6 +1070,49 @@ describe('U8 Projects & apps while it is open', () => {
     collect()
     const alive = drawn.filter((entry) => entry.deref() != null).length
     assert(alive <= 24, `${alive} of ${drawn.length} entries are kept`)
+  })
+
+  it('tells rows of one key apart', () => {
+    assert.deepEqual(distinctKeys(['a', 'b']), ['a', 'b'])
+    assert.deepEqual(distinctKeys(['a', 'b', 'a', 'a (2)', 'a']), [
+      'a',
+      'b',
+      'a (3)',
+      'a (2)',
+      'a (4)',
+    ])
+  })
+
+  it('two workers of one name are two rows that stay', async () => {
+    const worker = (
+      name: string,
+      detail: string,
+    ): NonNullable<DashboardData['nodes']>[number] => ({
+      name,
+      status: 'idle',
+      detail,
+    })
+    const nodes = [
+      worker('mini', 'one'),
+      worker('studio', 'two'),
+      worker('mini', 'three'),
+    ]
+    const app = dashboardFor('admin', 'master', answer({ nodes }))
+    await loaded()
+    const list = (): HTMLElement[] => [
+      ...panel('Worker nodes').querySelectorAll('li'),
+    ]
+    const rows = list()
+    assert.equal(rows.length, 3)
+    await next(app, { nodes })
+    await next(app, { nodes })
+    assert.equal(list().length, 3)
+    assert(
+      list().every(
+        (row, at) =>
+          row === rows[at] && isOpen(row.querySelector('.m-queue__name')!),
+      ),
+    )
   })
 
   it('a stage joins, starts above an older one and leaves, the others keeping their elements and focus following it', async () => {
