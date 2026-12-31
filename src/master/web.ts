@@ -11,6 +11,7 @@ import { vncApi } from './cloud/vnc.js'
 import { storageApi } from './storageApi.js'
 import { testStorageApi } from './testStorageApi.js'
 import { testMachinesApi } from './testMachinesApi.js'
+import { topologyApi } from './topologyApi.js'
 import { addressesApi } from './addressesApi.js'
 import { snapshotsApi } from './snapshotsApi.js'
 import { appleApi } from '../apple/api.js'
@@ -149,6 +150,7 @@ export function masterApp(context: MasterWebContext): express.Express {
   app.use(master.nodeDevices.routes(master))
   app.use(master.wda.routes(master))
   app.use(masterPrincipalsApi(master, master.database.db))
+  app.use(topologyApi(master, context.version ?? version))
   app.use(
     masterApi({
       keys: master.keys,

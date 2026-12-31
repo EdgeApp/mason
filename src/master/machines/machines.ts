@@ -4,6 +4,7 @@ import type { Duplex } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import type { Client as SshClient } from 'ssh2'
 import { POOLS_FULL } from '../../shared/api/testMachines.js'
+import type { TopologyVm } from '../../shared/api/topology.js'
 import type {
   TestMachine,
   TestMachineCapabilities,
@@ -964,6 +965,67 @@ export class TestMachines extends EventEmitter {
         monitored,
       ),
     )
+  }
+
+  /**
+   * Every machine not destroyed, as the topology read shows it, in one read
+   * of the state index. The purpose is on the actor's own machines alone,
+   * unless they may manage every one; whose the others are is not said.
+   */
+  topology(actor: Actor): TopologyVm[] {
+    const every = can(actor, 'testMachines.manage')
+    const person = actor.keyId == null ? actor.accountId : undefined
+    const monitored = this.monitors?.answers()
+    return (
+      this.db
+        .prepare(
+          `SELECT ${VIEW_COLUMNS.join(',')},creator_account FROM test_machines WHERE state IN (${LIVE_STATES}) ORDER BY created_at,id`,
+        )
+        .all() as unknown as Array<
+        ViewRow & Pick<MachineRow, 'creator_account'>
+      >
+    ).map((row) => {
+      const mine =
+        row.owner === actor.label ||
+        (person != null && row.creator_account === person)
+      const fields = monitored?.(row)
+      return {
+        id: row.id,
+        ...(row.pool == null ? {} : { pool: row.pool }),
+        provider: providerLabel({
+          name: row.provider,
+          ...(row.account == null ? {} : { account: row.account }),
+        }),
+        state: row.state,
+        platform: { os: row.os, version: row.version, arch: row.arch },
+        size: row.size,
+        cores: row.cores,
+        memoryGb: row.memory_gb,
+        createdAt: row.created_at,
+        ...(row.ready_at == null ? {} : { readyAt: row.ready_at }),
+        expiresAt: fields?.expiresAt ?? row.expires_at,
+        ...(row.init_exit == null ? {} : { initExit: row.init_exit }),
+        ...(fields?.idleSince == null ? {} : { idleSince: fields.idleSince }),
+        ...(fields?.idleEndsAt == null
+          ? {}
+          : { idleEndsAt: fields.idleEndsAt }),
+        ...(fields?.monitor == null ? {} : { monitor: fields.monitor }),
+        mine,
+        ...(mine || every ? { purpose: row.purpose } : {}),
+      }
+    })
+  }
+
+  /** The latest reading of a machine not destroyed; undefined for no such machine. */
+  reading(id: string): Pick<MonitoredFields, 'monitor'> | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT ${VIEW_COLUMNS.join(',')} FROM test_machines WHERE id=? AND state<>'destroyed'`,
+      )
+      .get(id) as ViewRow | undefined
+    if (row == null) return undefined
+    const monitor = this.monitors?.answers()(row).monitor
+    return monitor == null ? {} : { monitor }
   }
 
   /** Says a live machine is in use: its idle time starts again. */

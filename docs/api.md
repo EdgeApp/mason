@@ -1359,6 +1359,8 @@ Workers and the host paired with the master.
 | `POST /api/v2/nodes`                        | Pairs a node by its address and pairing key. 201.                                                                                                                                                                                                                                | `nodes.change`; a host also `hosts.change`; a `machine:` address also its own lease or `testMachines.manage` |
 | `PUT /api/v2/nodes/:fingerprint`            | Sets a node's name, type, labels and slots.                                                                                                                                                                                                                                      | `nodes.change`                                                                                               |
 | `DELETE /api/v2/nodes/:fingerprint`         | Unpairs a node.                                                                                                                                                                                                                                                                  | `nodes.change`; a host also `hosts.change`                                                                   |
+| `GET /api/v2/topology`                      | The whole cluster in one answer (The topology, below).                                                                                                                                                                                                                           | `nodes.read`; some parts also `settings.read` or `testMachines.lease`                                        |
+| `GET /api/v2/topology/load`                 | One machine's latest reading and last hour of load.                                                                                                                                                                                                                              | `nodes.read`; a test machine also `testMachines.lease`                                                       |
 | `POST /api/v2/nodes/:fingerprint/mesh-name` | Renames a node's mesh name: the preview, or with `confirm` the rename (The cluster mesh, section 18).                                                                                                                                                                            | `nodes.change` and `hosts.change`                                                                            |
 
 A node:
@@ -1622,6 +1624,80 @@ same, and `mason conditioners list [--json]`, `rename <id|name> <name>` and
 `remove <id|name>` use them (or the API with `--target`); `mason nodes list`
 does not list conditioners.
 
+### The topology
+
+**`GET /api/v2/topology`** answers what the Topology page draws, from the
+master's own database and memory: it asks no node, device engine or provider.
+
+```json
+{
+  "master": {
+    "fingerprint": "mldsa65:TWFzdGVyU2FtcGxlRmluZ2VycHJpbnQwMDAwMDAwMDA",
+    "name": "mason-master",
+    "meshName": "mason-master",
+    "origin": "https://mason.example.com",
+    "system": { "os": "linux", "version": "6.8.0", "arch": "x64" },
+    "version": "2.17.0"
+  },
+  "nodes": [],
+  "host": {
+    "origin": "https://apps.example.com",
+    "account": "lab-cloud",
+    "region": "sfo3",
+    "size": "s-2vcpu-4gb"
+  },
+  "accounts": [
+    { "id": "lab-cloud", "name": "Lab cloud", "provider": "digitalocean" }
+  ],
+  "deviceFarmAccount": "lab-aws",
+  "pools": [],
+  "vms": [
+    {
+      "id": "tm-abcdefgh23",
+      "pool": "testers",
+      "provider": "digitalocean lab-cloud",
+      "state": "ready",
+      "platform": { "os": "ubuntu", "version": "24.04", "arch": "x64" },
+      "size": "s-4vcpu-8gb",
+      "cores": 4,
+      "memoryGb": 8,
+      "createdAt": 1793450000000,
+      "readyAt": 1793450090000,
+      "expiresAt": 1793457200000,
+      "mine": true,
+      "purpose": "Try the parser on Linux"
+    }
+  ],
+  "hidden": []
+}
+```
+
+`master` has `monitor`, the reading of its own computer, once there is one,
+and `worker`, the worker inside its process as one of `nodes`, when it runs
+one. `nodes` is every other paired node as `GET /api/v2/nodes?brief=1` answers
+it, and `pools` is what `GET /api/v2/cloud/pools` answers (section 9), whose
+machines carry `fingerprint`, their node's, once it has paired. `host` is
+absent with no `host` setting and no host that Cloud made, and has `account`,
+`region` and `size` only for one Cloud made. `deviceFarmAccount` is absent
+while AWS Device Farm is off.
+
+`vms` is every test machine not destroyed, oldest first, with `initExit`,
+`idleSince`, `idleEndsAt` and `monitor` as section 20 describes them. `mine`
+says that the caller made it, or for a signed-in person that one of their API
+keys did. `purpose` is there only on those, or for a caller with
+`testMachines.manage`. No answer says whose another machine is, or its
+address, labels, project or keys.
+
+A caller without `settings.read` gets no `host`, `accounts`,
+`deviceFarmAccount` or `pools`, and one without `testMachines.lease` no `vms`.
+`hidden` names each part left out so.
+
+**`GET /api/v2/topology/load`** takes exactly one of `node=<fingerprint>`,
+`vm=<id>` and `master=1`, else it is a 400, and answers `{ "monitor": …,
+"history": […] }`: the latest reading, absent when there is none, and the last
+hour as `GET /api/v2/nodes?history=1` gives it. 404 for a node or test machine
+that is not known or is gone.
+
 ## 9. Cloud accounts, pools, hosts and nodes
 
 The master makes machines on cloud providers: pools of workers made on
@@ -1732,13 +1808,13 @@ The account Device Farm uses, or one with Device Farm limits, is in use:
 
 Pools live in the `cloud` settings area beside the monthly budget.
 
-| Method and path                    | What it does                                                                                                      | Permission        |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------- |
-| `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `name`, `created`, `publicAddress`, and a browser pool machine's `browsers`), its live test machines (`testMachines`, a count), and a browser pool's `browsers` and `browserProbe`. | `settings.read`   |
-| `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares (`pools`, `testMachines`, `testStorage`, `deviceFarm`, and `pending` while a create's reservation is held), and what each cloud account was charged, by type (`byAccount`, section 20). | `settings.read`   |
-| `POST /api/v2/cloud/pools`         | Adds a pool. 201, with a browser pool's `warnings` (below).                                                       | `settings.change` |
-| `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name. Answers a browser pool's `warnings` too.                                      | `settings.change` |
-| `DELETE /api/v2/cloud/pools/:name` | Removes a pool; its machines retire without a snapshot, then its snapshots are deleted.                           | `settings.change` |
+| Method and path                    | What it does                                                                                                                                                                                                                                                                                  | Permission        |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `name`, its node's `fingerprint` once it has paired, `created`, `publicAddress`, and a browser pool machine's `browsers`), its live test machines (`testMachines`, a count), and a browser pool's `browsers` and `browserProbe`. | `settings.read`   |
+| `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares (`pools`, `testMachines`, `testStorage`, `deviceFarm`, and `pending` while a create's reservation is held), and what each cloud account was charged, by type (`byAccount`, section 20).                 | `settings.read`   |
+| `POST /api/v2/cloud/pools`         | Adds a pool. 201, with a browser pool's `warnings` (below).                                                                                                                                                                                                                                   | `settings.change` |
+| `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name. Answers a browser pool's `warnings` too.                                                                                                                                                                                                                  | `settings.change` |
+| `DELETE /api/v2/cloud/pools/:name` | Removes a pool; its machines retire without a snapshot, then its snapshots are deleted.                                                                                                                                                                                                       | `settings.change` |
 
 | Field                     | Type                                                                  |
 | ------------------------- | --------------------------------------------------------------------- |

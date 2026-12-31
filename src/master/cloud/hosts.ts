@@ -452,6 +452,19 @@ export class CloudHosts {
     return row?.provider
   }
 
+  /** The nodes Cloud made and has not removed, the host's included, in one read. */
+  nodes(): Set<string> {
+    return new Set(
+      (
+        this.db
+          .prepare(
+            "SELECT fingerprint FROM cloud_hosts WHERE state<>'removed' AND fingerprint IS NOT NULL",
+          )
+          .all() as Array<{ fingerprint: string }>
+      ).map((row) => row.fingerprint),
+    )
+  }
+
   /** The host (by default), the permanent nodes, or both. */
   list(role: CloudRole | 'all' = 'host'): CloudHostRow[] {
     return (
