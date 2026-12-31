@@ -156,7 +156,7 @@ func TestCoreDeviceReset_RunsWhenIdleAndHeals(t *testing.T) {
 		"prepare: CoreDevice reset for IPHONE-1: restarting CoreDeviceService",
 		"prepare: CoreDevice reset: devicectl answers again after",
 		"prepare: preparing 2 iPhones again after the CoreDevice reset",
-		"prepare: CoreDevice reset no longer wanted: every iPhone that wanted it is ready, gone, no longer shared or listed not ready",
+		"prepare: CoreDevice reset no longer wanted: every device that wanted it is ready, gone, no longer shared or listed not ready, or had its attach mark cleared",
 	} {
 		if countIn(log, want) != 1 {
 			t.Fatalf("%q logged %d times:\n%s", want, countIn(log, want), log)
@@ -193,6 +193,9 @@ func TestCoreDeviceReset_StartedIsReportedOnceItEnded(t *testing.T) {
 // leaves the list, and the last one's healing ends it before any reset.
 func TestCoreDeviceReset_EveryPhoneMustHeal(t *testing.T) {
 	env, f, r := newCDEnv(t)
+	// Five Apple devices: two failing phones do not wedge the machine
+	// (prepare_wedge.go), so this is the per-phone USB path.
+	spareAppleTVs(env, 3)
 	logged := captureLog(t)
 	exhaust(t, env, f, "IPHONE-1", 1)
 	exhaust(t, env, f, "IPHONE-2", 0)
@@ -813,6 +816,9 @@ func TestCoreDeviceReset_DrainEndsAfterTwoHours(t *testing.T) {
 // no drain: nothing a drain can end was in the way.
 func TestCoreDeviceReset_RetriesWaitForTheDueReset(t *testing.T) {
 	env, f, r := newCDEnv(t)
+	// Five Apple devices: two failing phones do not wedge the machine
+	// (prepare_wedge.go), so this is the per-phone USB path.
+	spareAppleTVs(env, 3)
 	logged := captureLog(t)
 	exhaust(t, env, f, "IPHONE-1", 0)
 	exhaust(t, env, f, "IPHONE-2", 0)

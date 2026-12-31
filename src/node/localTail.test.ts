@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import {
+import fs, {
+  appendFileSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -9,6 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import path from 'node:path'
 import { beforeEach, describe, it } from 'mocha'
 import {
@@ -242,5 +244,33 @@ fs.closeSync(fd)`,
     writeFileSync(file, 'y'.repeat(100))
     assert(trimToTail(file, 10))
     assert.equal(readFileSync(file, 'utf8'), 'y'.repeat(10))
+  })
+
+  it('trimToTail loses no line a writer adds between its reads, however many reads that takes', () => {
+    const file = path.join(root, 'worker.log')
+    filled(file, 64 * 1024)
+    // A writer on a slow machine: a line lands before each of the first 20
+    // looks at the file's size, so each read finds it has grown again.
+    const look = fs.fstatSync
+    let added = 0
+    fs.fstatSync = ((fd: number) => {
+      if (added < 20) appendFileSync(file, `child ${++added}\n`)
+      return look(fd)
+    }) as typeof fs.fstatSync
+    syncBuiltinESMExports()
+    try {
+      assert(trimToTail(file, 16 * 1024))
+    } finally {
+      fs.fstatSync = look
+      syncBuiltinESMExports()
+    }
+    assert.equal(added, 20)
+    const text = readFileSync(file, 'utf8')
+    assert(text.length <= 16 * 1024 && text.length > 16 * 1024 - 64)
+    assert.match(text, /^base \d{9} x{48}\n/)
+    assert.deepEqual(
+      text.split('\n').filter((line) => line.startsWith('child ')),
+      Array.from({ length: 20 }, (_, i) => `child ${i + 1}`),
+    )
   })
 })

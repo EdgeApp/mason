@@ -775,8 +775,8 @@ describe('release', () => {
         /lease-file-update could not update .*unknown command/,
       )
       // An update larger than the pipe buffer is still being written when the
-      // binary exits, so the write fails with EPIPE; that comes back through
-      // the promise, not as an uncaught exception.
+      // binary exits, so the write fails (EPIPE, or ENOTCONN on macOS); that
+      // comes back through the promise, not as an uncaught exception.
       await assert.rejects(
         () =>
           lf.recordLease(

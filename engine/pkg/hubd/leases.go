@@ -1881,7 +1881,7 @@ func (s *Server) Attach(ctx context.Context, id string, cfg *daemon.AttachConfig
 		cfg, browserDone = overlaid, done
 	}
 	if e == nil {
-		a, err := s.AttachDevice(ctx, id, cfg)
+		a, err := s.attachNoted(ctx, id, cfg)
 		if browserDone != nil {
 			browserDone(err == nil)
 		}
@@ -1893,7 +1893,8 @@ func (s *Server) Attach(ctx context.Context, id string, cfg *daemon.AttachConfig
 	}
 	done := make(chan result, 1)
 	go func() {
-		a, ae := s.AttachDevice(ctx, id, cfg)
+		// Noted here, so an attach that outlives its lease is still noted.
+		a, ae := s.attachNoted(ctx, id, cfg)
 		e.doneWork()
 		done <- result{a, ae}
 	}()
@@ -1917,6 +1918,27 @@ func (s *Server) Attach(ctx context.Context, id string, cfg *daemon.AttachConfig
 // grantTries is how often one lease request ends or detaches what is left
 // of a device's last session before it answers DEVICE_IN_USE.
 const grantTries = 3
+
+// attachNoted is AttachDevice, with the preparer's part on a preparing
+// hub: an armed attach fault (prepare_fault.go) answers its injected
+// destination failure with no driver started, and the result is noted
+// (noteAttach), so an Apple device whose attach failed on its destination
+// leaves the pool until the CoreDevice reset. Both read memory only:
+// nothing here lists devices.
+func (s *Server) attachNoted(ctx context.Context, id string, cfg *daemon.AttachConfig) (*daemon.DeviceInfo, *daemon.Error) {
+	if s.prep == nil {
+		return s.AttachDevice(ctx, id, cfg)
+	}
+	var a *daemon.DeviceInfo
+	var ae *daemon.Error
+	if s.prep.takeAttachFault(id) {
+		ae = injectedAttachFault(id)
+	} else {
+		a, ae = s.AttachDevice(ctx, id, cfg)
+	}
+	s.prep.noteAttach(ctx, id, ae)
+	return a, ae
+}
 
 // bootClaim is what a lease request holds on a device a selector lease
 // reserved for booting: nothing (the reservation refuses it), the
@@ -1990,12 +2012,12 @@ func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, by leaseOwn
 	if e := s.admitConfigDevice(remote, d); e != nil {
 		return nil, nil, e
 	}
-	if e := s.prepRefusal(d.ID); e != nil {
-		return nil, nil, e
-	}
 	device := d.ID
 	maxTTL := s.leaseMaxInfo(d)
 	window, we := leaseWindow(device, ttlSec, maxTTL)
+	if e := s.prepOrHolderRefusal(d); e != nil {
+		return nil, nil, e
+	}
 	if we != nil {
 		return nil, nil, we
 	}
@@ -2699,13 +2721,14 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 	e.torn = make(chan struct{})
 	s.leases.torn[key] = e.torn
 	s.leases.mu.Unlock()
-	// A released or expired lease on a phone whose address is due holds
-	// the phone for a read from here; on any other prepared iPhone it
-	// queues a wake once the teardown is done. A device removed, and every
-	// other end, is left to the idle ticker.
+	// However the lease ended, a phone whose last answer does not say that
+	// it works is not free before it is read or prepared. A released or
+	// expired lease also reads one whose address is due, and queues a wake
+	// of any other prepared iPhone once the teardown is done. A device
+	// removed, or a hub that stops, needs none of it.
 	var read func()
-	if s.prep != nil && (reason == endReleased || reason == endExpired) {
-		read = s.prep.teardownHold(e.device, e.torn)
+	if s.prep != nil && reason != endRemoved && reason != endHubStopped {
+		read = s.prep.teardownHold(e.device, e.torn, reason == endReleased || reason == endExpired)
 	}
 	// Counted from here until finish is done, wherever the teardown runs
 	// (the caller, the sweeper's goroutine, or after the work under the
@@ -2742,8 +2765,9 @@ func (s *Server) endLeaseLocked(e *leaseEntry, reason string) (teardown func()) 
 			s.dischargeBoot(e.duty(), reason)
 		}
 		if read != nil {
-			// The release's answer does not wait for the read; the hold
-			// keeps the phone from a new lease until it is done.
+			// The release's answer does not wait for the read or the
+			// preparation, which keeps the phone from a new lease until
+			// it is done.
 			s.teardowns.add()
 			go func() {
 				defer s.teardowns.done()

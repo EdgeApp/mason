@@ -81,6 +81,9 @@ func TestServer_IOSAirplaneModeIsUnsupported(t *testing.T) {
 	s.info = Info{Name: s.cfg.Name, PID: os.Getpid(), APIVersion: APIVersion, Version: "test"}
 	hs := httptest.NewServer(s.Handler())
 	t.Cleanup(hs.Close)
+	// A device still attached writes its report until it detaches, and the
+	// reports dir is removed after this.
+	t.Cleanup(s.detachAll)
 	c := NewHTTPClient(hs.URL, "", nil)
 	ctx := context.Background()
 	if _, err := c.Attach(ctx, "mock-1", AttachConfig{Platform: "mock"}); err != nil {

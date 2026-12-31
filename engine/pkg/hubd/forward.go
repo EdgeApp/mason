@@ -650,7 +650,7 @@ func (s *Server) forwardable(d daemon.DeviceInfo) (bool, string) {
 // prepared.
 func (s *Server) toAgentRefusal(d daemon.DeviceInfo) *daemon.Error {
 	// Asked first: a preparation that ends in between leaves an address.
-	preparing := s.prepRefusal(d.ID)
+	preparing := s.prepOrHolderRefusal(d)
 	ok, why := s.forwardable(d)
 	switch {
 	case ok:

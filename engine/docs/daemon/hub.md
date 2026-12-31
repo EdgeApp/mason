@@ -225,31 +225,51 @@ it (CoreDevice reset, below).
 
 **Re-reads and probe holds.** Every 60 s the hub reads the address again of
 each idle `ready` phone whose address is 30 minutes old, or that has none
-and whose retry time has come. The read runs under a probe hold: the phone
-is unavailable, and a lease request that arrives meanwhile waits for the
-read (75 s at most; a hold still on then, such as a read still queued
-behind another phone's preparation, is refused 409 "try again") and is then
-granted, or refused if the read found WebDriverAgent broken. A read gets 60 s
-from when it starts, one phone per platform at a time; one that does not
-finish in it counts as finding no address, so a slow session never fails a
-working iPhone. A read that finds no address clears the old one, which
-could name another device by now. A phone with a lease, an attach, an
-owner or a step in flight is never read. When a released or expired lease
-ends on a phone whose address is due, the teardown takes the hold and reads
-it after the detach, so the phone is read before anyone can lease it
-again; the release's answer does not wait. Every other end (hub stop,
-failed attach, device stopped, deleted or removed) leaves the read to the
-idle ticker, and a hub stop cancels a read in flight.
+and whose retry time has come, or that an attach found locked, say, since
+its last read. The read runs under a probe hold: the phone is unavailable,
+and a lease request that arrives meanwhile waits for the read (75 s at
+most; a hold still on then, such as a read still queued behind another
+phone's preparation, is refused 409 "try again") and is then granted, or
+refused if the read found WebDriverAgent broken. A read gets 60 s from when
+it starts, one phone per platform at a time; one that does not finish in it
+counts as finding no address, so a slow session never fails a working
+iPhone; one whose last answer was a failure, forgotten or not, is `failed`. A read that
+finds no address clears the old one, which could name another device by
+now. A phone with a lease, an attach, an owner or a step in flight is never
+read. When a released or expired lease ends on a phone whose address is
+due, the teardown takes the hold and reads it after the detach, so the
+phone is read before anyone can lease it again; the release's answer does
+not wait. So it is, however the lease ended (a lease request whose own
+attach failed too), for a phone whose last answer was a failure (below)
+while it stayed `ready`; one that is `failed` and whose retry time has come
+is `preparing` from the lease's end, so a reservation that starts then
+waits for the result, unless a due CoreDevice reset that only this lease
+kept waiting runs first and prepares it. An address that is only due is left to the idle
+ticker at every other end, and everything is when the device was removed or
+the hub stops, which cancels a read in flight.
 
-**Across a restart.** Each phone's last preparation result (state,
-reason, and the address with its MAC and read time) is written after every
-preparation or read to `prepared.json`, beside the hub's `leases.json`. A
-phone whose lease the hub restores at start (after a graceful stop or a
-crash) is in use as it appears, so nothing reads it; it keeps the address
-`prepared.json` holds for it, with its read time, so traffic shaping goes
-on working in the restored lease and its end reads the address again when
-it is due. A phone with no saved address is `ready` with none, read once it
-is idle.
+**The last answer, also across a restart.** The hub keeps what each phone
+last answered, a preparation, read, wake or attach that worked or that
+failed for the phone's own state (its reason, whether it was its
+destination, and the address with its MAC and read time), and writes it to
+`prepared.json`, beside the hub's `leases.json`. It outlives the phone's
+record, which goes when the phone is listed not ready for a moment or the
+hub restarts. A phone in use as it is listed again, one whose lease the hub
+restores at start (after a graceful stop or a crash) say, is not read; it
+starts from its last answer. It keeps its last address, with its read time,
+so traffic shaping goes on working in the lease and its end reads the
+address again when it is due; a phone with no saved address is read once it
+is idle. It is `failed` when its last answer was a failure, and is prepared
+again once it is idle, else `ready`. Two rules hold in every such case. An
+attach that works makes the phone `ready`, whatever had failed, and ends
+its want of the CoreDevice reset. And a phone whose last answer was a
+failure is not leased after a lease ends, or once it is listed again,
+before a preparation, a read under a hold or an attach of it has worked.
+A failure on its destination that is forgotten, since the phone was listed
+not ready for more than 30 s, say, leaves it `failed` but wants no reset
+again; one forgotten because the phone was no longer shared leaves it
+`ready` and read once it is idle. The one answer that leaves an idle phone leasable is a failed wake: the
+phone is read as its next lease ends, or when its address is due.
 
 **Reading an Android address now.** `POST /v1/devices/{id}/address` reads
 an Android phone's Wi-Fi address and MAC again at once (the same `adb
@@ -297,6 +317,18 @@ left)`. The count is kept in memory only, so an engine restart clears it.
 Only the admin socket may (403 on the front socket and on a request a peer
 forwards); a device that is not a shared physical iPhone is 400, an
 unknown one 404, and a hub that prepares nothing answers 404.
+
+With `{"count": n, "attach": true}` the same route arms the next `n`
+attaches of a shared Apple device (an iPhone, iPad or Apple TV) instead:
+each answers `DEVICE_ERROR` `attach <id>: WDA failed to start: xcodebuild:
+error: Timed out waiting for all destinations matching the provided
+destination specifier to become available (injected test fault)` with no
+driver started, logs `prepare <id>: injected attach destination fault (<n>
+left)`, and is handled as a real attach failure (CoreDevice reset, below).
+A lease's attach and `POST /v1/devices/{id}/attach` both spend one. The
+answer carries both counts, `{"ok": true, "device": "<id>", "faults": n,
+"attachFaults": m}`, and `DELETE` clears both; for an attach, or a
+`DELETE`, a device that is not a shared Apple device is 400.
 
 **USB recovery.** A shared USB iPhone that a complete listing (`GET
 /v1/devices` with no platform, the 60-second tick's own) still lists, idle
@@ -360,7 +392,9 @@ fails again goes on with its attempt count instead of starting at attempt
 1. A phone that is
 leased, attached, busy, owned by another daemon, preparing or being read is
 left alone (one in use is looked at again 30 s later), and so is one usbmux
-lists on the network only (5 minutes later) or whose screen capture is kept
+lists on the network only (5 minutes later; no re-enumeration reaches it,
+so its destination failure wants a CoreDevice reset at once, below, until
+an attempt finds it on USB again and counts) or whose screen capture is kept
 running between leases, which re-enumerating would end and whose loss can
 drop the Mac's other iPhones off usbmux. Only a phone below iOS 27 keeps
 its capture that way: one on iOS 27 or later captures through its
@@ -403,8 +437,10 @@ start, gap and drain time; a
 host that cannot re-enumerate never wants one. The
 60-second tick runs it, before its own retries, once it is due (when it
 became wanted, or 30 minutes after the last reset began; the gap doubles
-for each reset that has not ended the want, to 1 hour, 2 hours, then every
-4 hours, and is 30 minutes again once the want ends) and
+for each further reset, to 1 hour, 2 hours, then every 4 hours, until
+every device a reset ran for has worked since, which a want that merely
+ended does not show, or nothing has wanted one for a day after the last; it
+is 30 minutes again then) and
 every Apple device of the machine (each iPhone, iPad and Apple TV listed as
 a device, shared or not, and one the latest listing missed that a lease,
 boot or teardown holds and the last listing that showed it listed as one;
@@ -413,10 +449,13 @@ being torn down or owned by another daemon, with no preparation, read,
 wake or USB recovery running on it, and no reservation of it starting
 within 2 minutes. A screen capture kept between leases does not count:
 nobody holds it, and the restart only makes the next stream dial again.
-While the reset is due, the tick does not retry an iPhone that wants it
-every 5 minutes (the reset prepares it again), so the retries of several
-such phones, one after another on the iOS lane, never keep it off: the
-machine is idle again within one preparation.
+While the reset is due and about to run (the machine drains, or nothing
+but the hub's own work keeps it busy), the tick does not retry an iPhone
+that wants it every 5 minutes (the reset prepares it again), so the retries
+of several such phones, one after another on the iOS lane, never keep it
+off: the machine is idle again within one preparation. Before the reset is
+due, and while a lease or anything else a drain can end keeps it off with
+no drain, the 5-minute retry goes on: the phone may heal by it first.
 The engine then runs `pkill -U <uid> -x CoreDeviceService` for its own
 user's service, never another logged-in user's (launchd starts it again
 on demand; pkill finding none is fine), waits up to 90 s for `xcrun devicectl list devices`
@@ -452,14 +491,155 @@ its `holder` for one, so `coredevice-reset` always means no lease holds
 it), and a
 reservation whose start comes waits; running leases (and their renewals)
 go on, and the reset runs once the last has ended, reservations
-notwithstanding. A drain lasts at most 2 hours: when a lease that keeps
-renewing (named in `blockedBy`) has not let the reset run by then, the
-drain ends, new leases are taken again, and the log says `the drain for the
+notwithstanding. The machine drains for at most 2 hours in all for each
+reset that is due, whatever each drain was for: a drain that stops early
+leaves the next one the rest. When a lease that keeps renewing (named in
+`blockedBy`) has not let the reset run by then, the drain ends, nothing
+drains the machine again until a reset has run or the want has ended, new leases are taken again, and the log says `the drain for the
 CoreDevice reset for <iPhones> ends after 2h0m0s: <devices> stayed in use;
 …`. A phone's episode drains the machine once: when the reset after a
 drain has not made it ready, or the drain ended without it, the next reset
 waits for an idle gap however long that takes. An engine's restart forgets
 the want with the episodes.
+
+A device a reset ran for counts as not healed until it works (a
+preparation, read, wake or attach whose WebDriverAgent answers), a manager's
+Retry clears its mark, it is no longer shared, it is listed as something
+other than an Apple device, or it has been gone from the listings for more
+than 10 minutes. A session cut at its time limit (a read or wake that hangs,
+a preparation that does not finish) says nothing of the phone: it ends no
+want, wedge or episode and forgets no failure. Nor does a preparation on a
+hub with no `engine.wda` team, which starts no WebDriverAgent: the phone is
+`ready` and wants no reset, and its USB recovery attempts go on counting
+until an attach works, so its next failure on its destination wants one
+again if they are spent.
+
+**A wedged CoreDevice.** The engine also notes, for each Apple device of
+its machine, its latest destination failure: a preparation's, an address
+read's under a probe hold (the read at the end of a lease, among others)
+and a wake's session's. A wake counts only when xcodebuild gives its answer
+within the wake's 30 seconds: xcodebuild may take longer to say that the
+destination failed, and a wake cut before that says nothing, so on a wedged
+machine whose iPhones are all `ready` and idle the wedge may show only at
+the next address read or attach. When at least half of the machine's Apple
+devices, rounded up and never fewer than 2, have failed on their
+destination within 10 minutes, the machine's CoreDevice looks wedged and
+the reset is wanted at once for those devices, with no USB attempt first.
+The machine's devices are those in use on it: the shared ones the latest
+listing lists ready, every iPhone with a record, and any whose failure is
+still noted or that is marked (below), unplugged or not. An Apple TV that
+is off or not paired with the Mac, a device that is not shared, and one
+that was unplugged with no failure noted are not counted, since they cannot
+fail, so the threshold stays one the others can reach: 2 of up to 4
+devices, 3 of 5 or 6. A device that failed and was then unplugged goes on
+counting, among the failures and among the devices, until a reset has run:
+taking the failed phones away does not end the wedge or its drain. The
+threshold is checked at each failure and at each complete listing, so a
+healthy device going off can latch the wedge for the failures of the last
+10 minutes. The log says `prepare: this machine's CoreDevice looks wedged:
+<devices> failed on their destination within 10m0s; a CoreDevice reset is
+wanted now, and the machine drains once it is due`. A device that fails on
+its destination while the wedge is latched joins it. USB recovery and the
+5-minute retry of the wedge's members wait for a reset that is due and
+about to run, as above, since it prepares them again; in the gap after a
+reset that did not heal them, and once the drain is spent with a lease
+still in the way, both go on. The machine drains as soon as the reset is
+due (at once for a first reset, then after the gap and its doubling),
+whatever keeps it busy, with no 2 hours' wait first, since its Apple
+devices cannot be used anyway: a new lease of one is 409 `device <id>: this
+machine is draining for a CoreDevice reset: this machine's CoreDevice looks
+wedged (<devices>); its Apple devices take no new lease until the reset has
+run …`, and the reset still runs only once they are idle. That drain counts
+toward the same 2 hours: a wedge that ends and latches again before a reset
+has run drains only for what is left. A wake never makes a phone `failed`;
+its failure only counts. A device leaves the wedge, and its failure is
+forgotten, when it works again (a preparation or a read that makes it
+`ready`, a wake whose session works), fails for a reason a restart cannot
+fix (locked, not trusted, Developer Mode off), in a wake too, is no longer
+shared, is listed not ready for more than 30 s (10 minutes when that began
+during its USB recovery), or is listed as something other than an Apple
+device; once a reset has run, a device with no preparation record, and on a
+hub with no `engine.wda` team every device, leaves it too, since nothing
+tests it again. The wedge ends when fewer than the threshold of its devices
+remain (`this machine's CoreDevice no longer looks wedged: …`), and its
+drain ends with it: a device that still wants the reset then waits the
+usual 2 hours before the machine drains for it. Devices that still fail
+after a reset keep it latched, and so keep the want, its gap and the gap's
+doubling. While it is latched `coreDeviceReset.wedge` lists its devices,
+`devices` includes them, and `drainAt` is `dueAt` until the drain starts.
+
+**Attach failures.** A lease's attach, or `POST /v1/devices/{id}/attach`,
+that fails on an Apple device's destination counts toward the wedge as a
+preparation's failure does, and takes the device out of the pool until the
+reset, so a selector does not keep handing it out. The engine knows the
+device as an Apple device from memory: nothing on the attach path lists
+devices. An iPhone with a preparation record has the record made `failed`
+(`webdriveragent`) on its destination, as a preparation's failure would:
+its leases are refused as a failed iPhone's are (409 `DEVICE_IN_USE`,
+`heldBy` `preparation`, `device <id> is not ready (no lease holds it):
+<reason>`), and USB recovery and the 5-minute retry follow once it is idle.
+While a lease still holds it, the one whose attach failed say, another
+caller is refused as for any leased device (`leased by <holder>`, `heldBy`
+`lease`), and so is one of a marked device (below). A reservation that
+starts later holds nothing yet: the refusal gives the failure, whatever
+window is asked for. The iPhone keeps its last known address, so the lease
+that holds it can still forward ports to it. It stays `failed` when its
+record is made again during the lease, after it was listed not ready for a
+moment or the engine started again (its last answer, above). An attach of
+it that works, under the same lease say, makes that record `ready` again at
+once, whatever it had failed for (`prepare <id>: ready: an attach works
+again; it keeps the address <IPv4>`, or `…; its address is read once it is
+idle` when it has none): its USB recovery episode and its want of the reset
+end. A device that is not shared is no part of the pool: its failed attach
+counts nowhere and marks nothing. An Apple device with no record (an Apple
+TV) is marked: it wants the reset (with the per-device due time and drain
+above; it drains the machine once until it works again, however often it is
+marked; its messages say `<id>, whose attach failed on its destination`),
+is listed with `prep` `{"state": "failed", "step": "webdriveragent",
+"reason": "<xcodebuild's reason>", "since": "<when>"}` and unavailable, and
+a lease of it, by id or as a selector's candidate, is refused
+`DEVICE_ERROR` `device <id>: WebDriverAgent could not start on its
+destination at <when> (<reason>); it takes no lease until this machine's
+CoreDevice reset has run`, with `details.prep` and
+`details.coreDeviceReset`; a reservation whose start comes on it fails. The
+log says `prepare <id>: an attach failed on its destination; it takes no
+lease until this machine's CoreDevice reset has run or an attach of it
+works`. A further failed attach of it updates the reason and nothing else.
+A marked device listed not ready for more than 30 s (an Apple TV that is
+off) keeps its mark but wants no reset until it is listed ready, or fails,
+again. The mark ends when the reset has run (whether the restart worked or
+not), when an attach of it works or fails for a reason a restart cannot
+fix, when it is no longer shared, when a listing shows it as something
+other than an Apple device, or on a Retry: `POST /v1/devices/{id}/prepare`
+on a marked device clears its mark (`prepare <id>: its attach mark is
+cleared by <caller>; the next attach decides`) and answers it with no
+`prep`, leasable; it is refused as any Retry is while the device is in use
+or a reset runs. An iPhone whose record was dropped (it was listed not
+ready, or left USB, during its lease) is marked too; listed ready again, it
+gets a record that takes the mark over: `failed` as above while it is in
+use, else its preparation's result, whatever that is. An attach that fails
+for a reason a restart cannot fix (xcodebuild says the device is locked,
+not trusted or has Developer Mode off, as it starts WebDriverAgent or as it
+builds it) marks nothing and ends all that an earlier destination failure
+of the device left, since only a person can help: the noted failure, its
+mark, its want of the reset and its USB recovery. An iPhone whose record
+had failed on its destination stays `failed`, with that state as its reason
+(`<name> is locked`), and is prepared again every 5 minutes once it is
+idle; one that was `ready` stays so for its lease, and is read under a hold
+as that lease ends, however it ends, before it is leased again. A wake or a preparation that gives such a reason
+does the same, except that a wake changes no record. One that fails for any
+other reason (the caller's signing, WebDriverAgent not answering in time)
+marks nothing and leaves the failure, and so the wedge, as it was; a lease
+that ended during the attach, or an attach cancelled at any point, also
+while the driver starts, says nothing of the device unless it had failed on
+its destination. The attach itself still answers `DEVICE_ERROR` with
+xcodebuild's reason.
+
+**Network-only iPhones.** An iPhone usbmux lists on the network only,
+whose preparation failed on its destination, wants the reset as soon as
+its USB recovery finds it off USB, with no attempt counted; an attempt
+that finds it on USB again counts as usual and ends that want, unless its
+three attempts were already spent.
 
 Every listed iPhone with an episode or under the reset carries
 `prep.recovery`, and each refusal above carries the reset in
@@ -476,12 +656,15 @@ Every listed iPhone with an episode or under the reset carries
 `coreDeviceReset.state` is `wanted`, `draining` or `resetting`; `dueAt`
 is the earliest it may run, `drainAt` the earliest the machine drains,
 if something a drain can end is in the way then (while draining, when it
-began; absent once every iPhone it is for has drained the machine) and `drainEndsAt`, while draining, when the drain gives up;
+began; absent once every device it is for has drained the machine, or its
+2 hours are spent) and `drainEndsAt`, while draining, when the drain gives up;
 `blockedBy` names the Apple devices in use (leased, attached, booting,
 being torn down or another daemon's) that kept the last check from
-running it; `lastResetAt` and `lastResetError` describe the last reset. A healthy
+running it; `wedge`, while the machine's CoreDevice looks wedged, the
+devices that latched it or joined it; `lastResetAt` and `lastResetError` describe the last reset. A healthy
 iPhone carries `recovery` only while the machine drains or resets; an
-Apple TV, which has no `prep`, is listed unavailable then, and an Android
+Apple TV, which has no `prep` unless its attach failed, is listed
+unavailable then, and an Android
 phone never carries the reset. The log follows
 it with `prepare:` lines: `CoreDevice reset wanted for <iPhones>: 3 USB
 recovery attempts have not made it ready; …`, `CoreDevice reset waits for
@@ -491,7 +674,8 @@ this machine's Apple devices to be idle: <why>` (once per wait),
 CoreDeviceService`, `CoreDevice reset: devicectl answers again after <d>`
 or `CoreDevice reset failed after <d>: <why>; …`, `preparing <n> iPhones
 again after the CoreDevice reset`, and `CoreDevice reset no longer wanted:
-every iPhone that wanted it is ready or gone`.
+every device that wanted it is ready, gone, no longer shared or listed not
+ready, or had its attach mark cleared`.
 
 **Mock devices.** `MAESTRO_D_MOCK_DEVICE_PROPS` may give a mock an
 `address` (listed with `source` `mock`) and a fixed `prep`

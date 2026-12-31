@@ -1,17 +1,22 @@
 package wda
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/config"
+	"github.com/devicelab-dev/maestro-runner/pkg/simulator"
 )
 
 // Tests for PortFromUDID function
@@ -594,5 +599,84 @@ func TestRunnerBuildDir(t *testing.T) {
 	r.buildDir = "/cache/wda-builds/sim-ios27.1-iphone"
 	if r.BuildDir() != "/cache/wda-builds/sim-ios27.1-iphone" {
 		t.Errorf("BuildDir = %q", r.BuildDir())
+	}
+}
+
+// failedBuild is the error of a WebDriverAgent build for udid whose
+// xcodebuild prints log and fails.
+func failedBuild(t *testing.T, udid, log string) error {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("MAESTRO_RUNNER_HOME", root)
+	config.ResetHome()
+	t.Cleanup(config.ResetHome)
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"build.txt":  log,
+		"xcrun":      "#!/bin/sh\nexit 1\n",
+		"xcodebuild": "#!/bin/sh\nif [ \"$1\" = -version ]; then echo 'Xcode 27.2'; exit 0; fi\ncat '" + filepath.Join(bin, "build.txt") + "'\nexit 70\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	r := NewRunner(udid, "FIXTURETEAM", "example.fixture.wda")
+	r.listSimulators = func() ([]simulator.SimulatorDevice, error) { return nil, nil }
+	r.lookupTV = notTV
+	err := r.Build(context.Background())
+	if err == nil || !strings.HasPrefix(err.Error(), "build failed:\n") {
+		t.Fatalf("error %v", err)
+	}
+	return err
+}
+
+// A build that finds no destination carries xcodebuild's reasons for the
+// device, as a start does, also when they are above the log's quoted end; no
+// other device's, and none when the build failed for another reason.
+func TestBuild_CarriesIneligibleReasons(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Apple builds require macOS")
+	}
+	t.Setenv("MAESTRO_TV_REMOTE_CONFIG", "")
+	const reason = "Ineligible destination: Other iPhone is locked. Unlock it to continue.\n"
+	for _, tc := range []struct {
+		name, udid, log string
+		reasons         int
+	}{
+		{"locked", "00008110-000A1B2C3D4E5F60", otherPhoneLog, 1},
+		{"locked, far above", "00008110-000A1B2C3D4E5F60", otherPhoneLog + strings.Repeat("noise\n", 40), 1},
+		{"lost", "00008120-0011223344556677", otherPhoneLog, 0},
+		{"signing", "00008110-000A1B2C3D4E5F60", "Signing for \"WebDriverAgentRunner\" requires a development team.\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := failedBuild(t, tc.udid, tc.log)
+			if n := strings.Count(err.Error(), "Ineligible destination: "); n != tc.reasons || n == 1 && !strings.Contains(err.Error(), "\n"+reason) {
+				t.Fatalf("%d reasons in:\n%v", n, err)
+			}
+		})
+	}
+}
+
+// A build that finds no destination carries xcodebuild's error line, once,
+// also when the destinations listed after it fill the log's quoted end.
+func TestBuild_CarriesXcodebuildsError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Apple builds require macOS")
+	}
+	t.Setenv("MAESTRO_TV_REMOTE_CONFIG", "")
+	const line = "xcodebuild: error: Unable to find a destination matching the provided destination specifier:"
+	for _, simulators := range []int{0, 5, 25} {
+		t.Run(strconv.Itoa(simulators), func(t *testing.T) {
+			log := "Resolve Package Graph\n" + line + "\n\t\t{ id:00008120-0011223344556677 }\n\n\tAvailable destinations for the \"WebDriverAgentRunner\" scheme:\n" +
+				strings.Repeat("\t\t{ platform:iOS Simulator, arch:arm64, id:SIM, OS:27.0, name:iPhone }\n", simulators)
+			err := failedBuild(t, "00008120-0011223344556677", log)
+			if n := strings.Count(err.Error(), line); n != 1 {
+				t.Fatalf("the error line is there %d times in:\n%v", n, err)
+			}
+		})
 	}
 }

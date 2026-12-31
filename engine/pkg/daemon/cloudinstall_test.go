@@ -183,7 +183,7 @@ func TestCloudInstall_SlowUploadHoldsTheIdleClock(t *testing.T) {
 		t.Fatalf("install with an upload longer than the idle release: %v", err)
 	}
 	answered := time.Now()
-	waitUntil(t, 4*time.Second, "the idle release after the install", func() bool { return e.s.remote(dev.ID) == nil })
+	waitUntil(t, 4*time.Second, "the idle release after the install", func() bool { return e.forgotten(dev.ID) })
 	if since := time.Since(answered); since < 500*time.Millisecond {
 		t.Fatalf("released %s after the install answered", since)
 	}

@@ -254,8 +254,10 @@ export interface DeviceRecovery {
  * A machine's restart of CoreDeviceService: `wanted` (it waits for the
  * machine's Apple devices to be idle), `draining` (new leases of them are
  * refused until it runs, or until `drainEndsAt`) or `resetting`, for the
- * iPhones in `devices`; `blockedBy` are the Apple devices in use that kept
- * it from running at the last check.
+ * Apple devices in `devices`; `blockedBy` are the Apple devices in use that
+ * kept it from running at the last check; `wedge`, while the machine's
+ * CoreDevice looks wedged, the Apple devices that failed on their
+ * destination together.
  */
 export interface CoreDeviceReset {
   state: string
@@ -265,6 +267,7 @@ export interface CoreDeviceReset {
   drainAt?: string
   drainEndsAt?: string
   blockedBy?: string[]
+  wedge?: string[]
   lastResetAt?: string
   lastResetError?: string
 }
@@ -631,6 +634,7 @@ const asCoreDeviceReset = asObject<CoreDeviceReset>({
   drainAt: asOptional(asString),
   drainEndsAt: asOptional(asString),
   blockedBy: asOptional(asArray(asString)),
+  wedge: asOptional(asArray(asString)),
   lastResetAt: asOptional(asString),
   lastResetError: asOptional(asString),
 })
@@ -964,6 +968,12 @@ export const asEngineDevices = asObject({
 export const asEngineLeases = asObject({
   leases: asOptional(asArray(asEngineLease), () => []),
 })
+
+/**
+ * `POST /api/v2/test-devices/devices/:id/prepare`: the device as it starts to
+ * prepare, or with no `prep` when only its failed attach was forgotten.
+ */
+export const asDevicePrepareAnswer = asObject({ device: asEngineDevice })
 
 /** `POST /api/v2/test-devices/leases`. */
 export const asEngineLeaseAnswer = asObject({ lease: asEngineLease })

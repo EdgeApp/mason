@@ -242,7 +242,16 @@ func (r *Runner) Build(ctx context.Context) error {
 	cmd.Stderr = logFile
 
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("build failed:\n%s\n\nFull log: %s", tailLog(logPath, 20), logPath)
+		// With xcodebuild's error line, which the list of destinations after
+		// it can push far above the log's end, and its reasons for the
+		// device's ineligible entries, as Start's error has: they say a
+		// phone CoreDevice lost, and a locked one, from any other failure.
+		log, _ := os.ReadFile(logPath)
+		quote := tailLog(logPath, 20)
+		if line := xcodebuildError(string(log)); !strings.Contains(quote, line) {
+			quote = line + "\n" + quote
+		}
+		return fmt.Errorf("build failed:\n%s\n\nFull log: %s", withIneligible(quote, string(log), r.deviceUDID), logPath)
 	}
 
 	if _, err := r.findXctestrun(); err != nil {
@@ -1239,7 +1248,7 @@ func (r *Runner) checkLog(log, logPath string) error {
 	// are deterministic configuration failures: surface the actual error
 	// line, with xcodebuild's reasons for the phone's ineligible entries, and
 	// skip the retry loop (#118).
-	if line := firstLineContaining(log, "xcodebuild: error:"); line != "" {
+	if line := xcodebuildError(log); line != "" {
 		return &permanentStartupError{fmt.Errorf("%s\n\nFull log: %s", withIneligible(line, log, r.deviceUDID), logPath)}
 	}
 	if strings.Contains(log, "Testing failed:") {
@@ -1256,6 +1265,12 @@ type permanentStartupError struct{ err error }
 
 func (e *permanentStartupError) Error() string { return e.err.Error() }
 func (e *permanentStartupError) Unwrap() error { return e.err }
+
+// xcodebuildError is the log's first line with an error of xcodebuild's own
+// (a bad -destination, a missing runtime), "" when it has none.
+func xcodebuildError(log string) string {
+	return firstLineContaining(log, "xcodebuild: error:")
+}
 
 // firstLineContaining returns the first log line containing substr,
 // trimmed, or "" when absent.

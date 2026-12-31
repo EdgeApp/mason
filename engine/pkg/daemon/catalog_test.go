@@ -210,6 +210,10 @@ func startMgmtServer(t *testing.T, host *fakeHost) *mgmtEnv {
 	}
 	hs := httptest.NewServer(s.Handler())
 	t.Cleanup(hs.Close)
+	// Runs before the reports dir is removed: a device still attached writes
+	// its report in the background until it detaches. Not Shutdown, which
+	// would run simctl or adb for a device the fake host booted.
+	t.Cleanup(s.detachAll)
 	return &mgmtEnv{t: t, host: host, s: s, c: NewHTTPClient(hs.URL, "", nil)}
 }
 

@@ -606,11 +606,11 @@ func TestWake_SelectorLeaseWaitsForTheTicksWake(t *testing.T) {
 func TestWake_TeardownHoldNoRecordOrDropped(t *testing.T) {
 	env := newWakeEnv(t, 1, true)
 	p := env.s.prep
-	if p.teardownHold("NOT-PREPARED", nil) != nil {
+	if p.teardownHold("NOT-PREPARED", nil, true) != nil {
 		t.Fatal("a device with no record got a teardown read")
 	}
 	env.clock.advance(31 * time.Minute)
-	read := p.teardownHold("IPHONE-1", nil)
+	read := p.teardownHold("IPHONE-1", nil, true)
 	if read == nil || p.hold("IPHONE-1") == nil {
 		t.Fatal("no held read for a due address")
 	}

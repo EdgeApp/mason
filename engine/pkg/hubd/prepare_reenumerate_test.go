@@ -508,6 +508,9 @@ func TestUSBRecovery_KeptCaptureSkipped(t *testing.T) {
 	env, f := newUSBEnv(t)
 	logged := captureLog(t)
 	addIPhone(env, f, "IPHONE-2", 8)
+	// Two failing phones of five Apple devices do not wedge the machine
+	// (prepare_wedge.go): this is the per-phone USB path.
+	spareAppleTVs(env, 3)
 	var asked atomic.Int32
 	env.s.deps.KeptCapture = func(udid string) bool {
 		asked.Add(1)
@@ -555,6 +558,9 @@ func TestUSBRecovery_NotOnUSB(t *testing.T) {
 			env, f := newUSBEnv(t)
 			logged := captureLog(t)
 			addIPhone(env, f, "IPHONE-2", 8)
+			// Two failing phones of five Apple devices do not wedge the machine
+			// (prepare_wedge.go): this is the per-phone USB path.
+			spareAppleTVs(env, 3)
 			f.set("IPHONE-1", func(p *usbPhone) { p.conn = conn })
 			env.failOn("IPHONE-1", 2)
 			env.clock.advance(time.Second)
@@ -1223,8 +1229,9 @@ func TestUSBRecovery_RestartLeavesARunningRecord(t *testing.T) {
 }
 
 // A reappearance during the hold on a phone that is not idle when the hold
-// ends takes the form appear gives a phone in use; the phone is read once
-// it is idle and leasable from the pool.
+// ends takes the form appear gives a phone in use: failed, as its last
+// answer was. The phone is prepared once it is idle and leasable from the
+// pool then.
 func TestUSBRecovery_InUseWhenTheHoldEnds(t *testing.T) {
 	t.Run("attached by another daemon during the restart", func(t *testing.T) {
 		env, f := newUSBEnv(t)
@@ -1245,7 +1252,7 @@ func TestUSBRecovery_InUseWhenTheHoldEnds(t *testing.T) {
 		env.settled()
 		waitFor(t, func() bool { return !env.s.prep.usbHeld("IPHONE-1") })
 		rec, _ := env.recOf("IPHONE-1")
-		if rec.state != daemon.PrepReady || rec.retryAt.IsZero() || rec.address != nil || rec.running {
+		if rec.state != daemon.PrepFailed || !rec.retryAt.Equal(env.clock.now()) || rec.address != nil || rec.running {
 			t.Fatalf("after the hold %+v", rec)
 		}
 		ownedByOther(t, "IPHONE-1", false)
@@ -1280,7 +1287,7 @@ func TestUSBRecovery_InUseWhenTheHoldEnds(t *testing.T) {
 		env.settled()
 		waitFor(t, func() bool { return !env.s.prep.usbHeld("IPHONE-1") })
 		rec, _ := env.recOf("IPHONE-1")
-		if rec.state != daemon.PrepReady || rec.retryAt.IsZero() || rec.address != nil || rec.running {
+		if rec.state != daemon.PrepFailed || !rec.retryAt.Equal(env.clock.now()) || rec.address != nil || rec.running {
 			t.Fatalf("after the hold %+v", rec)
 		}
 		ownedByOther(t, "IPHONE-1", false)
@@ -1350,7 +1357,7 @@ func TestUSBRecovery_InUseRestartSaysWhatComesNext(t *testing.T) {
 					t.Fatalf("record %+v, log:\n%s", rec, log)
 				}
 			default:
-				if rec.state != daemon.PrepReady || !strings.Contains(log, idle) || strings.Contains(log, retried) {
+				if rec.state != daemon.PrepFailed || !strings.Contains(log, idle) || strings.Contains(log, retried) {
 					t.Fatalf("record %+v, log:\n%s", rec, log)
 				}
 			}
@@ -1585,6 +1592,9 @@ func TestUSBRecovery_HelperErrors(t *testing.T) {
 func TestUSBRecovery_OneAtATime(t *testing.T) {
 	env, f := newUSBEnv(t)
 	addIPhone(env, f, "IPHONE-2", 8)
+	// Two failing phones of five Apple devices do not wedge the machine
+	// (prepare_wedge.go): this is the per-phone USB path.
+	spareAppleTVs(env, 3)
 	env.failOn("IPHONE-1", 2)
 	env.failOn("IPHONE-2", 2)
 	entered, release := blockHelp(f)
