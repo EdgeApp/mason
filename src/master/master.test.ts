@@ -4769,9 +4769,13 @@ describe('The master’s NoMac SSH key', function () {
       ...args: Parameters<typeof real>
     ): ReturnType<typeof real> => {
       calls++
-      return calls === 1
-        ? (unparsable as ReturnType<typeof real>)
-        : real(...args)
+      if (calls === 1) return unparsable as ReturnType<typeof real>
+      // About one real key in 200 is unparsable too, and would add a call.
+      for (;;) {
+        const pair = real(...args)
+        if (parses({ privateKey: pair.private, publicKey: pair.public }))
+          return pair
+      }
     }) as typeof real
     const made = nomacKey(database, (line) => logs.push(line))
     assert.equal(calls, 2)
