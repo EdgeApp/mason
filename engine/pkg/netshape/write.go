@@ -201,7 +201,7 @@ func writeConfigFile(path string, data []byte) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(tmp.Name(), path)
+	return fsage.ReplaceFile(tmp.Name(), path)
 }
 
 // AbsoluteConfigPath makes a config path independent of the caller's working

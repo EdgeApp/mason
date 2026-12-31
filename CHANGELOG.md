@@ -53,6 +53,7 @@
 - fixed: A lease comes with a clean device. What an earlier lease left attached is detached first, so the first command no longer fails with `DEVICE_IN_USE` (EdgeApp/mason#95).
 - fixed: Starting a browser no longer hangs for good when Mason's Chromium fails its check and then stalls in the second one. Both checks now have the launch's time limit, and the log says why a check failed.
 - fixed: An engine or hub no longer misses a change to `config.json` saved within milliseconds of the one before it, at the same length. It kept the earlier one until the file changed again.
+- fixed: On Windows, an edit of a hub's device list is saved when another program, such as a virus scanner, holds `config.json` open for a moment: the hub waits up to 2 seconds for the file. The edit used to fail with `Access is denied`.
 
 ## 2.17.0 (2026-12-30)
 
