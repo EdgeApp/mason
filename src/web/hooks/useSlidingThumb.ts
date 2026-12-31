@@ -143,8 +143,10 @@ export function useSlidingThumb<T extends HTMLElement>(): RefObject<T | null> {
     const options = new Set(track.current.querySelectorAll<HTMLElement>(OPTION))
     for (const option of watched.current)
       if (!options.has(option)) observer.unobserve(option)
+    // Its padding too: that eases on its own when the text size changes.
     for (const option of options)
-      if (!watched.current.has(option)) observer.observe(option)
+      if (!watched.current.has(option))
+        observer.observe(option, { box: 'border-box' })
     watched.current = options
   }, [])
 

@@ -390,6 +390,25 @@ describe('Slider pills', () => {
   })
 })
 
+describe('A slider track whose options’ padding eases', () => {
+  it('U8 watches each option’s border box, so padding easing alone to a new text size is followed to its end', () => {
+    const watched = new Map<Element, string | undefined>()
+    Object.assign(globalThis, {
+      ResizeObserver: class {
+        observe(target: Element, options?: ResizeObserverOptions): void {
+          watched.set(target, options?.box)
+        }
+        unobserve(): void {}
+        disconnect(): void {}
+      },
+    })
+    render(<Pills changes={[]} />)
+    const pills = [...track().children]
+    assert(pills.length > 1)
+    for (const pill of pills) assert.equal(watched.get(pill), 'border-box')
+  })
+})
+
 describe('A slider track that scrolls sideways', () => {
   const restore: Array<() => void> = []
   afterEach(() => {

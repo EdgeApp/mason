@@ -17,6 +17,8 @@
 .m-approw__platforms:not(:empty) { padding-top: calc(var(--m-space-2) + 2px); }
 /* A name wider than its line breaks in its chip: a phone at large text. */
 .m-approw__platforms > .m-chip { white-space: normal; overflow-wrap: anywhere; }
+/* The narrowest phone at double text: the glyph goes above, so a platform's name keeps its line. */
+@container main (max-width: 11.99rem) { .m-approw { grid-template-columns: minmax(0, 1fr); } }
 .m-queue__entry { flex-direction: column; align-items: stretch; gap: var(--m-space-3); }
 /* The progress bar, with the gap above it: none where a row has no bar. */
 .m-queue__entry > .m-resize { margin-top: calc(-1 * var(--m-space-3)); }

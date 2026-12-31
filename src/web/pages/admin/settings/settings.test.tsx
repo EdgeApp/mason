@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
-import { until } from '../../../test/render.js'
+import { until, where } from '../../../test/render.js'
 import {
   apiKey,
   card,
@@ -797,6 +797,41 @@ describe('Settings → Apple ID', () => {
       current(),
       document.querySelector('.m-sections__index a')!.getAttribute('href'),
     )
+  })
+
+  it('U9 the section index marks the section a link lands on, and none when Back keeps the browser’s place', async () => {
+    const current = (): string | null | undefined =>
+      document
+        .querySelector('.m-sections__index [aria-current]')
+        ?.getAttribute('href')
+    const go = async (to: string | number, title: string): Promise<void> => {
+      await act(async () => void where.navigate(to as string))
+      await screen.findByRole('heading', { level: 1, name: title })
+    }
+    openSettings({}, 'admin', '/settings#github')
+    await screen.findByRole('heading', { level: 1, name: 'Settings' })
+    assert.equal(current(), '#github')
+    await go('/groups', 'Groups')
+    // The page the app opened on is no longer opening.
+    await go(-1, 'Settings')
+    assert.equal(current(), undefined)
+    await go('/groups', 'Groups')
+    await go('/settings#nodeTypes', 'Settings')
+    assert.equal(current(), '#nodeTypes')
+    await go('/groups', 'Groups')
+    await go(-1, 'Settings')
+    assert.equal(current(), undefined)
+    fireEvent.click(
+      within(
+        screen.getByRole('navigation', { name: 'Settings sections' }),
+      ).getByRole('link', { name: 'Cluster' }),
+    )
+    assert.equal(current(), '#cluster')
+    // Back to one that names none starts at the first, as before.
+    await go('/settings', 'Settings')
+    await go('/groups', 'Groups')
+    await go(-1, 'Settings')
+    assert.equal(current(), '#apple-session')
   })
 
   it('shows a skeleton while the Apple ID loads', async () => {
