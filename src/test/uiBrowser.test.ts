@@ -483,15 +483,26 @@ const recordingOf = (name: string): string => {
 /** That recording, copied to the artifacts as `file`. */
 export const keepRecording = (name: string, file: string): void =>
   copyFileSync(recordingOf(name), path.join(artifacts!, file))
-/** The recordings `names` of one page, one after another, as `file` in the artifacts. */
-export const joinRecordings = (names: string[], file: string): void => {
+/** The recordings `names`, one after another, as `file` in the artifacts; of pages of several sizes, each in the middle of `frame`. */
+export const joinRecordings = (
+  names: string[],
+  file: string,
+  frame?: { w: number; h: number },
+): void => {
+  const size = frame == null ? '' : `${frame.w}:${frame.h}`
+  const inputs = names.map((_, n) => `[v${n}]`).join('')
+  const framed = names.map(
+    (_, n) =>
+      `[${n}:v]scale=${size}:force_original_aspect_ratio=decrease,pad=${size}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v${n}]`,
+  )
+  const concat = `concat=n=${names.length}:v=1:a=0`
   execFileSync('ffmpeg', [
     '-y',
     '-loglevel',
     'error',
     ...names.flatMap((name) => ['-i', recordingOf(name)]),
     '-filter_complex',
-    `concat=n=${names.length}:v=1:a=0`,
+    frame == null ? concat : `${framed.join(';')};${inputs}${concat}`,
     '-pix_fmt',
     'yuv420p',
     path.join(artifacts!, file),

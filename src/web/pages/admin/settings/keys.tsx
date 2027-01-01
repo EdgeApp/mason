@@ -42,6 +42,7 @@ import { Sheet } from '../../../ui/Sheet.js'
 import { SkeletonText } from '../../../ui/Skeleton.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
+import { ToggleInput } from '../../../ui/ToggleInput.js'
 import { day, Failure, Read, SettingsCard, useActions } from './parts.js'
 
 /** A role's name with a capital. */
@@ -259,26 +260,16 @@ function CreateKeySheet({
             label: roleWord(entry),
           }))}
         />
-        <div className="m-field">
-          <label className="m-toggle">
-            <input
-              type="checkbox"
-              role="switch"
-              checked={limit}
-              onChange={(event) => {
-                setLimit(event.currentTarget.checked)
-                setPicked(undefined)
-                setPickError(undefined)
-              }}
-              aria-describedby={`${id}-limit-help`}
-            />
-            <span>Limit permissions</span>
-          </label>
-          <p className="m-field__help" id={`${id}-limit-help`}>
-            Give the key only some of the role’s permissions. Off, it may do
-            everything the role may.
-          </p>
-        </div>
+        <ToggleInput
+          label="Limit permissions"
+          checked={limit}
+          onChange={(on) => {
+            setLimit(on)
+            setPicked(undefined)
+            setPickError(undefined)
+          }}
+          help="Give the key only some of the role’s permissions. Off, it may do everything the role may."
+        />
         {limit && (
           <PermissionPicker
             read={offer}

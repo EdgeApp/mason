@@ -1509,3 +1509,77 @@ describe('The load graph', () => {
     )
   })
 })
+
+describe('The Topology page’s styles', () => {
+  const page = parseRules(
+    readFileSync(
+      path.join(repo, 'src', 'web', 'theme', 'topology.css'),
+      'utf8',
+    ),
+  )
+  /** What a rule of that selector says of a property, in any of the page's rules of that condition. */
+  const says = (selector: string, property: string): string | undefined =>
+    page
+      .filter((rule) => rule.media === '' && rule.selectors.includes(selector))
+      .map((rule) => rule.declarations.get(property))
+      .filter((found) => found != null)
+      .at(-1)
+
+  it('U11 lets no thumb pass its end, where the shared ones do', () => {
+    for (const thumb of [
+      '.m-topology .m-seg[data-thumb]::before',
+      '.m-topology .m-toggle input',
+      '.m-topology .m-toggle input::after',
+    ]) {
+      assert.equal(
+        says(thumb, 'transition-timing-function'),
+        'var(--m-ease-stiff)',
+        thumb,
+      )
+      assert.equal(says(thumb, 'transition-duration'), 'var(--m-dur-fast)')
+    }
+    assert.match(
+      value('.m-toggle input::after', 'transition') ?? '',
+      /--m-ease-snappy/,
+    )
+    for (const rule of page)
+      for (const [property, said] of rule.declarations)
+        assert(!said.includes('--m-ease-snappy'), `${property}: ${said}`)
+  })
+
+  it('U11 keeps every fade’s time under Reduce Motion, where the longer ones are none', () => {
+    const LONGER = /var\(--m-dur-(base|slow)\)/
+    for (const rule of page)
+      for (const [property, said] of rule.declarations) {
+        if (!/^(transition|animation)/.test(property)) continue
+        for (const part of said.split(/,(?![^(]*\))/))
+          if (/opacity|filter|color|background|stroke|fade/.test(part))
+            assert(
+              !LONGER.test(part),
+              `${rule.selectors.join(', ')}: ${part.trim()}`,
+            )
+      }
+    // The one move that takes longer has a time of its own there.
+    assert.match(says('.m-topology__line', 'transition') ?? '', LONGER)
+    assert.equal(
+      page
+        .filter(
+          (rule) =>
+            rule.media === REDUCED &&
+            rule.selectors.includes('.m-topology__line'),
+        )
+        .at(-1)
+        ?.declarations.get('transition-duration'),
+      'var(--m-dur-fast)',
+    )
+  })
+
+  it('U11 gives the filters their width, and what floats beside them the same', () => {
+    const fill = '.m-fill:has(> .m-topology)'
+    assert.equal(says(fill, '--m-filters-width'), '17rem')
+    assert.match(
+      says('.m-topology > .m-sidepane--left', 'width') ?? '',
+      /--m-filters-width/,
+    )
+  })
+})
