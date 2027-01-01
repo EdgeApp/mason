@@ -1175,6 +1175,9 @@ describe('Artifacts and publication', function () {
     assert.equal(failing.status, 202, await failing.clone().text())
     const flakyKey = keyOf(`${mac.id}-flaky`, flaky, 'dmg')
     assert.notEqual(await host.host!.objects.head(flakyKey), undefined)
+    // The host's own delivery may still be under way, refused while the row was
+    // corrupt: the first call waits for that one, the second delivers.
+    await host.host!.outbox.flush(host.host!.options.link())
     await host.host!.outbox.flush(host.host!.options.link())
     await c.until(
       () =>
