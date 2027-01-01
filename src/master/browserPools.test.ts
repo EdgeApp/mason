@@ -680,6 +680,11 @@ describe('Browser pools: bounded reads', function () {
       5000,
       'the stream again',
     )
+    // Gone when the life check is the first to look: it closes then too.
+    r.clock.advance(READY_REFRESH_MS)
+    r.stub.ready = []
+    r.clock.advance(LIFE_TICK_MS - READY_REFRESH_MS)
+    await until(() => closed() === 2, 5000, 'the stream’s second close')
   })
 
   it('a master started with a browser pool stored opens the stream at attach, with no save, and makes one refresh', async () => {

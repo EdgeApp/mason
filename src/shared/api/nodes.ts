@@ -13,6 +13,7 @@ import {
   asString,
   asUnknown,
   type Cleaner,
+  asValue,
 } from 'cleaners'
 import { asNodeView, NODES_PATH, type NodeView } from './admin.js'
 import { asRecord } from './runs.js'
@@ -149,11 +150,16 @@ export interface CloudMachine {
   certificate?: string
 }
 
+/** What a pool machine was made for. */
+export type PoolMachineRole = 'builds' | 'browsers'
+
 /** A pool machine. */
 export interface PoolMachine {
   id: number
   /** `creating`, `pairing`, `ready`, `retiring`, `snapshotting`, `destroyed`. */
   state: string
+  /** What it was made for, and does until it retires, whatever its pool is saved as since; absent from an older master. */
+  madeFor?: PoolMachineRole
   address?: string
   /** The provider's name for it: a VM host pool's VM, for Screen Sharing. */
   name?: string
@@ -387,6 +393,7 @@ export const asCloudMachines = asArray(asCloudMachine)
 export const asPoolMachine = asObject<PoolMachine>({
   id: asNumber,
   state: asString,
+  madeFor: asOptional(asValue('builds', 'browsers')),
   address: asOptional(asString),
   name: asOptional(asString),
   publicAddress: asOptional(asString),

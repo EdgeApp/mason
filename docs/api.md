@@ -1772,7 +1772,7 @@ Pools live in the `cloud` settings area beside the monthly budget.
 
 | Method and path                    | What it does                                                                                                      | Permission        |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------- |
-| `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `address`, `name`, `created`, `publicAddress`, and a browser pool machine's `browsers`), its live test machines (`testMachines`, a count), and a browser pool's `browsers` and `browserProbe`. | `settings.read`   |
+| `GET /api/v2/cloud/pools`          | The pools, each with its machines (`id`, `state`, `madeFor`, `builds` or `browsers`, `address`, `name`, `created`, `publicAddress`, and a browser machine's `browsers`), its live test machines (`testMachines`, a count), and a browser pool's `browsers` and `browserProbe`. | `settings.read`   |
 | `GET /api/v2/cloud/budget`         | `CloudBudget`: the one monthly budget, its warning, this month's spend and its shares (`pools`, `testMachines`, `testStorage`, `deviceFarm`, and `pending` while a create's reservation is held), and what each cloud account was charged, by type (`byAccount`, section 20). | `settings.read`   |
 | `POST /api/v2/cloud/pools`         | Adds a pool. 201, with a browser pool's `warnings` (below).                                                       | `settings.change` |
 | `PUT /api/v2/cloud/pools/:name`    | Replaces a pool; it keeps its name. Answers a browser pool's `warnings` too.                                      | `settings.change` |
@@ -1790,7 +1790,7 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | `maxNodes`                | the most machines at once, its own and its test machines together: any whole number of at least 1 (default 1); NoMac 1 to the account's `mostMacs`, or to the pool's own stored number when that is higher, and without a maximum while `mostMacs` is absent; a macOS image on a Mac 1–2 |
 | `slots`                   | 1–64 (default 1)                                                      |
 | `ttlMinutes`              | idle minutes before a builder machine goes, 1–1440 (default 60)       |
-| `maxHoursPerNode`         | the hours a builder machine lives, 1–720 (default 24); NoMac 1–8 (default 8), and NoMac ends a Mac that has cost a tenth more than these hours do at its price, or 5 dollars while it has given none |
+| `maxHoursPerNode`         | the hours a builder machine lives, 1–720 (default 24); NoMac 1–8 (default 8), and NoMac ends a Mac that has cost a tenth more than these hours do at its price, or 5 dollars while it has given none. A save applies at once to idle build machines, and to browser and NoMac machines made after it |
 | `testerIdleMinutes`       | a `tester` pool's only: a test machine idle this many minutes is destroyed ([When a machine is idle](#when-a-machine-is-idle)), 10–1440 (default 30) |
 | `testerMaxHours`          | a `tester` pool's only: a test machine up this many hours is destroyed, even in use, 1–720 (default 8) |
 | `testerCpuPercent`        | a `tester` pool's only: idle is an average CPU below this percent of the machine, 0.1–100 with at most one decimal (default 0.5) |
@@ -1803,7 +1803,9 @@ Pools live in the `cloud` settings area beside the monthly budget.
 refuses them, and taking the label off drops them. One left out keeps its
 stored value, else takes the default, so a tester pool stored without them has
 the defaults. macOS machines have no monitor, so a macOS pool takes
-`testerMaxHours` alone. A change applies to the machines already running.
+`testerMaxHours` alone. A change of `ttlMinutes` or of a `tester…` field
+applies to the machines already running; one of `maxHoursPerNode`, to idle
+build machines outside NoMac only.
 
 Numbers may be sent as strings and `labels` as a comma-separated string, as
 the dashboard's form sends them. `POST` and `PUT` answer the pool; `DELETE`
@@ -1953,19 +1955,37 @@ budget, Tart and Proxmox machines are free.
   `Pool <name>: browsers.<key> is not a browser set; the sets are generic, gpu, videoDecode, hevc`.
   A pool sent with every count at 0 stores no `browsers` and is a build
   pool.
-- A pool whose machines are live cannot change between a build pool and a
-  browser pool, and a removed pool's name cannot come back with the other
-  role while its machines live: 400
-  `Pool <name>: it has <n> live machines; wait for them to retire before changing whether it offers browsers`.
+- A pool can change between a build pool and a browser pool, and a removed
+  pool's name can come back as either, while its machines live: see
+  "A change while machines live" below.
 - Its machines pair with 0 slots, so the scheduler places no stage on them.
   A Linux machine's first boot also installs the libraries Chrome needs,
-  with apt or dnf. Each machine's node takes its browser counts from the
-  pool, and a save of the pool pushes them again to every ready machine.
+  with apt or dnf. Each browser machine's node takes its browser counts
+  from the pool, and a save of the pool pushes them again to every ready
+  one; once the pool offers no browsers, its browser machines keep the last
+  counts until they retire.
   Such a node's `GET /api/v2/nodes/:fingerprint/browsers` answers
   `pool: "<pool>"`, and its `PUT` is 409
   `<node> takes its browsers from the <pool> pool; change the pool`. A
   machine whose pool is removed offers no browser and retires once it
   holds no lease.
+
+**A change while machines live.** Every save of a pool works while its
+machines live, and ends or moves no stage, lease or test machine, except that
+the `tester…` fields apply to running test machines too. A machine
+keeps what it was made with until it retires: whether it runs builds or
+offers browsers (`madeFor` in the listing), its type, labels and `slots`,
+its size, image and region, and, for a browser machine or a NoMac one, its
+hours. Each machine made after the save gets the pool's new setting.
+`maxNodes` counts old and new machines together. When a stage, a setup or a
+waiting browser lease finds the pool at that limit, an idle machine whose
+role, type, labels, image, size or architecture is no longer the pool's retires
+early to make room, and a machine in use never does. At a NoMac account's own
+limit only such a Mac of the same pool on that account does, not one of
+another pool. Until it is gone it
+keeps its place, no snapshot is made of it, and what waits says `Waiting for
+a <pool> machine of its earlier setting to retire`. An account cannot be
+removed while a live machine is on it, also when no pool uses it any more.
 
 **What its machines offer.** Each machine's engine probes its browser as
 any node's does (section 18, Browsers). The pool keeps the last finished
@@ -1998,7 +2018,7 @@ with `browsers: { offered, leased }`, each set's count as the mesh lists
 the machine's engine: the browsers it offers now, and those held by a
 lease or by a reservation whose window has not begun. The listing reads
 them from the master's view of the mesh, which it keeps while a browser
-pool exists, and makes no read of its own.
+pool or a ready browser machine exists, and makes no read of its own.
 
 **Busy, drain and retire.** A machine with a browser under a lease, or
 under a reservation whose window has not begun, is busy and does not
@@ -2013,9 +2033,9 @@ machine <id> cancelled: a lease landed while it drained`); a push not
 applied puts the retire off to the next pass. A machine with no link to
 the master has no lease to wait for and retires at once.
 
-**End of life.** A machine's life ends `maxHoursPerNode` after it was
-ready; a NoMac machine's ends with its session, `maxHoursPerNode` after it
-was made. With under 10 minutes left it offers no new browser. Every
+**End of life.** A machine's life ends after the `maxHoursPerNode` its pool
+had when it was made, counted from when it was ready; a NoMac machine's ends
+with its session, that long after it was made. With under 10 minutes left it offers no new browser. Every
 lease and reservation on it ends before then: its node's
 `leaseMaxSeconds` is its remaining life less 8 minutes (60 s at least),
 pushed again as it shrinks, and a reservation may start at most a minute
@@ -5415,8 +5435,9 @@ leased like any device, by id or by `select.features` (Test devices,
 above).
 
 **A browser pool machine.** The node of a browser pool's machine
-(section 9, A browser pool) takes its counts from its pool, not from its
-own settings. Its view answers `pool` with the pool's name and the pool's
+(section 9, A browser pool) takes its counts from its pool, or keeps the
+last ones once the pool offers no browsers, and never takes its own
+settings. Its view answers `pool` with the pool's name and the pool's
 counts in `sets`, and its `PUT` is 409 `<node> takes its browsers from the
 <pool> pool; change the pool`. Re-check works as on any node. The node's
 own settings are kept, and apply again if it stops being a pool machine.
@@ -5497,7 +5518,7 @@ paid machine.
 
 | Status | Code               | When                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | ------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 503    | `BUSY`             | `waitSec` passed with no grant. The message is what it last waited on: `Waiting for a <pool> machine to start`, `The <pool> pool is at its <n>-machine limit`, `The <pool> pool waits: NoMac runs at most <n> Macs at once for its account`, the spent budget's sentence (section 12, Cloud budget), or another reason the pool cannot start a machine; `details` has `pool`, `set` and `waitedSec`. A lease whose last try's outcome stayed unknown answers `The lease's outcome at hub <hub> is unknown`, with `details.hub`.                   |
+| 503    | `BUSY`             | `waitSec` passed with no grant. The message is what it last waited on: `Waiting for a <pool> machine to start`, `The <pool> pool is at its <n>-machine limit`, `The <pool> pool waits: NoMac runs at most <n> Macs at once for its account`, `Waiting for a <pool> machine of its earlier setting to retire`, the spent budget's sentence (section 12, Cloud budget), or another reason the pool cannot start a machine; `details` has `pool`, `set` and `waitedSec`. A lease whose last try's outcome stayed unknown answers `The lease's outcome at hub <hub> is unknown`, with `details.hub`.                   |
 | 503    | `BUSY`             | `Too many browser leases are waiting (<n>); try again later`: 20 of the caller's leases, or 200 in all, already wait. `details` has `set`.                                                                                                                                                                                                                                                                                                                          |
 | 503    | `BUSY`             | `The master is shutting down`, to every waiting lease. The same request id sent again starts a new wait on the restarted master.                                                                                                                                                                                                                                                                                                                                    |
 | 404    | `DEVICE_NOT_FOUND` | Every pool whose counts offer the set is ruled out by its probe record, with the first one's reason: `The do-browsers pool's machines offer Generic only (no GPU)`, `The tart-gpu pool's machines offer no browsers: its GPU browsers need GPU, which its machines lack`, or `The <pool> pool's machines found no browser`. `details` has `pool` and `set`. It is answered at once, and to a waiting lease when a first probe rules out the last pool it waited on. |

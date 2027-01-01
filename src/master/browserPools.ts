@@ -1604,8 +1604,9 @@ export class BrowserPools {
       this.lifeTimer = undefined
       // The last ready machine is gone: so are its notes, unless one still retires.
       this.forget()
-      this.follow()
     }
+    // Nor are the mesh's events of use, when its pool offers none either.
+    if (!ready && this.stopStream != null) this.follow()
   }
 
   private failed(what: string, error: unknown): void {

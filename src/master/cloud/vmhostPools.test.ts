@@ -1604,5 +1604,51 @@ export async function work(ctx: Stage) { console.log('working'); await ctx.sh('s
         pools: [],
       })
     })
+
+    it('an idle machine of the earlier role makes room in its host’s lane, both ways', async () => {
+      const { nodeDevices } = c.master.master!
+      const pushApplied = nodeDevices.pushApplied
+      nodeDevices.pushApplied = async (): Promise<boolean> =>
+        await Promise.resolve(true)
+      try {
+        await setPools({ ttlMinutes: 1440 })
+        assert.equal((await finish(await run())).status, 'succeeded')
+        const build = machines().find((row) => row.state === 'ready')!
+        await setPools({ ttlMinutes: 1440, browsers: { generic: 1 } })
+        const web = await c.until(
+          () => {
+            // What the lease hook asks each time it counts its waiters.
+            pools().browserDemand(
+              { generic: { waiting: 1, paidWaiting: 0 } },
+              () => false,
+            )
+            assert(machines().length <= 1, 'past the maximum of 1')
+            return machines().find(
+              (row) => row.browsers === 1 && row.state === 'ready',
+            )
+          },
+          60_000,
+          'a browser machine',
+        )
+        assert.notEqual(web.id, build.id)
+        await setPools({ ttlMinutes: 1440 })
+        assert.equal((await finish(await run())).status, 'succeeded')
+        assert.deepEqual(
+          machines().map((row) => [row.browsers, row.id > web.id]),
+          [[0, true]],
+        )
+      } finally {
+        nodeDevices.pushApplied = pushApplied
+        await c.master.master!.settings.set(admin, 'cloud', {
+          monthlyBudget: 0,
+          pools: [],
+        })
+        await c.until(
+          () => machines().length === 0,
+          60_000,
+          'its machines to retire',
+        )
+      }
+    })
   })
 })

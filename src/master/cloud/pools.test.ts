@@ -40,7 +40,6 @@ import {
   testerSettings,
   type CloudSetting,
   type DrainAnswer,
-  type LiveMachines,
   type PoolAnswer,
   type PoolEvent,
   type PoolSetting,
@@ -1697,13 +1696,15 @@ export async function work(ctx: Stage) {
       assert.equal(master.nodeDevices.configFor(fp, 3).browsers, undefined)
       assert.equal(master.pools.ownerOf(fp), 'web')
       assert.equal(master.nodeDevices.browsersView(fp).pool, 'web')
-      // Added back as a build pool: refused; as a browser pool: taken.
-      await assert.rejects(save([...stored.pools, web()]), {
-        message:
-          'Pool web: it has 1 live machines; wait for them to retire before changing whether it offers browsers',
+      // Added back as a build pool: it offers what it last did; as a
+      // browser pool: that pool's counts.
+      await save([...stored.pools, web()])
+      assert.deepEqual(master.nodeDevices.configFor(fp, 4).browsers, {
+        ...ZERO,
+        generic: 3,
       })
       await save([...stored.pools, web({ generic: 1 })])
-      assert.equal(master.nodeDevices.configFor(fp, 4).browsers?.generic, 1)
+      assert.equal(master.nodeDevices.configFor(fp, 5).browsers?.generic, 1)
       // Its retire drains it first: this fake machine's node does not
       // apply the drain push, so the retire is put off and it stays.
       await master.pools.retire(row, 'Idle for 5 minutes')
@@ -5225,29 +5226,24 @@ describe('Browser pools: the setting', () => {
     diskGb: 20,
   }
   type Saved = CloudSetting['pools'][0]
-  /** Saves pools through the `cloud` area over a stored set, with a live-machines stub. */
+  /** Saves pools through the `cloud` area over a stored set. */
   const save = (
     pools: Array<Record<string, unknown>>,
     stored?: Saved[],
-    live: LiveMachines = () => 0,
     most?: number,
   ): Saved[] =>
     (
       cloudArea(
         () => [account, nomacAccount],
         hosts,
-        live,
         (id) => (id === 'nomac' ? most : undefined),
       ).validate({ pools }, stored == null ? undefined : { pools: stored }, {
         actor: admin,
         now: 0,
       }) as unknown as CloudSetting
     ).pools
-  const one = (
-    pool: Record<string, unknown>,
-    stored?: Saved,
-    live?: LiveMachines,
-  ): Saved => save([pool], stored == null ? undefined : [stored], live)[0]!
+  const one = (pool: Record<string, unknown>, stored?: Saved): Saved =>
+    save([pool], stored == null ? undefined : [stored])[0]!
 
   it('keeps counts from 0 to 16 for every set, a missing set 0, and refuses any other count', () => {
     for (const count of [0, 1, 16])
@@ -5499,7 +5495,6 @@ describe('Browser pools: the setting', () => {
       save(
         [{ name: 'p', account: 'nomac', maxNodes }],
         stored == null ? undefined : [stored],
-        undefined,
         most,
       )[0]!.maxNodes
     const over = (most: number): { message: string } => ({
@@ -5596,86 +5591,25 @@ describe('Browser pools: the setting', () => {
     )
   })
 
-  it('refuses a switch between build and browser pool while machines live, asking for the rows of the new role', () => {
-    const calls: Array<[string, boolean]> = []
-    const live =
-      (n: number): LiveMachines =>
-      (pool, browsers) => {
-        calls.push([pool, browsers])
-        return n
-      }
+  it('switches between build and browser pool, each with a new pool’s type and labels', () => {
     const build = one(cloudPool)
     const browser = one({ ...cloudPool, browsers: { generic: 2 } })
-    const refusal = {
-      message:
-        'Pool p: it has 1 live machines; wait for them to retire before changing whether it offers browsers',
-    }
-    // Build to browser, and back.
-    assert.throws(
-      () => one({ ...cloudPool, browsers: { generic: 2 } }, build, live(1)),
-      refusal,
-    )
-    assert.throws(() => one(cloudPool, browser, live(1)), refusal)
-    assert.deepEqual(calls, [
-      ['p', true],
-      ['p', false],
-    ])
-    // With none live, both are allowed.
     assert.equal(
-      isBrowserPool(
-        one({ ...cloudPool, browsers: { generic: 2 } }, build, live(0)),
-      ),
+      isBrowserPool(one({ ...cloudPool, browsers: { generic: 2 } }, build)),
       true,
     )
-    assert.equal(isBrowserPool(one(cloudPool, browser, live(0))), false)
-    // A pool with no stored entry asks with its role, and is refused when
-    // rows of the other role live.
-    calls.length = 0
-    assert.throws(
-      () => one({ ...cloudPool, browsers: { generic: 2 } }, undefined, live(1)),
-      refusal,
+    assert.equal(isBrowserPool(one(cloudPool, browser)), false)
+    // Among the rest, and with no stored entry of its name.
+    assert.deepEqual(
+      save(
+        [
+          { ...cloudPool, name: 'q' },
+          { ...cloudPool, browsers: { generic: 1 } },
+        ],
+        [{ ...build, name: 'q' }, build],
+      ).map(isBrowserPool),
+      [false, true],
     )
-    assert.throws(() => one(cloudPool, undefined, live(1)), refusal)
-    assert.deepEqual(calls, [
-      ['p', true],
-      ['p', false],
-    ])
-    // A stored pool that keeps its role is not asked about.
-    calls.length = 0
-    one({ ...cloudPool, maxNodes: 2 }, build, live(5))
-    one({ ...cloudPool, browsers: { gpu: 1 } }, browser, live(5))
-    assert.deepEqual(calls, [])
-    // A save names the pool that cannot change, among the rest.
-    assert.throws(
-      () =>
-        save(
-          [
-            { ...cloudPool, name: 'q' },
-            { ...cloudPool, browsers: { generic: 1 } },
-          ],
-          [{ ...build, name: 'q' }, build],
-          (pool) => (pool === 'p' ? 3 : 0),
-        ),
-      {
-        message:
-          'Pool p: it has 3 live machines; wait for them to retire before changing whether it offers browsers',
-      },
-    )
-  })
-
-  it('counts a pool’s live machines as the rows a browser pool would change, and none for a build pool', () => {
-    const u = unitPools([{ name: 'p', type: 'on-prem', provider: 'proxmox' }])
-    u.machine('p')
-    u.starting('p')
-    u.master.db
-      .prepare(
-        "INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('p','destroyed','s-1vcpu-1gb',0)",
-      )
-      .run()
-    u.machine('q')
-    assert.equal(u.pools.liveMachines('p', true), 2)
-    assert.equal(u.pools.liveMachines('p', false), 0)
-    assert.equal(u.pools.liveMachines('none', true), 0)
   })
 
   it('takes a kept host pool’s counts from the input, not the stored pool', () => {
@@ -5689,7 +5623,7 @@ describe('Browser pools: the setting', () => {
       ...ALL_ZERO,
       gpu: 1,
     })
-    // Left out, it is a build pool again (none of its machines live),
+    // Left out, it is a build pool again,
     // with the labels given, and a new pool's type, not `browsers`.
     const build = one({ ...kept, labels: [] }, stored)
     assert.equal(isBrowserPool(build), false)
@@ -5897,7 +5831,7 @@ describe('Browser pools: pool-owned machines', () => {
       .run(pool, state, fingerprint, browsers)
   }
 
-  it('counts the live rows whose role differs, names a browser machine’s pool, and lists the ready ones', () => {
+  it('names a browser machine’s pool, and lists the ready ones', () => {
     const u = unitPools([
       {
         name: 'web',
@@ -5912,11 +5846,6 @@ describe('Browser pools: pool-owned machines', () => {
     row(u, 'web', 'destroyed', 'fp-web-old', 1)
     row(u, 'linux', 'ready', 'fp-linux-1', 0)
     row(u, 'linux', 'destroyed', 'fp-linux-old', 0)
-    // A row of the other role is one a save would change.
-    assert.equal(u.pools.liveMachines('web', true), 0)
-    assert.equal(u.pools.liveMachines('web', false), 2)
-    assert.equal(u.pools.liveMachines('linux', true), 1)
-    assert.equal(u.pools.liveMachines('linux', false), 0)
     assert.equal(u.pools.ownerOf('fp-web-1'), 'web')
     // A destroyed browser machine, and a build machine, are no pool's.
     assert.equal(u.pools.ownerOf('fp-web-old'), undefined)
@@ -5928,7 +5857,7 @@ describe('Browser pools: pool-owned machines', () => {
     assert.deepEqual(u.pools.browserNodes(), ['fp-web-1'])
   })
 
-  it('takes a removed pool back only with the role its live machines have, through cloudArea and the runtime’s closure', () => {
+  it('takes a removed pool back with either role while its machines live, through cloudArea', () => {
     const u = unitPools([])
     row(u, 'web', 'ready', 'fp-web-1', 1)
     row(u, 'linux', 'ready', 'fp-linux-1', 0)
@@ -5938,11 +5867,7 @@ describe('Browser pools: pool-owned machines', () => {
       provider: 'digitalocean',
       key: 'dop_v1_' + 'a'.repeat(64),
     } as never
-    const area = cloudArea(
-      () => [account],
-      undefined,
-      (pool, browsers) => u.pools.liveMachines(pool, browsers),
-    )
+    const area = cloudArea(() => [account])
     const base = {
       account: 'do',
       region: 'sfo3',
@@ -5950,18 +5875,15 @@ describe('Browser pools: pool-owned machines', () => {
       image: 'ubuntu-24-04-x64',
     }
     // Neither pool is stored any more: both were removed while their machines live.
-    const save = (pool: Record<string, unknown>): unknown =>
-      area.validate({ pools: [pool] }, { pools: [] }, { actor: admin, now: 0 })
-    const refusal = (name: string): { message: string } => ({
-      message: `Pool ${name}: it has 1 live machines; wait for them to retire before changing whether it offers browsers`,
-    })
-    save({ ...base, name: 'web', browsers: { generic: 2 } })
-    assert.throws(() => save({ ...base, name: 'web' }), refusal('web'))
-    save({ ...base, name: 'linux' })
-    assert.throws(
-      () => save({ ...base, name: 'linux', browsers: { generic: 1 } }),
-      refusal('linux'),
-    )
+    for (const name of ['web', 'linux'])
+      for (const browsers of [undefined, { generic: 2 }])
+        area.validate(
+          { pools: [{ ...base, name, browsers }] },
+          { pools: [] },
+          { actor: admin, now: 0 },
+        )
+    assert.equal(u.pools.ownerOf('fp-web-1'), 'web')
+    assert.equal(u.pools.ownerOf('fp-linux-1'), undefined)
   })
 
   it('installs Chrome’s libraries on a Linux browser pool machine’s first boot only, after git', () => {
