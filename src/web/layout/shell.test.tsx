@@ -69,6 +69,7 @@ describe('The app shell’s navigation per node and role', () => {
         'Artifacts',
         'Install apps',
         'Devices',
+        'Topology',
         'Cloud',
         'Nodes',
         'Test devices',
@@ -81,7 +82,7 @@ describe('The app shell’s navigation per node and role', () => {
     )
     const current = sidebar().querySelector('[aria-current="page"]')!
     assert.equal(current.textContent!.slice(1), 'Nodes')
-    assert.equal(rail().querySelectorAll('.m-rail__item').length, 12)
+    assert.equal(rail().querySelectorAll('.m-rail__item').length, 13)
     assert.equal(
       rail().querySelector('[aria-current="page"]')!.textContent!.slice(1),
       'Nodes',
@@ -106,6 +107,7 @@ describe('The app shell’s navigation per node and role', () => {
     assert.deepEqual(texts(sheet.querySelectorAll('.m-list__title')), [
       'Artifacts',
       'Devices',
+      'Topology',
       'Cloud',
       'Nodes',
       'Test devices',
@@ -568,6 +570,36 @@ describe('Banners from the node’s status', () => {
     }
   })
 
+  it('grows in what the first status names under a page already drawn, and has it there at once on the next page', async () => {
+    let answer = (): void => undefined
+    const held = new Promise<void>((resolve) => {
+      answer = resolve
+    })
+    const banners = [{ kind: 'backup' as const, text: 'Back up' }]
+    renderApp({
+      path: '/projects',
+      replies: shellReplies('admin', 'master', {
+        '/api/v2/status': async (): Promise<Response> => {
+          await held
+          return Response.json(status({ banners }))
+        },
+      }),
+    })
+    await page('Projects & apps')
+    assert.equal(document.querySelector('.m-banners'), null)
+    answer()
+    /** The row that holds the notices, and the page's gap with them. */
+    const row = (): HTMLElement =>
+      document.querySelector<HTMLElement>('.m-page > .m-grow')!
+    await until(() => row()?.dataset.open != null, 'the notices')
+    assert.equal(row().dataset.still, undefined, 'it opens, from closed')
+    assert(row().querySelector('.m-banner') != null)
+    await act(async () => void where.navigate('/artifacts'))
+    await page('Artifacts')
+    assert.notEqual(row().dataset.open, undefined)
+    assert.notEqual(row().dataset.still, undefined, 'there from the start')
+  })
+
   it('draws the offline banner without a last contact, and the backup link to Backups by default', async () => {
     renderApp({
       path: '/projects',
@@ -619,7 +651,7 @@ describe('Banners from the node’s status', () => {
       // The shell opens its socket once it has subscribed.
       await until(() => app.live.sockets.length > 0, 'the live socket')
       await act(async () => app.live.socket.drop(4000))
-      screen.getByText('Live updates are unavailable')
+      await screen.findByText('Live updates are unavailable')
       within(document.querySelector('.m-banners')!).getByRole('button', {
         name: 'Reload',
       })
