@@ -4,6 +4,7 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import { promisify } from 'node:util'
 import { baseEnvironment } from '../builder/config.js'
+import { stoppableGit } from '../stoppableGit.js'
 
 const run = promisify(execFile)
 
@@ -71,88 +72,6 @@ export const BRANCHES_STALE_MS = 60_000
 /** How long a branch refresh's fetch may take. */
 export const BRANCHES_FETCH_MS = 20_000
 
-/** How long a stopped git's helpers have to exit before they are killed. */
-const STOP_GRACE_MS = 5_000
-
-/**
- * Runs git as `execFile` does, but in a process group of its own. An abort,
- * or the timeout, stops git and every helper it started (`index-pack`, a
- * remote helper), and the promise settles only once they have all exited,
- * never while one may still write to the mirror.
- */
-async function stoppableGit(
-  args: string[],
-  options: { env: NodeJS.ProcessEnv; timeout: number },
-  signal: AbortSignal,
-): Promise<string> {
-  return await new Promise<string>((resolve, reject) => {
-    const child = spawn('git', args, {
-      env: options.env,
-      detached: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    let stdout = ''
-    let stderr = ''
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-      stdout += chunk
-    })
-    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-      stderr += chunk
-    })
-    let stopped: Error | undefined
-    let force: NodeJS.Timeout | undefined
-    const kill = (name: NodeJS.Signals): void => {
-      try {
-        if (child.pid != null) process.kill(-child.pid, name)
-      } catch {
-        // The group has exited.
-      }
-    }
-    const stop = (reason: Error): void => {
-      if (stopped != null) return
-      stopped = reason
-      kill('SIGTERM')
-      // A helper that ignores the terminate signal is killed.
-      force = setTimeout(() => kill('SIGKILL'), STOP_GRACE_MS).unref()
-    }
-    const aborted = (): void => stop(new Error(`git ${args[2]} was stopped`))
-    const timer = setTimeout(
-      () => stop(new Error(`git ${args[2]} timed out`)),
-      options.timeout,
-    ).unref()
-    const finish = (error?: Error): void => {
-      clearTimeout(timer)
-      clearTimeout(force)
-      signal.removeEventListener('abort', aborted)
-      if (error != null) reject(error)
-      else resolve(stdout.trim())
-    }
-    child.on('error', (error) => {
-      // Only a git that never started has no close to wait for.
-      if (child.pid == null) finish(error)
-    })
-    /** After a stop, settles once no process of git's group is left, a helper that left its pipes included. */
-    const whenGone = (reason: Error): void => {
-      try {
-        process.kill(-child.pid!, 0)
-      } catch {
-        return finish(reason)
-      }
-      setTimeout(() => whenGone(reason), 50)
-    }
-    child.on('close', (code) => {
-      if (stopped != null) whenGone(stopped)
-      else if (code !== 0)
-        finish(
-          new Error(`Command failed: git ${args.join(' ')}\n${stderr.trim()}`),
-        )
-      else finish()
-    })
-    if (signal.aborted) aborted()
-    else signal.addEventListener('abort', aborted, { once: true })
-  })
-}
-
 /**
  * Bare mirrors of each project's repositories in `<data>/mirrors`. The master
  * is the only node with repository credentials; workers fetch from these
@@ -208,7 +127,9 @@ export class Mirrors {
     // --git-dir: git never takes a parent directory's repository for a mirror that is not one yet.
     const at = ['-C', dir, '--git-dir=.']
     if (signal != null)
-      return await stoppableGit([...at, ...args], options, signal)
+      return (
+        await stoppableGit([...at, ...args], { ...options, signal })
+      ).stdout.trim()
     const { stdout } = await run('git', [...at, ...args], {
       ...options,
       maxBuffer: 16 * 1024 * 1024,
