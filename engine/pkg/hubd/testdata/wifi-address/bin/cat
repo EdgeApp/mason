@@ -1,0 +1,9 @@
+#!/bin/sh
+# An interface's MAC in sysfs; any other file is the computer's own.
+case "$1" in
+/sys/class/net/*/address)
+  i=${1#/sys/class/net/}
+  exec /bin/cat "$STUB_PHONE/mac-${i%/address}"
+  ;;
+esac
+exec /bin/cat "$@"

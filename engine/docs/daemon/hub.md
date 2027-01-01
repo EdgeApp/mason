@@ -163,10 +163,20 @@ start) or becomes shared:
    in Settings → Apple to read this iPhone's address`, and leases as
    before, the caller's `--team-id` signing at attach.
 2. The address: on iOS, `ios.ip` from that `/status`, before the session
-   ends; on Android, one `adb shell` (5 s at most) reading `wlan0`'s first
-   global IPv4 address and the MAC it uses (from sysfs, or `cmd wifi
-   status` where the shell may not read sysfs). A phone whose address cannot be
-   read (Wi-Fi off, an adb error, no `ios.ip`) is still `ready`, without an
+   ends; on Android, one `adb shell` (5 s at most) reading the interfaces
+   `wlan0` to `wlan3`, since a phone's connection is not always on `wlan0`.
+   The address is the one `cmd wifi status` gives the phone's primary link
+   (Android 13 and later), else that of the first of the four with a default
+   route. A phone's own hotspot has neither, and its address is never taken.
+   Only when neither can be read is it `wlan0`'s. So a phone on Android 12
+   or earlier needs a network that gives it a default route: on one without
+   a gateway it has no address, with the reason `no Wi-Fi IPv4 address; join
+   the test network`. The MAC is the same
+   interface's, from sysfs, or from `cmd wifi status` where the shell may not
+   read sysfs; `mac` is left out when neither shows that interface's. (On
+   Android 12 or earlier without readable sysfs, a second link may be listed
+   with the primary's MAC while the primary has no IPv4 address.) A phone
+   whose address cannot be read (Wi-Fi off, an adb error, no `ios.ip`) is still `ready`, without an
    address and with the reason.
 
 Each listing entry of a prepared phone carries `prep` and `address`:
@@ -251,12 +261,13 @@ the hub stops, which cancels a read in flight.
 **The last answer, also across a restart.** The hub keeps what each phone
 last answered, a preparation, read, wake or attach that worked or that
 failed for the phone's own state (its reason, whether it was its
-destination, and the address with its MAC and read time), and writes it to
+destination, the address with its MAC and read time, and an Android phone's
+addresses that the browser guard refuses), and writes it to
 `prepared.json`, beside the hub's `leases.json`. It outlives the phone's
 record, which goes when the phone is listed not ready for a moment or the
 hub restarts. A phone in use as it is listed again, one whose lease the hub
 restores at start (after a graceful stop or a crash) say, is not read; it
-starts from its last answer. It keeps its last address, with its read time,
+starts from its last answer. It keeps its last addresses, with the read time,
 so traffic shaping goes on working in the lease and its end reads the
 address again when it is due; a phone with no saved address is read once it
 is idle. It is `failed` when its last answer was a failure, and is prepared
@@ -895,7 +906,11 @@ capability set as its `config.json`'s `browsers` block asks for
   A physical iPhone's WebDriverAgent and runner also listen,
   unauthenticated, on the phone's own Wi-Fi address: that address is
   refused because the listing names it, not because the service is bound
-  to the USB tunnel. A phone the mesh does not list (unprepared, or on a
+  to the USB tunnel. An Android phone's runner listens on all its
+  addresses; the hub it is attached to refuses each one it read on `wlan0`
+  to `wlan3`, a second link's or a hotspot's included, and a peer only the
+  listed one. A phone
+  the mesh does not list (unprepared, or on a
   peer whose listing this hub has not cached yet) is not covered; binding
   physical WebDriverAgent to the tunnel is a follow-up. The browser still
   reaches every other address the host does, the rest of its LAN

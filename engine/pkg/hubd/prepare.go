@@ -19,8 +19,8 @@ package hubd
 //     the iPhone is ready with no address, leasable as before, the
 //     caller's own team signing at attach.
 //  2. The Wi-Fi IPv4 address: WebDriverAgent's /status (ios.ip) inside the
-//     same session, or one adb shell (wlan0's address and MAC). It never
-//     fails preparation: a phone without an address is ready and leasable,
+//     same session, or one adb shell (prepare_address.go). It never fails
+//     preparation: a phone without an address is ready and leasable,
 //     with the reason, and read again every PrepareRetry.
 //
 // An idle ready phone's address is read again once it is AddressStale old,
@@ -43,8 +43,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os/exec"
-	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -118,13 +117,6 @@ const noAppleTeam = "Choose an Apple team in Settings → Apple to read this iPh
 // shows. The whole error goes to the engine's log.
 const reasonMax = 200
 
-// adbAddressCommand prints wlan0's IPv4 addresses and the MAC it uses:
-// sysfs where the shell may read it, else the MAC `cmd wifi status`
-// reports (Android 11 and later keep sysfs from the shell). It exits 0
-// unless adb itself fails.
-const adbAddressCommand = "ip -4 -o addr show wlan0; cat /sys/class/net/wlan0/address 2>/dev/null; " +
-	"cmd wifi status 2>/dev/null | grep -o 'MAC: [0-9a-fA-F:]*'; true"
-
 // prepState is one shared phone's preparation record.
 type prepState struct {
 	platform string
@@ -134,6 +126,7 @@ type prepState struct {
 	retryAt  time.Time
 	address  *daemon.DeviceAddress
 	readAt   time.Time
+	guard    []string // readResult.guard of the last run
 	// failed: destination says xcodebuild could not use the phone's
 	// destination (destinationFailure), the failure USB recovery follows
 	// (prepare_reenumerate.go); failedAt is when it failed.
@@ -176,7 +169,10 @@ type prepState struct {
 type readResult struct {
 	address *daemon.DeviceAddress // nil: none
 	reason  string                // why there is no address
-	wdaErr  error                 // iOS: WebDriverAgent did not work
+	// guard are an Android phone's addresses on all its Wi-Fi interfaces,
+	// the listed one among them: its runner answers on each.
+	guard  []string
+	wdaErr error // iOS: WebDriverAgent did not work
 	// wakeErr is an iOS session's wake that failed (a passcode) or was
 	// left out at its bound (daemon.WakeError), while WebDriverAgent
 	// worked: the address it read stands.
@@ -276,23 +272,6 @@ func newPreparer(s *Server) *preparer {
 		return s.deps.AloneOnUSB(ctx, udid)
 	}
 	return p
-}
-
-// adbAddressShell runs adbAddressCommand on serial.
-func adbAddressShell(ctx context.Context, serial string) (string, error) {
-	var stderr strings.Builder
-	cmd := exec.CommandContext(ctx, "adb", "-s", serial, "shell", adbAddressCommand)
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			err = fmt.Errorf("%w: %s", err, msg)
-		}
-		if ctx.Err() != nil {
-			err = fmt.Errorf("timed out after %v", adbReadTimeout)
-		}
-	}
-	return string(out), err
 }
 
 func (p *preparer) now() time.Time { return p.s.leases.now() }
@@ -567,6 +546,7 @@ func (p *preparer) apply(id string, rec *prepState, gen int, res readResult) boo
 		return false // the hub stops: nothing is learnt from a cancelled read
 	}
 	now := p.now()
+	rec.guard = res.guard
 	rec.destination, rec.failedAt = false, time.Time{}
 	if p.markedLocked(id) {
 		// Marked while it had no record: the record says from here on
@@ -788,41 +768,6 @@ func statusIP(st map[string]any) string {
 		return parsed.To4().String()
 	}
 	return ""
-}
-
-// readAndroid runs one adb shell, bounded by adbReadTimeout.
-func (p *preparer) readAndroid(ctx context.Context, serial string) readResult {
-	ctx, cancel := context.WithTimeout(ctx, adbReadTimeout)
-	defer cancel()
-	out, err := p.adbShell(ctx, serial)
-	ip, mac := parseWlan0(out)
-	switch {
-	case ip != "":
-		return readResult{address: &daemon.DeviceAddress{IPv4: ip, MAC: mac, Source: "adb"}}
-	case err != nil:
-		return readResult{reason: "adb: " + err.Error()}
-	}
-	return readResult{reason: noWiFiAddress}
-}
-
-var (
-	inetRe = regexp.MustCompile(`\binet (\d+\.\d+\.\d+\.\d+)/\d+`)
-	macRe  = regexp.MustCompile(`(?i)^(?:MAC: )?([0-9a-f]{2}(?::[0-9a-f]{2}){5})$`)
-)
-
-// parseWlan0 reads adbAddressCommand's output: the first global IPv4
-// address (ip -o prints one line per address) and the first MAC.
-func parseWlan0(out string) (ip, mac string) {
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if m := inetRe.FindStringSubmatch(line); m != nil && ip == "" && strings.Contains(line, "scope global") {
-			ip = m[1]
-		}
-		if m := macRe.FindStringSubmatch(line); m != nil && mac == "" {
-			mac = strings.ToLower(m[1])
-		}
-	}
-	return ip, mac
 }
 
 // idleLocked reports whether a read may touch device id: no lease holds
@@ -1249,19 +1194,22 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 	}
 }
 
-// addresses are the Wi-Fi addresses the phones' records hold, as their
-// listings carry them: netguard refuses them to a remote caller's browser
+// addresses are the Wi-Fi addresses the phones' records hold, those their
+// listings carry and an Android phone's others: netguard refuses them to a remote caller's browser
 // and session JavaScript (Server.guardDeviceAddrs).
 func (p *preparer) addresses() []net.IP {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var out []net.IP
 	for _, rec := range p.recs {
-		if rec.address == nil {
-			continue
+		ips := rec.guard
+		if rec.address != nil && !slices.Contains(ips, rec.address.IPv4) {
+			ips = append(slices.Clone(ips), rec.address.IPv4)
 		}
-		if ip := net.ParseIP(rec.address.IPv4); ip != nil {
-			out = append(out, ip)
+		for _, s := range ips {
+			if ip := net.ParseIP(s); ip != nil {
+				out = append(out, ip)
+			}
 		}
 	}
 	return out
