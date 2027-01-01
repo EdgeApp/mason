@@ -54,12 +54,20 @@ describe('Source reader', () => {
   })
 
   it('M1 reads a long file of many names in time linear in its length', async () => {
-    // The process's CPU time (the worker's included), not the wall clock.
-    const started = process.cpuUsage()
-    assert.deepEqual(await reader.read('a;'.repeat(125_000)), {
-      specifiers: [],
-    })
-    const { user, system } = process.cpuUsage(started)
-    assert((user + system) / 1000 < 2000)
+    // The process's CPU time (the worker's included), not the wall clock, and
+    // against a shorter read on the same computer: four times the length costs
+    // about 4 times as much when linear, and 16 when quadratic.
+    const cost = async (names: number): Promise<number> => {
+      const started = process.cpuUsage()
+      assert.deepEqual(await reader.read('a;'.repeat(names)), {
+        specifiers: [],
+      })
+      const { user, system } = process.cpuUsage(started)
+      return user + system
+    }
+    await cost(1000)
+    const short = await cost(31_250)
+    const long = await cost(125_000)
+    assert(long < 6 * short, `${long} µs against ${short} µs`)
   })
 })
