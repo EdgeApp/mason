@@ -664,15 +664,24 @@ export class HostLinks {
     done.catch(() => undefined)
     await new Promise<void>((resolve, reject) => {
       // Chunks are written in order; the host's window paces the node.
+      from.holdCredit()
       let chain = Promise.resolve()
       from.on('data', (chunk: Buffer) => {
-        chain = chain.then(async () => await to.write(chunk))
+        chain = chain
+          .then(async () => {
+            await to.write(chunk)
+            from.grant(chunk.length)
+          })
+          .catch((error: unknown) => {
+            // The host's side is gone: the node stops sending.
+            from.abort((error as Error).message)
+          })
       })
       from.once('end', () => {
-        chain.then(() => {
+        void chain.then(() => {
           to.end()
           resolve()
-        }, reject)
+        })
       })
       from.once('abort', (reason: string) => {
         to.abort(reason)

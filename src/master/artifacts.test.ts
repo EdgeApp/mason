@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
 import { Agent } from 'undici'
@@ -46,7 +52,7 @@ export function setup(m: Setup) {
       universal: { on: {}, publishes: ['${APP}'], secrets: ['APK_N0', 'APK_N1'], run: shipUniversal },
       arm64: { on: {}, publishes: ['${APP}'], secrets: ['APK_N2', 'APK_N3'], run: shipArm64 },
     })
-  else m.stage('ship', { on: {}, publishes: ['${APP}'], secrets: ['FIXTURE_APK', 'FIXTURE_DMG'], run: ship })
+  else m.stage('ship', { on: {}, publishes: ['${APP}'], secrets: ['FIXTURE_APK', 'FIXTURE_DMG'], run: ship, ...(m.params.mode === 'big-late' ? { timeout: '15s' } : {}) })
 }
 const put = async (ctx: Stage, secret: string): Promise<string> => {
   const { writeFileSync } = await import('node:fs')
@@ -88,6 +94,19 @@ export async function ship(ctx: Stage) {
     await ctx.artifacts.save('report', 'report/**', { kind: 'report' })
     await ctx.artifacts.save('results', 'results.xml', { visibleTo: 'testers' })
     return await ctx.tests('junit', 'results.xml')
+  }
+  if (mode === 'big' || mode === 'big-late') {
+    const { randomBytes } = await import('node:crypto')
+    writeFileSync('big.bin', randomBytes(48 * 1024 * 1024))
+    await ctx.artifacts.save('big', 'big.bin')
+    return 'saved'
+  }
+  if (mode === 'big-dmg') {
+    const { randomBytes } = await import('node:crypto')
+    const image = randomBytes(48 * 1024 * 1024)
+    image.write('koly', image.length - 512)
+    writeFileSync('big.dmg', image)
+    return await ctx.publish({ app: '${APP}', platform: 'macos', path: 'big.dmg', version: '1.2.5' })
   }
   if (mode === 'strict') {
     writeFileSync('results.xml', '<testsuite name="s"><testcase name="b"><failure message="boom"/></testcase></testsuite>')
@@ -623,6 +642,145 @@ describe('Artifacts and publication', function () {
           .get(late) as Json
       ).build_id > 0,
     )
+  })
+
+  describe('a host link that drops in the middle of an upload', () => {
+    const staging = (): string[] => {
+      const dir = path.join(host.dir, 'storage', 'staging')
+      return existsSync(dir) ? readdirSync(dir) : []
+    }
+    /** The parts of the 48 MB file on the host. */
+    const parts = (): string[] =>
+      staging().filter((file) => /-big-|\.dmg$/.test(file))
+    /** Starts a run that sends 48 MB and drops the host's link once the host has part of it. */
+    const dropped = async (
+      during: (id: string) => Promise<void>,
+      mode = 'big',
+    ): Promise<string> => {
+      const created = await c.api('POST', '/api/v2/runs', {
+        project: 'ship',
+        branch: 'master',
+        params: { mode },
+      })
+      const id = created.json.id as string
+      const deadline = Date.now() + 60_000
+      while (parts().length === 0) {
+        if (Date.now() > deadline)
+          throw new Error(c.master.master!.scheduler.logs(id) ?? 'no upload')
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+      await c.drop('host', 0, async () => {
+        await c.until(
+          () =>
+            (c.master.master!.scheduler.logs(id) ?? '').match(
+              /The host is unreachable \(No host is connected\); waiting to send artifacts\.(save|publish)/,
+            ) != null,
+          20_000,
+          'the stage waiting for the host',
+        )
+        await during(id)
+      })
+      return id
+    }
+    const ended = async (id: string): Promise<Json> =>
+      await c.until(
+        () => {
+          const value = c.master.master!.run(id) as Json
+          return ['succeeded', 'failed', 'cancelled', 'timed_out'].includes(
+            value.status,
+          )
+            ? value
+            : undefined
+        },
+        30_000,
+        'the run to end',
+      )
+
+    it('U12.14 is waited out: the run saves the whole file, once, and nothing is left half saved', async () => {
+      const id = await dropped(async () => undefined)
+      const value = await ended(id)
+      assert.equal(
+        value.status,
+        'succeeded',
+        c.master.master!.scheduler.logs(id),
+      )
+      const rows = host
+        .host!.cache.db.prepare(
+          'SELECT name,size,digest FROM host_artifacts WHERE run=?',
+        )
+        .all(id) as Json[]
+      assert.equal(rows.length, 1)
+      assert(rows[0].size > 48 * 1024 * 1024)
+      const stored = await host.host!.objects.get(`runs/${id}/big.tar.gz`)
+      const hash = createHash('sha256')
+      for await (const chunk of stored!.stream) hash.update(chunk as Buffer)
+      assert.equal(hash.digest('hex'), rows[0].digest)
+      assert.deepEqual(parts(), [])
+    })
+
+    it('U12.14 is waited out by a publication too: one whole build, and nothing is left half sent', async () => {
+      const id = await dropped(async () => undefined, 'big-dmg')
+      const value = await ended(id)
+      assert.equal(
+        value.status,
+        'succeeded',
+        c.master.master!.scheduler.logs(id),
+      )
+      const builds = db()
+        .prepare('SELECT size FROM builds WHERE run=?')
+        .all(id) as Json[]
+      assert.deepEqual(
+        builds.map((row) => row.size),
+        [48 * 1024 * 1024],
+      )
+      assert.deepEqual(parts(), [])
+    })
+
+    it('U12.14 a stage that passes its timeout while the host is away sends nothing more', async () => {
+      const scratch = path.join(c.workers.get('w')!.dir, 'tmp', 'artifacts')
+      const id = await dropped(async (run) => {
+        assert.equal((await ended(run)).status, 'timed_out')
+        // The upload ends with its stage, not once the host is back.
+        await c.until(
+          () => readdirSync(scratch).length === 0,
+          5000,
+          'the worker’s archive to go',
+        )
+      }, 'big-late')
+      assert.match(
+        c.master.master!.scheduler.logs(id) ?? '',
+        /The stage passed its 15 s timeout/,
+      )
+      assert.equal(
+        host
+          .host!.cache.db.prepare('SELECT 1 FROM host_artifacts WHERE run=?')
+          .get(id),
+        undefined,
+      )
+    })
+
+    it('U12.14 a run cancelled while the host is away ends then, and saves nothing when the host is back', async () => {
+      const id = await dropped(async (run) => {
+        assert.equal(
+          (await c.api('POST', `/api/v2/runs/${run}/cancel`)).status < 300,
+          true,
+        )
+        assert.equal((await ended(run)).status, 'cancelled')
+      })
+      const scratch = path.join(c.workers.get('w')!.dir, 'tmp', 'artifacts')
+      await c.until(
+        () => !existsSync(scratch) || readdirSync(scratch).length === 0,
+        5000,
+        'the worker’s archive to go',
+      )
+      assert.equal((c.master.master!.run(id) as Json).status, 'cancelled')
+      assert.equal(
+        host
+          .host!.cache.db.prepare('SELECT 1 FROM host_artifacts WHERE run=?')
+          .get(id),
+        undefined,
+      )
+    })
   })
 
   it('U12.16 a run publishes variants from parallel stages inside its block; a number past it is refused', async () => {

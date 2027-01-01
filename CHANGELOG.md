@@ -17,6 +17,7 @@
 - added: `@edge.app/mason-types`: `DeviceInfo.stale` (EdgeApp/mason#108).
 - fixed: Cloud machines are made while the master's internet line is full or switches to another one. Every outgoing connection of a master, worker or host has 3 seconds for each address of a name, where Node's own limit of 250 ms made `DigitalOcean is unreachable: fetch failed` of a slow line. A test machine whose reserved address could not be read or assigned for now (no answer, a 5xx, a 429) is kept and asked for again for up to 15 minutes; it was destroyed at once. See `docs/api.md` section 21.
 - fixed: `ctx.artifacts.save` and `ctx.publish` send the file again when the link between the master and the host drops in the middle of an upload. A file over 1 MiB could wait for ever when the host was still away at the next try, and a file the host refused before it was all sent was sent again and again. Cancelling the run, or the stage's timeout, ends the wait at once. The log of an Xcode archive that a cancel or the timeout stopped still has 10 seconds to be saved, for which the stage's end waits, and the stage's log says when a tool's log was not. The master passes an upload on as fast as the host takes it, and no longer holds the rest of the file in memory.
+- fixed: A host no longer stops with `LinkError: Link closed` when its link to the master closes while it answers a stage's upload or download, which cut off everything else it was doing. Nor does a master whose host goes away while it copies an Xcode there.
 
 ## 2.19.0 (2026-12-31)
 

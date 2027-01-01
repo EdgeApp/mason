@@ -964,7 +964,27 @@ export class HostArtifacts {
     const publication = /^\/api\/artifacts\/([^/]+)$/.exec(route)
     const saved = /^\/api\/runs\/([^/]+)\/artifacts\/([^/]+)$/.exec(route)
     const body = new PassThrough()
-    stream.on('data', (chunk: Buffer) => body.write(chunk))
+    // A link that closes ends this request alone. Its body may have no
+    // reader yet (an upload waiting for the one before it), and its answer
+    // then has nowhere to go; an error nobody hears ends the process.
+    body.on('error', () => undefined)
+    let aborted = false
+    stream.once('abort', () => (aborted = true))
+    // Credit follows the body's reader: an upload that waits holds a window.
+    stream.holdCredit()
+    let held = 0
+    const grant = (bytes: number): void => {
+      const given = Math.min(bytes, held)
+      held -= given
+      if (!aborted) stream.grant(given)
+    }
+    stream.on('data', (chunk: Buffer) => {
+      held += chunk.length
+      body.write(chunk, () => grant(chunk.length))
+    })
+    // A body destroyed by a failed write never calls back for what it held:
+    // the sender gets that credit here, to come to its end and the answer.
+    body.once('close', () => grant(held))
     stream.once('end', () => body.end())
     stream.once('abort', (reason: string) => body.destroy(new Error(reason)))
     let status = 200
@@ -990,6 +1010,7 @@ export class HostArtifacts {
         }, callback)
       },
     })
+    res.on('error', () => undefined)
     Object.defineProperty(res, 'headersSent', { get: () => sent })
     Object.assign(res, {
       status: (code: number) => {
@@ -1031,7 +1052,10 @@ export class HostArtifacts {
         await this.download(req, response)
       else throw new Refused(404, 'Not an artifact request')
     } catch (error) {
-      if (sent) {
+      if (aborted) return
+      // A file that failed before its first byte has destroyed the answer
+      // too: the worker asks again, as for one cut off later.
+      if (sent || res.destroyed) {
         stream.abort((error as Error).message)
         return
       }
@@ -1039,6 +1063,8 @@ export class HostArtifacts {
       response
         .status(known ? error.status : 500)
         .json({ error: known ? error.message : 'The request failed' })
+      // What was sent before the refusal arrived is read and dropped.
+      body.resume()
     }
   }
 
