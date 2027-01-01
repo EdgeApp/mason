@@ -5726,8 +5726,9 @@ one shows the first). Moving between tabs keeps the address's `device` and
   same table alone, for links made to it.
 
 Settings gains two sections for `testDevices.manage`: **Test devices**
-([engine settings](#engine-settings)) and **Test secrets**
-([test secrets](#test-secrets), shown only as set or not set).
+([engine settings](#engine-settings)), every setting in its field at once,
+and **Screens and AI keys** ([test secrets](#test-secrets), shown only as
+set or not set).
 
 **A worker's page** (`/` on the worker's listener) is read-only, reached
 through "Open node" and a device ticket; a browser with no session is sent
@@ -7176,8 +7177,9 @@ links are `via: "relay"` (The cluster mesh, section 18).
 The `cluster` setting (`signIn.change`) gains `sshCertHours`, 24 to 720:
 how long a certificate lasts. It is stored only once a write names it, and
 a write that leaves it out keeps the stored value, so an older client's
-grace-only write never drops it. Settings → Cluster shows `SSH certificates
-last <n> hours` under the grace, with a field in its form.
+grace-only write never drops it. In Settings → Cluster an administrator has
+both settings in fields with Save; others read them as sentences, the
+certificates' as `SSH certificates last <n> hours`.
 
 The `sshCa` area holds the CA and the relay's host key: `publicKey` and
 `hostPublicKey` read back, the private keys never. Only the master writes

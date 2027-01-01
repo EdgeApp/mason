@@ -15,10 +15,11 @@ import { absoluteTime } from '../../../../shared/format.js'
 import type { Resource } from '../../../hooks/useResource.js'
 import { Button } from '../../../ui/Button.js'
 import { FormError } from '../../../ui/Field.js'
+import { Reveal } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import type { IconName } from '../../../ui/icons.js'
 import { SkeletonText } from '../../../ui/Skeleton.js'
-import { SwapText } from '../nodes/parts.js'
+import { bringIntoView, SwapText } from '../nodes/parts.js'
 
 /** A day without its clock: `Today`, `Nov 1`, or `2025-11-01` in another year. */
 export const day = (at: number, now = Date.now()): string =>
@@ -177,6 +178,38 @@ export function Failure({
   const message = actions.failed(name)
   return message == null ? null : (
     <FormError ref={actions.error}>{message}</FormError>
+  )
+}
+
+/**
+ * A form's inline error, growing in and out: it takes focus, and shows whole
+ * once it has grown. The card's forms share the one ref: a failure that
+ * collapses lets go of it only while it still holds its own element, not one
+ * that has failed since.
+ */
+export function RevealedFailure({
+  actions,
+  name,
+}: {
+  actions: Actions
+  name: string
+}): JSX.Element {
+  const message = actions.failed(name)
+  const { error } = actions
+  const hold = (own: HTMLParagraphElement): (() => void) => {
+    error.current = own
+    return () => {
+      if (error.current === own) error.current = null
+    }
+  }
+  return (
+    <Reveal open={message != null} reach>
+      {message != null && (
+        <div onFocus={(event) => bringIntoView(event.target)}>
+          <FormError ref={hold}>{message}</FormError>
+        </div>
+      )}
+    </Reveal>
   )
 }
 

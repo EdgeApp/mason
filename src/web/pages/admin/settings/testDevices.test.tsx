@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict'
-import { cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import { until } from '../../../test/render.js'
 import {
   card,
+  held,
   openSettings,
   recorder,
+  requested,
   TEST_DEVICES,
   TEST_SECRETS,
   toasted,
 } from '../../../test/settings.js'
 import { keptSecrets } from './testSecrets.js'
-import { testDevicesInput, testDevicesLines } from './testDevices.js'
+import { testDevicesInput } from './testDevices.js'
 
 afterEach(() => cleanup())
 
@@ -31,13 +33,51 @@ const stored = {
 }
 
 describe('Settings → Test devices', () => {
-  it('reads the engine settings and writes them for testDevices.manage', async () => {
-    const write = recorder((body) => ({ status: 200, body }))
-    openSettings({ [`PUT ${TEST_DEVICES}`]: write.reply }, 'manager')
+  it('shows every setting in its field at once, and writes them for testDevices.manage', async () => {
+    // The master stores a host in lower case.
+    const write = recorder((body) => ({
+      status: 200,
+      body: { ...(body as object), installAppHosts: ['example.com'] },
+    }))
+    openSettings(
+      {
+        [TEST_DEVICES]: {
+          leaseMaxMinutes: 480,
+          reservationLeadHours: 24,
+          appleTeam: 'TEAM000000',
+          wdaBundlePrefix: 'com.example',
+          aiChecks: false,
+          aiMaxBudgetUsdPerCall: 2,
+          installAppHosts: ['a.example', 'b.example'],
+        },
+        [`PUT ${TEST_DEVICES}`]: write.reply,
+      },
+      'manager',
+    )
     const section = await card(/^Test devices/)
-    await within(section).findByText('Lease maximum: 480 minutes')
-    within(section).getByText('Apple team for test devices: none')
-    fireEvent.click(within(section).getByRole('button', { name: 'Edit' }))
+    await within(section).findByLabelText(/^Lease maximum/)
+    const values = (): string[] =>
+      [...section.querySelectorAll('input')].map((input) =>
+        input.type === 'checkbox' ? String(input.checked) : input.value,
+      )
+    assert.deepEqual(values(), [
+      '480',
+      '24',
+      'TEAM000000',
+      'com.example',
+      'false',
+      '2',
+      'a.example, b.example',
+    ])
+    assert.deepEqual(
+      within(section)
+        .getAllByRole('button')
+        .map((button) => button.textContent?.trim())
+        .filter((name) => /Edit|Cancel/.test(name ?? '')),
+      [],
+    )
+    within(section).getByText('Nodes get the keys set in Screens and AI keys.')
+    const button = within(section).getByRole('button', { name: 'Save' })
     type(section, /^Lease maximum/, '0')
     type(section, /^Reservation lead/, '721')
     type(section, /^AI budget/, '-1')
@@ -49,12 +89,14 @@ describe('Settings → Test devices', () => {
     type(section, /^Lease maximum/, '120')
     type(section, /^Reservation lead/, '48')
     type(section, /^Apple team/, 'TEAM123456')
+    type(section, /^WebDriverAgent bundle prefix/, '')
     type(section, /^AI budget/, '0.5')
-    type(section, /^installApp hosts/, 'example.com, cdn.example.com')
+    type(section, /^installApp hosts/, 'Example.com')
     fireEvent.click(
       within(section).getByRole('checkbox', { name: 'AI checks on' }),
     )
-    fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
+    button.focus()
+    fireEvent.click(button)
     await toasted('Test devices saved')
     assert.deepEqual(write.bodies, [
       {
@@ -63,15 +105,66 @@ describe('Settings → Test devices', () => {
         appleTeam: 'TEAM123456',
         aiChecks: true,
         aiMaxBudgetUsdPerCall: 0.5,
-        installAppHosts: ['example.com', 'cdn.example.com'],
+        installAppHosts: ['Example.com'],
       },
     ])
+    // What is stored, in the same form, with the focus where it was.
+    assert.equal(values().at(-1), 'example.com')
+    assert.equal(document.activeElement, button)
+  })
+
+  it('keeps what is typed while a save runs', async () => {
+    const save = held(200, {
+      leaseMaxMinutes: 111,
+      reservationLeadHours: 12,
+      aiChecks: false,
+      installAppHosts: ['example.com'],
+    })
+    const app = openSettings({ [`PUT ${TEST_DEVICES}`]: save.reply }, 'manager')
+    const section = await card(/^Test devices/)
+    await within(section).findByLabelText(/^Lease maximum/)
+    type(section, /^Lease maximum/, '111')
+    type(section, /^installApp hosts/, 'Example.com')
+    fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
+    await requested(app, `PUT ${TEST_DEVICES}`)
+    type(section, /^Reservation lead/, '33')
+    await act(async () => save.release())
+    await toasted('Test devices saved')
+    const value = (label: RegExp): string =>
+      (within(section).getByLabelText(label) as HTMLInputElement).value
+    assert.equal(value(/^Reservation lead/), '33')
+    assert.equal(value(/^Lease maximum/), '111')
+    assert.equal(value(/^installApp hosts/), 'example.com')
+  })
+
+  it('keeps what was typed when a save is refused, and its error grows in above Save', async () => {
+    openSettings(
+      {
+        [`PUT ${TEST_DEVICES}`]: {
+          status: 400,
+          body: { error: 'TEAM123456 is not one of the Apple teams' },
+        },
+      },
+      'manager',
+    )
+    const section = await card(/^Test devices/)
+    await within(section).findByLabelText(/^Apple team/)
+    type(section, /^Apple team/, 'TEAM123456')
+    fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
+    const refusal = await within(section).findByText(
+      'TEAM123456 is not one of the Apple teams',
+    )
+    assert.ok(refusal.closest('.m-grow')!.hasAttribute('data-open'))
+    assert.equal(
+      (within(section).getByLabelText(/^Apple team/) as HTMLInputElement).value,
+      'TEAM123456',
+    )
   })
 
   it('is shown only with testDevices.manage', async () => {
     openSettings({}, 'admin')
     await card(/^Test devices/)
-    await card(/^Test secrets/)
+    await card(/^Screens and AI keys/)
     cleanup()
     const { sessionWithout } = await import('../../../test/settings.js')
     const { shellReplies, renderApp, nodeInfo } = await import(
@@ -89,26 +182,7 @@ describe('Settings → Test devices', () => {
     assert.equal(document.getElementById('testSecrets') == null, true)
   })
 
-  it('says each setting as a line', () => {
-    assert.deepEqual(
-      testDevicesLines({
-        leaseMaxMinutes: 60,
-        reservationLeadHours: 1,
-        appleTeam: 'T',
-        wdaBundlePrefix: 'com.example',
-        aiChecks: true,
-        aiMaxBudgetUsdPerCall: 2,
-        installAppHosts: ['a.example'],
-      }),
-      [
-        'Lease maximum: 60 minutes',
-        'Reservation lead: 1 hours',
-        'Apple team for test devices: T',
-        'WebDriverAgent bundle prefix: com.example',
-        'AI checks: on, up to $2 a call',
-        'installApp hosts: a.example',
-      ],
-    )
+  it('takes a WebDriverAgent bundle prefix', () => {
     assert.equal(
       testDevicesInput({
         leaseMax: '1',
@@ -124,10 +198,10 @@ describe('Settings → Test devices', () => {
   })
 })
 
-describe('Settings → Test secrets', () => {
+describe('Settings → Screens and AI keys', () => {
   it('shows only whether each secret is set, never a value', async () => {
     openSettings({ [TEST_SECRETS]: stored }, 'manager')
-    const section = await card(/^Test secrets/)
+    const section = await card(/^Screens and AI keys/)
     await within(section).findByText('VNC and macOS passwords, as tester')
     assert.doesNotMatch(section.textContent!, /shaping/i)
     within(section).getByRole('button', { name: 'Clear Anthropic API key' })
@@ -143,7 +217,7 @@ describe('Settings → Test secrets', () => {
       { [TEST_SECRETS]: stored, [`PUT ${TEST_SECRETS}`]: write.reply },
       'manager',
     )
-    const section = await card(/^Test secrets/)
+    const section = await card(/^Screens and AI keys/)
     fireEvent.click(
       await within(section).findByRole('button', { name: 'Clear fp-w1' }),
     )
@@ -165,6 +239,125 @@ describe('Settings → Test secrets', () => {
         ai: {},
       },
     ])
+  })
+
+  it('names the card where its read loads and fails, and is the index’s last entry', async () => {
+    openSettings(
+      { [TEST_SECRETS]: { status: 500, body: { error: 'Down' } } },
+      'manager',
+    )
+    const section = await card(/^Screens and AI keys/)
+    await within(section).findByText(
+      /The screens and AI keys could not be read: Down/,
+    )
+    const index = screen.getByRole('navigation', { name: 'Settings sections' })
+    const last = within(index).getAllByRole('link').at(-1)!
+    assert.match(last.textContent!, /Screens and AI keys$/)
+    assert.equal(last.getAttribute('href'), '#testSecrets')
+  })
+
+  it('grows a saved screen’s row in, collapses a cleared one, and trades places with None yet', async () => {
+    const empty = { screens: {}, ai: {} }
+    const write = recorder(() => ({ status: 200, body: empty }))
+    const app = openSettings(
+      { [TEST_SECRETS]: stored, [`PUT ${TEST_SECRETS}`]: write.reply },
+      'manager',
+    )
+    const section = await card(/^Screens and AI keys/)
+    const row = (await within(section).findByText('fp-w1')).closest(
+      'li > .m-grow',
+    )!
+    assert.ok(row.hasAttribute('data-open'))
+    assert.equal(row.closest('[inert]'), null)
+    assert.equal(within(section).queryByText('None yet.'), null)
+    app.node.set(TEST_SECRETS, empty)
+    fireEvent.click(
+      within(section).getByRole('button', { name: 'Clear fp-w1' }),
+    )
+    const none = await within(section).findByText('None yet.')
+    assert.ok(none.closest('.m-grow')!.hasAttribute('data-open'))
+    await until(
+      () => within(section).queryByText('fp-w1') == null,
+      'the row gone once it closed',
+    )
+    // The AI key's row went back to its form, in the same list item.
+    const jev = within(section).getByRole('form', {
+      name: 'Set the Jev API key',
+    })
+    assert.ok(jev.closest('li > .m-resize'))
+    app.node.set(TEST_SECRETS, stored)
+    type(jev, /^Jev API key/, 'j')
+    fireEvent.click(within(jev).getByRole('button', { name: 'Save' }))
+    const again = await within(section).findByText('fp-w1')
+    await until(
+      () => again.closest('li > .m-grow')!.hasAttribute('data-open'),
+      'the row grown in',
+    )
+    await until(
+      () => within(section).queryByText('None yet.') == null,
+      'None yet gone',
+    )
+  })
+
+  it('a cleared screen’s row is out of reach while it collapses: the last one, and one of two', async () => {
+    const one = { screens: stored.screens, ai: {} }
+    const two = {
+      screens: { ...stored.screens, 'fp-w2': stored.screens['fp-w1'] },
+      ai: {},
+    }
+    for (const { before, after, name, closes } of [
+      {
+        before: one,
+        after: { screens: {}, ai: {} },
+        name: 'fp-w1',
+        closes: 'section > .m-grow',
+      },
+      { before: two, after: one, name: 'fp-w2', closes: 'li > .m-grow' },
+    ]) {
+      const write = recorder(() => ({ status: 200, body: after }))
+      const app = openSettings(
+        { [TEST_SECRETS]: before, [`PUT ${TEST_SECRETS}`]: write.reply },
+        'manager',
+      )
+      const section = await card(/^Screens and AI keys/)
+      const clear = await within(section).findByRole('button', {
+        name: `Clear ${name}`,
+      })
+      const grow = clear.closest<HTMLElement>(closes)!
+      grow.style.transitionDuration = '220ms'
+      app.node.set(TEST_SECRETS, after)
+      assert.equal(clear.closest('[inert]'), null)
+      fireEvent.click(clear)
+      await until(() => grow.hasAttribute('data-leaving'), 'it collapsing')
+      assert.ok(section.contains(clear) && clear.closest('[inert]'))
+      for (const row of section.querySelectorAll('[data-open] li'))
+        if (!row.contains(clear)) assert.equal(row.closest('[inert]'), null)
+      fireEvent.transitionEnd(grow, { propertyName: 'grid-template-rows' })
+      await until(() => !section.contains(clear), 'the row gone')
+      assert.equal(write.bodies.length, 1)
+      cleanup()
+    }
+  })
+
+  it('says why a Clear was refused, under its list', async () => {
+    openSettings(
+      {
+        [TEST_SECRETS]: stored,
+        [`PUT ${TEST_SECRETS}`]: { status: 403, body: { error: 'Not now' } },
+      },
+      'manager',
+    )
+    const section = await card(/^Screens and AI keys/)
+    for (const [region, name] of [
+      ['Screen credentials', 'Clear fp-w1'],
+      ['AI keys', 'Clear Anthropic API key'],
+    ] as const) {
+      const part = await within(section).findByRole('region', { name: region })
+      fireEvent.click(within(part).getByRole('button', { name }))
+      const why = await within(part).findByText('Not now')
+      assert.ok(why.closest('.m-grow')!.hasAttribute('data-open'))
+      assert.equal(why.closest('ul'), null)
+    }
   })
 
   it('sets a node’s screen credentials and an AI key', async () => {
@@ -209,7 +402,7 @@ describe('Settings → Test secrets', () => {
       },
       'manager',
     )
-    const section = await card(/^Test secrets/)
+    const section = await card(/^Screens and AI keys/)
     const screenForm = await within(section).findByRole('form', {
       name: 'Set a node’s screen credentials',
     })

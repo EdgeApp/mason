@@ -104,7 +104,7 @@ describe('Settings', () => {
         .filter((id) => ['host', 'cluster', 'storage'].includes(id)),
       ['host', 'cluster', 'storage'],
     )
-    // Logs right after Node types, then Test devices and Test secrets last;
+    // Logs right after Node types, then Test devices, and Screens and AI keys last;
     // there is no Browsers card (each node's editor sets its browsers).
     const cards = [...document.querySelectorAll('.m-settings__card[id]')].map(
       (section) => section.id,

@@ -390,7 +390,7 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: column; --m-gap: var(--m-space-5); gap: var(--m-gap); }
 .m-fieldset > legend { padding: 0; margin-bottom: var(--m-space-4); }
 .m-field { display: flex; flex-direction: column; --m-gap: var(--m-space-2); gap: var(--m-gap); min-width: 0; }
-.m-field__label { font-size: 0.8125rem; font-weight: 600; color: var(--m-text); display: flex; gap: var(--m-space-2); align-items: baseline; }
+.m-field__label { font-size: 0.8125rem; font-weight: 600; color: var(--m-text); display: flex; flex-wrap: wrap; gap: 0 var(--m-space-2); align-items: baseline; }
 .m-field__req { color: var(--m-danger-text); }
 .m-field__help { font-size: 0.8125rem; color: var(--m-text-secondary); margin: 0; }
 .m-field__error { font-size: 0.8125rem; color: var(--m-danger-text); margin: 0; display: flex; gap: var(--m-space-2); align-items: flex-start; }

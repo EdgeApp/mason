@@ -60,7 +60,8 @@ type Wait = 'transition' | 'animation'
  * `unclipped` it clips only while it moves or is closed, so the shadow of a
  * card in it shows. With `keep` it holds its children while closed too, inert
  * and hidden from assistive tech, for a table whose columns are as wide as
- * what their cells hold.
+ * what their cells hold. With `inertClosing` it is inert from the moment it
+ * starts to close, for content with a button that must not act twice.
  */
 export function Reveal({
   open,
@@ -68,6 +69,7 @@ export function Reveal({
   reach = false,
   unclipped = false,
   keep = false,
+  inertClosing = false,
   children,
 }: {
   open: boolean
@@ -78,6 +80,8 @@ export function Reveal({
   unclipped?: boolean
   /** Holds its children once closed, out of reach. */
   keep?: boolean
+  /** Out of reach as soon as it starts to close. */
+  inertClosing?: boolean
   children?: ReactNode
 }): JSX.Element {
   const wrapper = useRef<HTMLDivElement>(null)
@@ -147,7 +151,7 @@ export function Reveal({
         <div
           ref={pad}
           className="m-grow__pad"
-          inert={kept}
+          inert={kept || (inertClosing && !open)}
           aria-hidden={kept || undefined}
         >
           {open ? children : leaving || kept ? last.current : null}

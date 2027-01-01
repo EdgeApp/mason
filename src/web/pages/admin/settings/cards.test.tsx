@@ -298,34 +298,39 @@ describe('Settings → Host', () => {
   })
 })
 
+/** A card's Edit and Cancel buttons: none on a card whose fields are always shown. */
+const folds = (scope: HTMLElement): HTMLElement[] =>
+  within(scope).queryAllByRole('button', { name: /^(Edit|Cancel)$/ })
+
 describe('Settings → Cluster', () => {
-  it('reads the offline grace, and an administrator edits it in whole hours from 1 to 720', async () => {
+  it('shows an administrator the grace and the certificates’ hours in their fields at once, and saves whole hours from 1 to 720', async () => {
     const save = held(200, { offlineGraceHours: 24 })
     const app = openSettings({ [`PUT ${CLUSTER}`]: save.reply })
     const cluster = await card('Cluster')
-    await within(cluster).findByText('Offline grace: 72 hours')
+    const field = (await within(cluster).findByLabelText(
+      /Offline grace hours/,
+    )) as HTMLInputElement
+    assert.equal(field.value, '72')
+    const certificates = within(cluster).getByLabelText(
+      /SSH certificate hours/,
+    ) as HTMLInputElement
+    assert.equal(certificates.value, '24')
+    assert.deepEqual(folds(cluster), [])
+    assert.equal(within(cluster).queryByText('Offline grace: 72 hours'), null)
     assert.equal(
       within(cluster).queryByText('Administrators change this'),
       null,
     )
-    fireEvent.click(within(cluster).getByRole('button', { name: 'Edit' }))
-    const field = within(cluster).getByLabelText(/Offline grace hours/)
-    assert.equal((field as HTMLInputElement).value, '72')
-    assert.equal(within(cluster).queryByRole('button', { name: 'Edit' }), null)
-    assert.equal(within(cluster).queryByText('Offline grace: 72 hours'), null)
+    const button = within(cluster).getByRole('button', { name: 'Save' })
     for (const wrong of ['0', '721', '1.5', '', 'x']) {
       type(cluster, /Offline grace hours/, wrong)
-      fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
+      fireEvent.click(button)
       within(cluster).getByText('Enter whole hours from 1 to 720.')
     }
     assert.equal(save.bodies.length, 0)
     assert.ok(!app.node.requests.includes(`PUT ${CLUSTER}`))
-    // Cancel backs out and keeps the stored grace.
-    fireEvent.click(within(cluster).getByRole('button', { name: 'Cancel' }))
-    within(cluster).getByText('Offline grace: 72 hours')
-    fireEvent.click(within(cluster).getByRole('button', { name: 'Edit' }))
-    type(cluster, /Offline grace hours/, '24')
-    const button = within(cluster).getByRole('button', { name: 'Save' })
+    type(cluster, /Offline grace hours/, ' 24 ')
+    button.focus()
     fireEvent.click(button)
     await requested(app, `PUT ${CLUSTER}`)
     assert.equal(button.getAttribute('aria-busy'), 'true')
@@ -333,8 +338,10 @@ describe('Settings → Cluster', () => {
     await act(async () => save.release())
     await toasted('Cluster saved')
     assert.deepEqual(save.bodies, [{ offlineGraceHours: 24 }])
-    await within(cluster).findByText('Offline grace: 24 hours')
-    within(cluster).getByRole('button', { name: 'Edit' })
+    // The same fields, with what is stored; the focus stays on Save.
+    assert.equal(within(cluster).getByLabelText(/Offline grace hours/), field)
+    assert.equal(field.value, '24')
+    assert.equal(document.activeElement, button)
   })
 
   it('keeps a refusal in the form, and shows Retry after a failed read', async () => {
@@ -345,44 +352,103 @@ describe('Settings → Cluster', () => {
       },
     })
     const cluster = await card('Cluster')
-    fireEvent.click(
-      await within(cluster).findByRole('button', { name: 'Edit' }),
-    )
+    await within(cluster).findByLabelText(/Offline grace hours/)
+    type(cluster, /Offline grace hours/, '12')
     fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
-    await within(cluster).findByText(
+    const refusal = await within(cluster).findByText(
       'Only an administrator changes the cluster',
     )
-    within(cluster).getByLabelText(/Offline grace hours/)
+    assert.ok(refusal.closest('.m-grow')!.hasAttribute('data-open'))
+    assert.equal(
+      (
+        within(cluster).getByLabelText(
+          /Offline grace hours/,
+        ) as HTMLInputElement
+      ).value,
+      '12',
+    )
     cleanup()
     const app = openSettings({
       [CLUSTER]: { status: 500, body: { error: 'Down' } },
     })
     const failed = await card('Cluster')
     await within(failed).findByText(/The cluster could not be read: Down/)
-    assert.equal(within(failed).queryByRole('button', { name: 'Edit' }), null)
+    assert.equal(within(failed).queryByRole('form'), null)
     app.node.set(CLUSTER, { offlineGraceHours: 1 })
     fireEvent.click(within(failed).getByRole('button', { name: 'Retry' }))
-    await within(failed).findByText('Offline grace: 1 hour')
+    assert.equal(
+      (
+        (await within(failed).findByLabelText(
+          /Offline grace hours/,
+        )) as HTMLInputElement
+      ).value,
+      '1',
+    )
   })
 
-  it('a manager reads the grace, with no Edit button', async () => {
+  it('keeps what is typed while a save runs', async () => {
+    const save = held(200, { offlineGraceHours: 24, sshCertHours: 30 })
+    const app = openSettings({ [`PUT ${CLUSTER}`]: save.reply })
+    const cluster = await card('Cluster')
+    await within(cluster).findByLabelText(/Offline grace hours/)
+    type(cluster, /Offline grace hours/, '24')
+    type(cluster, /SSH certificate hours/, '30')
+    const button = within(cluster).getByRole('button', { name: 'Save' })
+    fireEvent.click(button)
+    await requested(app, `PUT ${CLUSTER}`)
+    type(cluster, /SSH certificate hours/, '44')
+    await act(async () => save.release())
+    await toasted('Cluster saved')
+    const value = (label: RegExp): string =>
+      (within(cluster).getByLabelText(label) as HTMLInputElement).value
+    assert.equal(value(/SSH certificate hours/), '44')
+    assert.equal(value(/Offline grace hours/), '24')
+  })
+
+  it('sends certificate hours set back to 24 after a save, also when the read after it fails', async () => {
+    const save = recorder((body) => ({ status: 200, body }))
+    const app = openSettings({
+      [CLUSTER]: { offlineGraceHours: 72 },
+      [`PUT ${CLUSTER}`]: save.reply,
+    })
+    const cluster = await card('Cluster')
+    await within(cluster).findByLabelText(/SSH certificate hours/)
+    app.node.set(CLUSTER, () => ({ status: 500, body: { error: 'down' } }))
+    for (const hours of ['48', '24']) {
+      type(cluster, /SSH certificate hours/, hours)
+      fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
+      await until(
+        () =>
+          save.bodies.some(
+            (body) =>
+              (body as { sshCertHours?: number }).sshCertHours ===
+              Number(hours),
+          ),
+        `${hours} sent`,
+      )
+      await within(cluster).findByRole('button', { name: 'Save' })
+    }
+    assert.deepEqual(save.bodies, [
+      { offlineGraceHours: 72, sshCertHours: 48 },
+      { offlineGraceHours: 72, sshCertHours: 24 },
+    ])
+  })
+
+  it('a manager reads the grace and the certificates’ hours, with no form', async () => {
     openSettings({ [CLUSTER]: { offlineGraceHours: 48 } }, 'manager')
     const cluster = await card('Cluster')
     await within(cluster).findByText('Offline grace: 48 hours')
+    within(cluster).getByText('SSH certificates last 24 hours')
     within(cluster).getByText('Administrators change this')
-    assert.equal(within(cluster).queryByRole('button', { name: 'Edit' }), null)
+    assert.deepEqual(folds(cluster), [])
     assert.equal(within(cluster).queryByRole('form'), null)
   })
 
-  it('reads how long SSH certificates last, 24 hours with none stored, and an administrator sets it from 24 to 720', async () => {
+  it('sets how long SSH certificates last, from 24 hours to 720', async () => {
     const save = held(200, { offlineGraceHours: 72, sshCertHours: 48 })
     const app = openSettings({ [`PUT ${CLUSTER}`]: save.reply })
     const cluster = await card('Cluster')
-    await within(cluster).findByText('SSH certificates last 24 hours')
-    within(cluster).getByText('Offline grace: 72 hours')
-    fireEvent.click(within(cluster).getByRole('button', { name: 'Edit' }))
-    const field = within(cluster).getByLabelText(/SSH certificate hours/)
-    assert.equal((field as HTMLInputElement).value, '24')
+    await within(cluster).findByLabelText(/SSH certificate hours/)
     for (const wrong of ['23', '721', '30.5', '']) {
       type(cluster, /SSH certificate hours/, wrong)
       fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
@@ -396,7 +462,6 @@ describe('Settings → Cluster', () => {
     await act(async () => save.release())
     await toasted('Cluster saved')
     assert.deepEqual(save.bodies, [{ offlineGraceHours: 72, sshCertHours: 48 }])
-    await within(cluster).findByText('SSH certificates last 48 hours')
   })
 
   it('sends stored certificate hours back with the grace', async () => {
@@ -406,8 +471,10 @@ describe('Settings → Cluster', () => {
       [`PUT ${CLUSTER}`]: save.reply,
     })
     const cluster = await card('Cluster')
-    await within(cluster).findByText('SSH certificates last 96 hours')
-    fireEvent.click(within(cluster).getByRole('button', { name: 'Edit' }))
+    const certificates = (await within(cluster).findByLabelText(
+      /SSH certificate hours/,
+    )) as HTMLInputElement
+    assert.equal(certificates.value, '96')
     type(cluster, /Offline grace hours/, '5')
     fireEvent.click(within(cluster).getByRole('button', { name: 'Save' }))
     await requested(app, `PUT ${CLUSTER}`)

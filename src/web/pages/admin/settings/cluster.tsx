@@ -3,7 +3,7 @@
 // cache, and a worker honours its copy of the keys, while they cannot reach
 // the master; SSH certificates for test machines last sshCertHours (24 when
 // none is stored). Everyone with settings.change reads them as sentences;
-// only an administrator (signIn.change) edits them, in whole hours: the
+// an administrator (signIn.change) has their form, in whole hours: the
 // grace from 1 to 720, the certificates from 24 to 720.
 import { useState, type FormEvent, type JSX } from 'react'
 import {
@@ -15,8 +15,10 @@ import { useApi } from '../../../api/context.js'
 import { useResource } from '../../../hooks/useResource.js'
 import { Button } from '../../../ui/Button.js'
 import { TextInput } from '../../../ui/Field.js'
+import { Resize } from '../../../ui/Grow.js'
 import { useToast } from '../../../ui/Toast.js'
-import { Failure, Read, SettingsCard, useActions } from './parts.js'
+import { readState } from '../nodes/parts.js'
+import { Read, RevealedFailure, SettingsCard, useActions } from './parts.js'
 
 /** The grace's bounds, in hours: an hour to 30 days. */
 export const GRACE_MIN = 1
@@ -58,19 +60,20 @@ export function graceHours(text: string): number | undefined {
 function ClusterForm({
   cluster,
   done,
-  cancel,
 }: {
   cluster: ClusterSetting
   done: () => void
-  cancel: () => void
 }): JSX.Element {
   const client = useApi()
   const toast = useToast()
   const actions = useActions()
   const [text, setText] = useState(String(cluster.offlineGraceHours))
   const [error, setError] = useState<string | undefined>()
-  const shown = String(cluster.sshCertHours ?? CERT_MIN)
-  const [certText, setCertText] = useState(shown)
+  const [certText, setCertText] = useState(
+    String(cluster.sshCertHours ?? CERT_MIN),
+  )
+  // A save here stored the hours: `cluster` says so only once it is read again.
+  const [certStored, setCertStored] = useState(false)
   const [certError, setCertError] = useState<string | undefined>()
   const submit = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
@@ -79,14 +82,25 @@ function ClusterForm({
     setError(hours == null ? 'Enter whole hours from 1 to 720.' : undefined)
     setCertError(cert == null ? 'Enter whole hours from 24 to 720.' : undefined)
     if (hours == null || cert == null) return
-    const named = cluster.sshCertHours != null || certText.trim() !== shown
+    const named =
+      certStored || cluster.sshCertHours != null || cert !== CERT_MIN
     const ok = await actions.run('cluster', async () => {
-      await client.put(settingsPath('cluster'), asClusterSetting, {
-        body: {
-          offlineGraceHours: hours,
-          ...(named ? { sshCertHours: cert } : {}),
+      const stored = await client.put(
+        settingsPath('cluster'),
+        asClusterSetting,
+        {
+          body: {
+            offlineGraceHours: hours,
+            ...(named ? { sshCertHours: cert } : {}),
+          },
         },
-      })
+      )
+      if (stored.sshCertHours != null) setCertStored(true)
+      // A field changed since the save began keeps what it holds.
+      setText((now) => (now === text ? String(stored.offlineGraceHours) : now))
+      setCertText((now) =>
+        now === certText ? String(stored.sshCertHours ?? CERT_MIN) : now,
+      )
     })
     if (!ok) return
     toast({ text: 'Cluster saved', icon: 'check_circle' })
@@ -123,11 +137,8 @@ function ClusterForm({
           required
         />
       </div>
-      <Failure actions={actions} name="cluster" />
+      <RevealedFailure actions={actions} name="cluster" />
       <div className="m-form__actions">
-        <Button variant="secondary" onClick={cancel}>
-          Cancel
-        </Button>
         <Button
           variant="primary"
           type="submit"
@@ -141,73 +152,56 @@ function ClusterForm({
   )
 }
 
-/** Settings → Cluster: the grace and the certificates' hours, and their form for an administrator. */
+/** Settings → Cluster: the grace and the certificates' hours, as an administrator's form or as sentences. */
 export function ClusterCard({
   admin,
 }: {
-  /** An administrator (signIn.change): Edit, else only the sentence. */
+  /** An administrator (signIn.change): the form, else the sentences. */
   admin: boolean
 }): JSX.Element {
   const read = useResource(settingsPath('cluster'), asClusterSetting)
-  const [editing, setEditing] = useState(false)
   return (
     <SettingsCard
       id="cluster"
       icon="lan"
       title="Cluster"
       actions={
-        admin ? (
-          !editing &&
-          read.data != null && (
-            <Button
-              variant="tinted"
-              size="sm"
-              icon="edit"
-              onClick={() => setEditing(true)}
-            >
-              Edit
-            </Button>
-          )
-        ) : (
+        !admin && (
           <span className="m-t-subhead m-tertiary">
             Administrators change this
           </span>
         )
       }
     >
-      <Read read={read} what="The cluster">
-        {(cluster) => (
-          <>
-            <div className="m-card__body m-stack">
-              <p className="m-t-callout m-secondary">
-                How long the host serves from its cache, and a worker trusts its
-                copy of the keys, while they cannot reach the master. Past it
-                they answer only that the master is away.
-              </p>
-              {!editing && (
-                <>
-                  <p className="m-t-callout m-settings__readonly">
-                    {graceSentence(cluster)}
+      <Resize>
+        <div className="m-swap" key={readState(read)}>
+          <Read read={read} what="The cluster">
+            {(cluster) => (
+              <div>
+                <div className="m-card__body">
+                  <p className="m-t-callout m-secondary">
+                    How long the host serves from its cache, and a worker trusts
+                    its copy of the keys, while they cannot reach the master.
+                    Past it they answer only that the master is away.
                   </p>
-                  <p className="m-t-callout m-settings__readonly">
-                    {certSentence(cluster)}
-                  </p>
-                </>
-              )}
-            </div>
-            {admin && editing && (
-              <ClusterForm
-                cluster={cluster}
-                cancel={() => setEditing(false)}
-                done={() => {
-                  setEditing(false)
-                  read.reload()
-                }}
-              />
+                </div>
+                {admin ? (
+                  <ClusterForm cluster={cluster} done={read.reload} />
+                ) : (
+                  <div className="m-card__body m-stack">
+                    <p className="m-t-callout m-settings__readonly">
+                      {graceSentence(cluster)}
+                    </p>
+                    <p className="m-t-callout m-settings__readonly">
+                      {certSentence(cluster)}
+                    </p>
+                  </div>
+                )}
+              </div>
             )}
-          </>
-        )}
-      </Read>
+          </Read>
+        </div>
+      </Resize>
     </SettingsCard>
   )
 }

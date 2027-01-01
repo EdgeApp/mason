@@ -940,7 +940,7 @@ export function NodeEditor({
                         waitingIds.has(COMPUTER_DEVICE)
                           ? `${WAITING}.`
                           : screenSecrets == null
-                            ? 'Its screen credentials are not set: set them in Settings → Test secrets.'
+                            ? 'Its screen credentials are not set: set them in Settings → Screens and AI keys.'
                             : 'Its screen credentials are set.'
                       }
                     />

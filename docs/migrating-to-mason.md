@@ -174,7 +174,8 @@ MASON_DAEMON=my-tests mason daemon stop
 ```
 
 On a masond node, the computer device's credentials come from the
-master's test secrets, not a local file.
+master, where **Settings → Screens and AI keys** sets them, not from a
+local file.
 
 ## 6. The JavaScript client
 
