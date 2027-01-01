@@ -94,9 +94,17 @@ function statusBanner(
 /**
  * The shell's banners above every page, from `GET /api/v2/status` (and its
  * live updates): master unreachable, the backup reminder, test endpoints;
- * live updates unavailable; on narrow, a degraded cluster.
+ * live updates unavailable; on narrow, a degraded cluster. `overlay` is
+ * their form over content that fills the window, with that page's own as
+ * `more`.
  */
-export function ShellBanners(): JSX.Element | null {
+export function ShellBanners({
+  overlay = false,
+  more = [],
+}: {
+  overlay?: boolean
+  more?: readonly BannerItem[] | undefined
+} = {}): JSX.Element | null {
   const { status, reloadStatus, nav } = useShell()
   const live = useLiveState()
   const narrow = useMedia(NARROW)
@@ -149,5 +157,12 @@ export function ShellBanners(): JSX.Element | null {
         </Banner>
       ),
     })
-  return <Banners items={items} />
+  return (
+    <Banners
+      // In a page what the first status names is drawn with it, at once.
+      key={!overlay && status == null ? 'waiting' : 'known'}
+      items={[...items, ...more]}
+      overlay={overlay}
+    />
+  )
 }

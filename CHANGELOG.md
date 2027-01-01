@@ -3,6 +3,7 @@
 ## Unreleased
 
 - added: On the Nodes page each node's card draws its last hour of load in one graph: CPU and memory against the left scale, upload and download against the right, which follows the bandwidth used from 100 Mbps up. A pointer, a finger or the arrow keys read a moment. CPU, Memory and Network switches over the cards turn lines on and off in every graph.
+- changed: The notices over a page's content open, close, come and go smoothly on every page, and what is below them moves along. Only what shows as the page opens is there at once.
 
 ## 2.19.0 (2026-12-31)
 

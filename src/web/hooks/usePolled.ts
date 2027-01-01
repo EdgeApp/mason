@@ -25,7 +25,7 @@ export const pollDelay = (base: number, failures: number): number =>
   Math.min(base * 2 ** failures, MAX_POLL_BACKOFF_MS)
 
 /** Whether the page is hidden (another tab, a minimized window), as it changes. */
-function usePageHidden(): boolean {
+export function usePageHidden(): boolean {
   const [hidden, setHidden] = useState(() => document.hidden)
   useEffect(() => {
     const changed = (): void => setHidden(document.hidden)
