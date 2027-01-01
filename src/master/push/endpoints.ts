@@ -39,7 +39,10 @@ export type Resolve = (hostname: string) => Promise<LookupAddress[]>
 
 /** How long a push service has, in milliseconds. */
 export interface PushTimeouts {
-  /** To connect, its name's lookup and TLS included. */
+  /**
+   * To connect, its name's lookup and TLS included: room for three addresses
+   * that do not answer (`CONNECT_ATTEMPT_MS` each) before one that does.
+   */
   connect: number
   /** To answer, the connection included. */
   answer: number
@@ -47,8 +50,8 @@ export interface PushTimeouts {
   stop: number
 }
 export const PUSH_TIMEOUTS: PushTimeouts = {
-  connect: 5_000,
-  answer: 10_000,
+  connect: 12_000,
+  answer: 17_000,
   stop: 3_000,
 }
 

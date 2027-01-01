@@ -171,6 +171,9 @@ export class Stream extends EventEmitter {
   end(): void {
     if (this.sendEnded || this.aborted != null) return
     this.sendEnded = true
+    // A writer still waiting for credit gets none once the stream is
+    // forgotten: its write fails now, as one after the end does.
+    for (const wake of this.waiters.splice(0)) wake()
     this.link.sendMessage({ kind: 'stream', op: 'end', stream: this.id })
     if (this.receiveEnded) this.link.forgetStream(this.id)
   }

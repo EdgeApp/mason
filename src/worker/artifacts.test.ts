@@ -4,13 +4,16 @@ import { createHash, randomBytes } from 'node:crypto'
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs'
+import { once } from 'node:events'
 import path from 'node:path'
 import { describe, it } from 'mocha'
-import { Link, LinkError, type Stream } from '../link/link.js'
+import { Link, LinkError, STREAM_WINDOW, type Stream } from '../link/link.js'
 import { memoryPair } from '../link/wire.js'
 import type { StageAssignment } from '../pipeline/assignment.js'
 import { desktop, manifest, zip } from '../upload/fixtures.test.js'
@@ -135,6 +138,7 @@ describe('Worker artifact calls', function () {
       } as StageAssignment,
       dir,
       scratch: path.join(dir, '.scratch'),
+      signal: new AbortController().signal,
       request: async (): Promise<never> => {
         throw new LinkError('The master is not connected', 'closed')
       },
@@ -450,6 +454,187 @@ describe('Worker artifact calls', function () {
     )
   })
 
+  it('U12.14 saves a file larger than a stream’s window when the host was away at the first try: an answer before the file is sent ends the sending', async () => {
+    // Random, so the archive stays over the 1 MiB a writer may send unread.
+    const big = randomBytes(3 * 1024 * 1024)
+    for (const waiting of [true, false]) {
+      let tries = 0
+      let whole = 0
+      const [a, b] = memoryPair()
+      const reply = async (stream: Stream, status: number): Promise<void> => {
+        await stream.write(
+          Buffer.from(`${JSON.stringify({ status })}\n{"error":"no host"}`),
+        )
+        stream.end()
+      }
+      new Link(a, {
+        localRole: 'master',
+        peerRole: 'worker',
+        dialer: true,
+        methods: {
+          streams: {
+            'artifacts.save': async (stream): Promise<void> => {
+              tries++
+              if (tries === 3) {
+                whole = (await stream.collect()).length
+                await reply(stream, 201)
+                return
+              }
+              if (waiting) {
+                // The worker has sent its whole window and waits for more.
+                stream.holdCredit()
+                let got = 0
+                await new Promise<void>((resolve) =>
+                  stream.on('data', (chunk: Buffer) => {
+                    got += chunk.length
+                    if (got === STREAM_WINDOW) resolve()
+                  }),
+                )
+              }
+              await reply(stream, 503)
+            },
+          },
+        },
+      })
+      const worker = new Link(b, {
+        localRole: 'worker',
+        peerRole: 'master',
+        dialer: false,
+        methods: {},
+      })
+      const ctx = context({
+        stream: (method, params) => worker.openStream(method, params),
+      })
+      writeFileSync(path.join(ctx.dir, 'big.bin'), big)
+      await save(ctx, 'big', 'big.bin', {})
+      assert.equal(tries, 3)
+      assert(whole > big.length * 0.99, String(whole))
+      // Said once, however many tries the outage takes.
+      assert.equal(
+        ctx.logs.filter((line) =>
+          line.includes('The host is unreachable (no host)'),
+        ).length,
+        1,
+      )
+      assert.doesNotMatch(ctx.logs.join(''), /The master is unreachable/)
+      worker.close()
+    }
+  })
+
+  it('U12.14 reports a refusal that comes before a large file is sent, and does not send it again', async () => {
+    let tries = 0
+    const [a, b] = memoryPair()
+    new Link(a, {
+      localRole: 'master',
+      peerRole: 'worker',
+      dialer: true,
+      methods: {
+        streams: {
+          'artifacts.save': async (stream): Promise<void> => {
+            tries++
+            await stream.write(
+              Buffer.from('{"status":403}\n{"error":"Another run"}'),
+            )
+            stream.end()
+          },
+        },
+      },
+    })
+    const worker = new Link(b, {
+      localRole: 'worker',
+      peerRole: 'master',
+      dialer: false,
+      methods: {},
+    })
+    const ctx = context({
+      stream: (method, params) => worker.openStream(method, params),
+    })
+    writeFileSync(path.join(ctx.dir, 'big.bin'), randomBytes(3 * 1024 * 1024))
+    await assert.rejects(save(ctx, 'big', 'big.bin', {}), /Another run/)
+    assert.equal(tries, 1)
+    worker.close()
+  })
+
+  it('U12.14 ends with the stage’s reason when it is cancelled, while the host is away and in the middle of an upload', async () => {
+    for (const away of [true, false]) {
+      let tries = 0
+      let ended: string | undefined
+      let cancelled = 0
+      const cancel = new AbortController()
+      const [a, b] = memoryPair()
+      new Link(a, {
+        localRole: 'master',
+        peerRole: 'worker',
+        dialer: true,
+        methods: {
+          streams: {
+            'artifacts.save': async (stream): Promise<void> => {
+              tries++
+              stream.once('abort', (reason: string) => (ended = reason))
+              if (away) {
+                await stream.write(Buffer.from('{"status":503}\n{}'))
+                stream.end()
+              } else stream.holdCredit()
+              setTimeout(() => {
+                cancelled = Date.now()
+                cancel.abort(new Error('Cancelled by the master'))
+              }, 100)
+            },
+          },
+        },
+      })
+      const worker = new Link(b, {
+        localRole: 'worker',
+        peerRole: 'master',
+        dialer: false,
+        methods: {},
+      })
+      const ctx = context({
+        signal: cancel.signal,
+        stream: (method, params) => worker.openStream(method, params),
+      })
+      writeFileSync(path.join(ctx.dir, 'big.bin'), randomBytes(3 * 1024 * 1024))
+      await assert.rejects(
+        save(ctx, 'big', 'big.bin', {}),
+        /Cancelled by the master/,
+      )
+      // The wait between tries is 1.5 s at the least.
+      const took = Date.now() - cancelled
+      assert(took < 1000, String(took))
+      assert.equal(tries, 1)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      assert.equal(ended, away ? undefined : 'The stage has ended')
+      assert.deepEqual(readdirSync(ctx.scratch), [])
+      worker.close()
+    }
+  })
+
+  it('U12.14 stops packing a large file when the stage ends, with its reason', async () => {
+    const cancel = new AbortController()
+    const ctx = context({
+      signal: cancel.signal,
+      // Where tar skips the file's holes it is done at once: the wait for
+      // the master is what ends then.
+      stream: () => {
+        throw new LinkError('Link closed', 'closed')
+      },
+      connected: async () => {
+        await once(cancel.signal, 'abort')
+      },
+    })
+    // Sparse: nothing on the disk, and minutes of zeros to compress.
+    const file = path.join(ctx.dir, 'large.log')
+    writeFileSync(file, '')
+    truncateSync(file, 256 * 1024 ** 3)
+    const saving = assert.rejects(
+      save(ctx, 'log', 'large.log', {}),
+      /The stage has ended/,
+    )
+    setTimeout(() => cancel.abort(new Error('The stage has ended')), 300)
+    await saving
+    assert.deepEqual(readdirSync(ctx.scratch), [])
+  })
+
   it('U12.14 continues a download after a dropped link from the bytes it has, or takes the whole file again from an older master', async () => {
     const packed = root()
     mkdirSync(path.join(packed, 'report'))
@@ -518,6 +703,74 @@ describe('Worker artifact calls', function () {
       )
       worker.close()
     }
+  })
+
+  it('U12.14 a download that gets further after each drop waits no longer each time', async () => {
+    const packed = root()
+    writeFileSync(path.join(packed, 'data.bin'), randomBytes(50_000))
+    const archive = path.join(packed, 'data.tar.gz')
+    execFileSync('tar', ['-czf', archive, '-C', packed, 'data.bin'])
+    const bytes = readFileSync(archive)
+    const at: number[] = []
+    const [a, b] = memoryPair()
+    new Link(a, {
+      localRole: 'master',
+      peerRole: 'worker',
+      dialer: true,
+      methods: {
+        streams: {
+          'artifacts.download': async (stream, params): Promise<void> => {
+            at.push(Date.now())
+            await stream.collect()
+            const { offset = 0 } = params as { offset?: number }
+            const whole = at.length === 4
+            await stream.write(
+              Buffer.concat([
+                Buffer.from(`{"status":${offset === 0 ? 200 : 206}}\n`),
+                bytes.subarray(offset, whole ? undefined : offset + 10_000),
+              ]),
+            )
+            if (whole) stream.end()
+            else
+              stream.abort(at.length === 2 ? 'EIO: i/o error' : 'Link closed')
+          },
+        },
+      },
+    })
+    const worker = new Link(b, {
+      localRole: 'worker',
+      peerRole: 'master',
+      dialer: false,
+      methods: {},
+    })
+    const ctx = context({
+      request: async <T>(): Promise<T> =>
+        ({
+          grant: 'g',
+          digest: createHash('sha256').update(bytes).digest('hex'),
+          size: bytes.length,
+          name: 'results',
+        }) as T,
+      stream: (method, params) => worker.openStream(method, params),
+    })
+    const { random } = Math
+    Math.random = (): number => 0.5
+    try {
+      await fetchArtifacts(ctx, { workflow: 'build', name: 'results' }, 'got')
+    } finally {
+      Math.random = random
+      worker.close()
+    }
+    assert.deepEqual(
+      ctx.logs.flatMap((line) => /^(.*); waiting to/.exec(line)?.[1] ?? []),
+      [
+        'The master is unreachable',
+        'The transfer was cut off (EIO: i/o error)',
+        'The master is unreachable',
+      ],
+    )
+    // Waits that grew would make the third four times the first.
+    assert(at[3]! - at[2]! < 2.5 * (at[1]! - at[0]!), at.join(' '))
   })
 
   it('U12.14/U12.9 waits for the master before fetching, unpacks what it relays, reports a refusal, and journals test results while it is away', async () => {

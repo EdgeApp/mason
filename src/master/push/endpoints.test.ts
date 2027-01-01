@@ -294,10 +294,10 @@ describe('Posting to a push service', () => {
       signal,
     )
 
-  it('U15 gives a service 5 seconds to connect, 10 to answer, and 3 when the master stops', () => {
+  it('U15 gives a service 12 seconds to connect, 17 to answer, and 3 when the master stops', () => {
     assert.deepEqual(PUSH_TIMEOUTS, {
-      connect: 5_000,
-      answer: 10_000,
+      connect: 12_000,
+      answer: 17_000,
       stop: 3_000,
     })
   })

@@ -22,6 +22,7 @@ import { PAIR_LABEL } from '../addresses/settings.js'
 import { Conflict, NotFound } from '../api.js'
 import {
   isPendingEvent,
+  isAssignLate,
   isTransient,
   isUnassignLate,
   type MachineSpec,
@@ -274,6 +275,13 @@ const READY_CHECK_MS = 15_000
  * and a 30 s reaper tick, with margin, so the replacement always comes first.
  */
 const READY_GRACE_MS = 180_000
+
+/**
+ * How long the stuck reaper leaves a machine whose address pair is being
+ * assigned: 5 minutes for the address and droplet to settle and 90 s for the
+ * assign itself, with margin. A try that hangs past it is reaped.
+ */
+const ATTACH_TRY_MS = 10 * 60_000
 
 /** The shortest provider retry hint a create retry waits; a shorter one waits the backoff. */
 const MIN_HINT_MS = 1000
@@ -788,6 +796,8 @@ export class TestMachines extends EventEmitter {
   private readonly destroys = new Map<string, Promise<void>>()
   /** Machines the provider is making, until its answer is recorded. */
   private readonly making = new Map<string, Promise<void>>()
+  /** When the try began that is assigning a machine's address pair now. */
+  private readonly attaching = new Map<string, number>()
   /**
    * When the provider's answer came, by machine still creating: the stuck
    * window runs from then, so an hour's image pull on a VM host is not
@@ -1701,17 +1711,7 @@ export class TestMachines extends EventEmitter {
       // first SSH attempt and the init script.
       if (!attached) {
         attached = true
-        try {
-          await this.options.addresses?.()?.attach(id)
-        } catch (error) {
-          await this.destroy(
-            masterActor('master create-failed'),
-            id,
-            `create-failed: ${(error as Error).message}`,
-          )
-          return
-        }
-        if (this.creating(id) == null) return
+        if (!(await this.attachPair(id))) return
         // An assign can take minutes (a droplet still settling refuses it)
         // and no probe runs meanwhile: the window starts after it.
         if (this.readySince.has(id)) this.readySince.set(id, this.now())
@@ -1756,6 +1756,54 @@ export class TestMachines extends EventEmitter {
         return
       }
       await this.probeWait(id, readyGapMs)
+    }
+  }
+
+  /**
+   * Assigns a machine's held pair. A failure that passes by itself (no
+   * answer, a rate limit, a 5xx, an assign not done in its 90 s) is tried
+   * again as a create's is (`retryWait`), while the next try starts within
+   * the stuck window since the provider made the machine: the pair is still
+   * held, and the address is read before each assign, so one that took
+   * although its answer was lost is not posted again. Any other failure, or
+   * one past the window, destroys the machine. False when it was destroyed
+   * or the master stopped.
+   */
+  private async attachPair(id: string): Promise<boolean> {
+    const since = this.madeAt.get(id) ?? this.now()
+    const deadline = since + (this.options.stuckMs ?? 15 * 60_000)
+    for (let attempt = 1; ; attempt++) {
+      try {
+        this.attaching.set(id, this.now())
+        try {
+          await this.options.addresses?.()?.attach(id)
+        } finally {
+          this.attaching.delete(id)
+        }
+        return this.creating(id) != null
+      } catch (error) {
+        // Destroyed meanwhile, or the master stopped: its next start asks again.
+        if (this.creating(id) == null) return false
+        const message = (error as Error).message
+        const waitMs =
+          isTransient(error) || isAssignLate(error)
+            ? this.retryWait(error, attempt, deadline)
+            : undefined
+        if (waitMs == null) {
+          await this.destroy(
+            masterActor('master create-failed'),
+            id,
+            `create-failed: ${message}${attempt > 1 ? ` (after ${attempt} attempts)` : ''}`,
+          )
+          return false
+        }
+        this.lastFailure.set(id, message)
+        this.log(
+          `Test machine ${id}: assigning its address pair failed: ${message}; trying again in ${waitMs / 1000} s`,
+        )
+        await this.backoff(id, waitMs)
+        if (this.creating(id) == null) return false
+      }
     }
   }
 
@@ -2631,6 +2679,10 @@ export class TestMachines extends EventEmitter {
           )
             .filter((row) => {
               if (this.making.has(row.id)) return false
+              // A try that began in time is waited for; one that hangs is not.
+              const attaching = this.attaching.get(row.id)
+              if (attaching != null && attaching + ATTACH_TRY_MS > now)
+                return false
               if ((this.madeAt.get(row.id) ?? 0) > now - stuckMs) return false
               const deadline = this.readyDeadline(row)
               return deadline == null || deadline + READY_GRACE_MS <= now

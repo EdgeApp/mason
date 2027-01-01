@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import type {
   ArtifactOptions,
@@ -20,6 +21,7 @@ import type {
   TestSummary,
 } from '../../types/mason/index.js'
 import { baseEnvironment } from '../builder/config.js'
+import { backoffDelay } from '../link/backoff.js'
 import { LinkError, type Stream } from '../link/link.js'
 import type { StageAssignment } from '../pipeline/assignment.js'
 import { inside } from '../pipeline/context.js'
@@ -43,6 +45,8 @@ export interface ArtifactContext {
   dir: string
   /** Scratch space owned by the worker. */
   scratch: string
+  /** Aborts when the stage is cancelled or ends: no wait or try goes on after it. */
+  signal: AbortSignal
   /** A request to the master; a LinkError `closed` when it is unreachable. */
   request<T>(method: string, params: unknown): Promise<T>
   /** A stream to the master; a LinkError `closed` when it is unreachable. */
@@ -70,7 +74,12 @@ const ticket = (context: ArtifactContext): { key: string; token: string } => ({
   token: context.assignment.token,
 })
 
-/** Uploads a file to the host, by its pin when it serves its own certificate. */
+/** What a request fails with when the link to the master is down. */
+const LINK_DOWN = ['Link closed', 'The master is not connected']
+
+/** The longest wait between two tries of a request. */
+const RETRY_MAX_MS = 15_000
+
 /**
  * Sends `file`, if any, to the master over a new link stream and reads its
  * answer: the host's JSON header line, then the body, written to `into`
@@ -80,7 +89,10 @@ const ticket = (context: ArtifactContext): { key: string; token: string } => ({
  * A download into `into` continues from the bytes already there: a 206
  * answer is the rest, and is reported as 200 once the file is whole; a 200
  * (from a master or host that predates offsets) is the whole file again.
- * A 503, the master with no host to relay to, is tried again shortly.
+ * A 503, the master with no host to relay to, is tried again shortly. The
+ * stage's signal ends the waits and a try under way with its reason;
+ * the waits grow to `RETRY_MAX_MS`, from the start again once a download
+ * has got further.
  */
 async function exchange(
   context: ArtifactContext,
@@ -89,7 +101,16 @@ async function exchange(
   options: { file?: string; into?: string } = {},
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   let offset = 0
+  const { signal } = context
+  let failures = 0
+  /** Said once for an outage of the host, however many tries it takes. */
+  let hostAway = false
+  const pause = async (firstMs: number): Promise<void> => {
+    const ms = backoffDelay(++failures, firstMs, RETRY_MAX_MS)
+    await sleep(ms, undefined, { signal }).catch(() => undefined)
+  }
   for (;;) {
+    signal.throwIfAborted()
     try {
       const answer = await exchangeOnce(
         context,
@@ -99,21 +120,27 @@ async function exchange(
       )
       // 503: the master has no host to relay to right now.
       if (answer.status !== 503) return answer
-      context.log(
-        `The host is unreachable (${String(answer.body.error ?? 'no host')}); waiting to send ${method}\n`,
-      )
-      await new Promise((resolve) => setTimeout(resolve, 2000))
+      if (!hostAway)
+        context.log(
+          `The host is unreachable (${String(answer.body.error ?? 'no host')}); waiting to send ${method}\n`,
+        )
+      hostAway = true
+      await pause(2000)
     } catch (error) {
       if (!(error instanceof LinkError && error.code === 'closed')) throw error
+      signal.throwIfAborted()
+      hostAway = false
+      const had = offset
       offset =
         options.into != null && existsSync(options.into)
           ? statSync(options.into).size
           : 0
+      if (offset > had) failures = 0
       context.log(
-        `The master is unreachable; waiting to ${offset > 0 ? `resume ${method} at byte ${offset}` : `send ${method}`}\n`,
+        `${LINK_DOWN.includes(error.message) ? 'The master is unreachable' : `The transfer was cut off (${error.message})`}; waiting to ${offset > 0 ? `resume ${method} at byte ${offset}` : `send ${method}`}\n`,
       )
       await context.connected()
-      await new Promise((resolve) => setTimeout(resolve, 1000))
+      await pause(1000)
     }
   }
 }
@@ -128,6 +155,7 @@ async function exchangeOnce(
   options: { file?: string; into?: string },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const stream = context.stream(method, params)
+  let answered = false
   const answer = new Promise<{
     status: number
     body: Record<string, unknown>
@@ -170,6 +198,7 @@ async function exchangeOnce(
       else chunks.push(chunk)
     })
     stream.once('end', () => {
+      answered = true
       stream.end()
       if (status == null) {
         reject(new LinkError('The stream ended without an answer', 'closed'))
@@ -198,14 +227,28 @@ async function exchangeOnce(
       else sink.end(() => reject(new LinkError(reason, 'closed')))
     })
   })
-  // A refusal can come before the file is sent; it is read below. The
-  // master never aborts a stream it answered, so a failed write is the link.
   answer.catch(() => undefined)
-  if (options.file != null)
-    for await (const chunk of createReadStream(options.file))
-      await stream.write(chunk as Buffer)
-  stream.end()
-  return await answer
+  const cancel = (): void => stream.abort('The stage has ended')
+  context.signal.addEventListener('abort', cancel)
+  try {
+    try {
+      if (options.file != null)
+        for await (const chunk of createReadStream(options.file))
+          await stream.write(chunk as Buffer)
+      stream.end()
+    } catch (error) {
+      // An answer that came before the file was sent (no host, a refusal)
+      // ended the stream under the write, and stands. Otherwise the link
+      // dropped, or the file could not be read.
+      if (!answered) {
+        stream.abort('The file could not be sent')
+        throw error
+      }
+    }
+    return await answer
+  } finally {
+    context.signal.removeEventListener('abort', cancel)
+  }
 }
 
 /**
@@ -365,8 +408,13 @@ export async function save(
   const list = `${archive}.list`
   writeFileSync(list, files.join('\n') + '\n', { mode: 0o600 })
   try {
+    // The stage's end stops the packing too, and its reason is the error.
     await run('tar', ['-czf', archive, '-C', context.dir, '-T', list], {
       env: baseEnvironment(),
+      signal: context.signal,
+    }).catch((error: unknown) => {
+      context.signal.throwIfAborted()
+      throw error
     })
     const answer = await exchange(
       context,
