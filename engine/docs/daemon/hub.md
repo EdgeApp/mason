@@ -192,6 +192,19 @@ Each listing entry of a prepared phone carries `prep` and `address`:
 | `failed` | No: 409 `device <id> is not ready (no lease holds it): <reason>` | Only an iPhone whose WebDriverAgent did not work with the configured team; retried every 5 minutes, when it reconnects, and when masond's WebDriverAgent build for the node is done; a USB iPhone failing on its destination is re-enumerated (USB recovery, below) |
 | `ready` | Yes | Without an `address`, the reason says why; the address is read again every 5 minutes |
 
+An entry's `ready` is true only while `prep.state` is `ready`, in every
+listing and answer: a connected phone that is preparing or failed is
+`"ready": false` with its `state` (`connected`, `device`) as discovery found
+it. A phone whose address is being read, or whose screen is being woken, is
+`ready` and not `available`. A reservation for later takes a phone that is
+preparing, or has failed, now.
+
+An iPhone or iPad that discovery itself lists not ready, such as one that is
+not paired with the Mac, is not leased by its id either: the lease is
+`DEVICE_ERROR` `device <id> is not ready: <state>`, with `details.state`, or
+`DEVICE_IN_USE` with the holder while a lease or reservation holds it. A
+person has to see to it, so waiting does not help. Selectors pass it over.
+
 `prep.since` (RFC 3339) is when the phone entered its state: for
 `preparing` and `failed`, when it stopped being ready, which a retry that
 fails again keeps; for `ready`, when it became ready. A state restored from

@@ -1219,6 +1219,25 @@ func (s *Server) Discovered(devs []daemon.DeviceInfo, complete bool) {
 // a remote caller sees only the shared pool, and on a hub every entry
 // carries its lease state.
 func (s *Server) Visible(r *http.Request, devs []daemon.DeviceInfo) []daemon.DeviceInfo {
+	return present(s.visibleTo(r, devs))
+}
+
+// present makes devs, annotated, what a caller is told: a device that the
+// hub prepares, and that is not prepared, is not ready (its prep says why),
+// though discovery finds it connected. Selectors and reservations work on
+// what discovery says instead (visibleTo): a phone that is preparing now can
+// be reserved for later.
+func present(devs []daemon.DeviceInfo) []daemon.DeviceInfo {
+	for i := range devs {
+		if p := devs[i].Prep; p != nil && p.State != daemon.PrepReady {
+			devs[i].Ready = false
+		}
+	}
+	return devs
+}
+
+// visibleTo is Visible with each device's Ready as discovery found it.
+func (s *Server) visibleTo(r *http.Request, devs []daemon.DeviceInfo) []daemon.DeviceInfo {
 	// GET /v1/devices may answer from an earlier discovery, which says
 	// nothing about the phones now: Discovered has the live ones.
 	if s.prep != nil && r.URL.Path != "/v1/devices" {
@@ -1827,6 +1846,7 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 	if info != nil {
 		devs := []daemon.DeviceInfo{*info}
 		s.annotate(devs)
+		present(devs)
 		s.ApplyDeviceConfig(devs)
 		info = &devs[0]
 	}
@@ -2064,6 +2084,10 @@ func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, by leaseOwn
 		}
 		return nil, nil, e
 	}
+	// After whatever ends by itself and is worth waiting for.
+	if e := s.unusableRefusal(d); e != nil {
+		return nil, nil, e
+	}
 	// A session left on the device is looked at only when the grant would
 	// go ahead: a lease or reservation in the way is grant's to name.
 	if s.leases.conflict(device, k, window) == nil {
@@ -2100,6 +2124,24 @@ func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, by leaseOwn
 		s.prep.cancelWake(device)
 	}
 	return e, nil, nil
+}
+
+// unusableRefusal is DEVICE_ERROR for a lease, taken now, of a physical
+// iPhone or iPad that discovery lists not ready (not paired, say): no driver
+// starts on it until a person sees to it. One that a lease or reservation
+// holds is refused as held, with the holder. nil for any other device.
+func (s *Server) unusableRefusal(d daemon.DeviceInfo) *daemon.Error {
+	if d.Ready || d.Platform != "ios" || !s.preparable(d) {
+		return nil
+	}
+	if ce := s.leases.conflict(d.ID, avdKey(d), time.Second); ce != nil {
+		return ce
+	}
+	state := d.State
+	if state == "" {
+		state = "it is no longer listed by its computer"
+	}
+	return daemon.Errorf(daemon.CodeDeviceError, "device %s is not ready: %s", d.ID, state).WithDetails("state", state)
 }
 
 // leaseWindow is the window a lease request gets: ttlSec seconds, or with
@@ -2397,7 +2439,7 @@ func (s *Server) selectorMatches(r *http.Request, sel daemon.LeaseSelector) ([]d
 		platform = "web"
 	}
 	var matches []daemon.DeviceInfo
-	for _, d := range s.Visible(r, s.Registry().List(platform)) {
+	for _, d := range s.visibleTo(r, s.Registry().List(platform)) {
 		if d.Provider != "" || (daemon.CallerFrom(r.Context()).Remote && !s.sharedInfo(d)) {
 			continue
 		}

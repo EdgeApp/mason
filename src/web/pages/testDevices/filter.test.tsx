@@ -134,6 +134,50 @@ const CASES: Array<{
     shows: 'Not ready',
   },
   {
+    device: device('preparing-listed@n', 'preparing-listed', {
+      ready: false,
+      state: 'connected',
+      prep: { state: 'preparing' },
+    }),
+    state: 'preparing',
+    shows: 'Preparing',
+  },
+  {
+    device: device('failed-listed@n', 'failed-listed', {
+      ready: false,
+      state: 'connected',
+      prep: { state: 'failed' },
+    }),
+    state: 'notReady',
+    shows: 'Not ready',
+  },
+  {
+    device: device('failed-tv@n', 'failed-tv', {
+      ready: false,
+      state: 'paired',
+      prep: { state: 'failed' },
+    }),
+    state: 'notReady',
+    shows: 'Not ready',
+  },
+  {
+    device: device('failed-tv-off@n', 'failed-tv-off', {
+      ready: false,
+      state: 'unavailable (off or out of reach)',
+      prep: { state: 'failed' },
+    }),
+    state: 'offline',
+    shows: 'Offline',
+  },
+  {
+    device: device('failed-gone@n', 'failed-gone', {
+      ready: false,
+      prep: { state: 'failed' },
+    }),
+    state: 'offline',
+    shows: 'Offline',
+  },
+  {
     device: device('busy@n', 'busy', { available: false }),
     state: 'busy',
     shows: 'Busy',

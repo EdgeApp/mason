@@ -1540,6 +1540,7 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 			}
 			devs := []daemon.DeviceInfo{d}
 			s.annotate(devs)
+			present(devs)
 			s.ApplyDeviceConfig(devs)
 			daemon.WriteJSON(w, http.StatusOK, daemon.DeviceResult{Envelope: daemon.Envelope{OK: true}, Device: devs[0]})
 			return
@@ -1559,6 +1560,7 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	logger.Info("prepare %s: preparing again for %s", id, daemon.DescribeCaller(daemon.CallerFrom(r.Context())))
 	devs := []daemon.DeviceInfo{d}
 	s.annotate(devs)
+	present(devs)
 	s.ApplyDeviceConfig(devs)
 	daemon.WriteJSON(w, http.StatusOK, daemon.DeviceResult{Envelope: daemon.Envelope{OK: true}, Device: devs[0]})
 }
@@ -1695,6 +1697,7 @@ func (s *Server) handleReadAddress(w http.ResponseWriter, r *http.Request) {
 	}
 	devs := []daemon.DeviceInfo{d}
 	s.annotate(devs)
+	present(devs)
 	s.ApplyDeviceConfig(devs)
 	daemon.WriteJSON(w, http.StatusOK, daemon.DeviceResult{Envelope: daemon.Envelope{OK: true}, Device: devs[0]})
 }

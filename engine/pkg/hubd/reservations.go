@@ -194,6 +194,7 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 	if d, ok := s.Registry().Lookup(entry.device); ok {
 		devs := []daemon.DeviceInfo{d}
 		s.annotate(devs)
+		present(devs)
 		s.ApplyDeviceConfig(devs)
 		info = &devs[0]
 	}

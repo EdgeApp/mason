@@ -384,7 +384,7 @@ listed once, as `avd:<name>`; booting it returns the emulator's serial.
 
 | field | |
 | --- | --- |
-| `ready` | booted / online, so it can be attached |
+| `ready` | booted / online, so it can be attached; on a hub, false while the phone's `prep.state` is not `ready` |
 | `attached`, `attachedAt`, `appId`, `appVersion`, `appBuild`, `driver`, `reportDir` | this daemon's attachment; `appVersion` and `appBuild` are what the driver read from the installed app |
 | `attachReused` | on an attach response, true when the existing driver kept its original attach options |
 | `busy` | a step is running on it right now |

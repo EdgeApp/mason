@@ -532,7 +532,9 @@ type DeviceInfo struct {
 	DeviceType string `json:"deviceType,omitempty"` // configured virtual hardware profile
 	OSVersion  string `json:"osVersion,omitempty"`
 	State      string `json:"state,omitempty"` // device | offline | Booted | Shutdown | …
-	Ready      bool   `json:"ready"`
+	// Ready is whether a run could use the device now. A hub that prepares
+	// its devices answers false while Prep's State is not ready.
+	Ready bool `json:"ready"`
 	// BootedBy is "daemon" for devices this daemon booted, "external" for
 	// everything else.
 	BootedBy string `json:"bootedBy,omitempty"`

@@ -5183,6 +5183,12 @@ export const phone: EngineDevice = {
 | `failed`     | No       | 409 `device <id> is not ready (no lease holds it): <reason>`: an iPhone whose WebDriverAgent does not work, retried every 5 minutes and when it reconnects; a USB iPhone failing because Xcode cannot find its destination is re-enumerated on USB and prepared again (below) |
 | `ready`      | Yes      | Without `address`, `prep.reason` says why (`no Wi-Fi IPv4 address; join the test network`); the address is read again every 5 minutes |
 
+`ready` is true only while `prep.state` is `ready`; a connected phone that is
+preparing or failed is listed `ready: false`, its `state` as the node found it
+(`connected`, `device`). A lease by id of an iPhone that the node cannot use,
+such as one that is not paired with the Mac (`state` says so), is
+`DEVICE_ERROR` `device <id> is not ready: <state>`, with `details.state`.
+
 `prep.since` (RFC 3339) is when the phone entered its state: for
 `preparing` and `failed`, when it stopped being ready (a retry that fails
 again keeps it); for `ready`, when it became ready.
