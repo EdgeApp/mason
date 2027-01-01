@@ -10,7 +10,7 @@ import {
   waitFor,
 } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
-import type { JSX } from 'react'
+import { useState, type JSX } from 'react'
 import { MemoryRouter } from 'react-router'
 import { Avatar, initial } from './Avatar.js'
 import { Badge, Count } from './Badge.js'
@@ -20,8 +20,10 @@ import { Button, ButtonLink, buttonClass } from './Button.js'
 import { Card } from './Card.js'
 import { Chip } from './Chip.js'
 import { cx } from './cx.js'
+import { Disclosure } from './Disclosure.js'
 import { resizeObservers, triggerResize } from '../test/setup.js'
 import { EmptyState } from './EmptyState.js'
+import { FilterButton } from './FilterButton.js'
 import {
   durationMs,
   KeyedGroup,
@@ -37,6 +39,7 @@ import { Icon } from './Icon.js'
 import { glyph, icons } from './icons.js'
 import { isApple, Kbd, paletteShortcut } from './Kbd.js'
 import { PAGE_TITLE_ID, PageHeader } from './PageHeader.js'
+import { SearchInput } from './SearchInput.js'
 import { Skeleton, SkeletonText } from './Skeleton.js'
 import { Spinner } from './Spinner.js'
 import { STATUS, statusOf, statusWord, type Tone } from './status.js'
@@ -48,6 +51,7 @@ import {
   toneOf,
   useToast,
 } from './Toast.js'
+import { ToggleInput } from './ToggleInput.js'
 import { Toggletip, Tooltip } from './Tooltip.js'
 import { until } from '../test/render.js'
 
@@ -2432,5 +2436,108 @@ describe('PlatformMark', () => {
       else assert(mark.querySelector('path')!.getAttribute('d')!.length > 50)
       unmount()
     }
+  })
+})
+
+describe('The controls of a filter', () => {
+  it('U11 names a filter button with its count, which it keeps while it leaves', () => {
+    let opened = 0
+    const button = (active: number, more = {}): JSX.Element => (
+      <FilterButton
+        active={active}
+        label="Filters"
+        onOpen={() => (opened += 1)}
+        {...more}
+      />
+    )
+    const { rerender } = render(button(0))
+    const the = screen.getByRole('button')
+    const badge = (): string =>
+      the.querySelector('.m-badge .m-arrive:not([data-ghost])')!.textContent!
+    assert.equal(the.getAttribute('aria-label'), 'Filters')
+    assert(!the.hasAttribute('data-on') && !the.hasAttribute('aria-haspopup'))
+    assert(the.classList.contains('m-btn--icon'))
+    rerender(button(3, { text: 'Filters', dialog: true }))
+    assert.equal(the.getAttribute('aria-label'), 'Filters, 3 active')
+    assert.equal(the.getAttribute('aria-haspopup'), 'dialog')
+    assert(
+      the.hasAttribute('data-on') && !the.classList.contains('m-btn--icon'),
+    )
+    assert(the.textContent!.includes('Filters'))
+    assert.equal(badge(), '3')
+    rerender(button(0))
+    assert(!the.hasAttribute('data-on'))
+    assert.equal(badge(), '3', 'the last number leaves with it')
+    fireEvent.click(the)
+    assert.equal(opened, 1)
+    rerender(button(0, { disabled: true }))
+    assert.equal(the.getAttribute('aria-disabled'), 'true')
+    fireEvent.click(the)
+    assert.equal(opened, 1)
+  })
+
+  it('U11 searches as it is typed in', () => {
+    const typed: string[] = []
+    render(
+      <SearchInput
+        label="Find a thing"
+        placeholder="Name"
+        value=""
+        onChange={(text) => typed.push(text)}
+        className="example"
+      />,
+    )
+    const field = screen.getByRole('searchbox', { name: 'Find a thing' })
+    assert.equal(field.getAttribute('placeholder'), 'Name')
+    assert(field.closest('.m-affix')!.classList.contains('example'))
+    fireEvent.change(field, { target: { value: 'ab' } })
+    assert.deepEqual(typed, ['ab'])
+  })
+
+  it('U11 switches, and says what the switch does', () => {
+    const turned: boolean[] = []
+    const toggle = (checked: boolean, help?: string): JSX.Element => (
+      <ToggleInput
+        label="Example setting"
+        checked={checked}
+        onChange={(on) => turned.push(on)}
+        help={help}
+      />
+    )
+    const { rerender } = render(toggle(false, 'What it does.'))
+    const the = screen.getByRole<HTMLInputElement>('switch', {
+      name: 'Example setting',
+    })
+    assert.equal(
+      document.getElementById(the.getAttribute('aria-describedby')!)!
+        .textContent,
+      'What it does.',
+    )
+    fireEvent.click(the)
+    rerender(toggle(true))
+    assert(the.checked && !the.hasAttribute('aria-describedby'))
+    fireEvent.click(the)
+    assert.deepEqual(turned, [true, false])
+  })
+
+  it('U11 discloses a group in a Reveal, and holds nothing of it once closed', () => {
+    function Group(): JSX.Element {
+      const [open, setOpen] = useState(false)
+      return (
+        <Disclosure title="Example group" open={open} onToggle={setOpen}>
+          <button>Inside</button>
+        </Disclosure>
+      )
+    }
+    render(<Group />)
+    const head = screen.getByRole('button', { name: 'Example group' })
+    screen.getByRole('region', { name: 'Example group' })
+    assert.equal(head.getAttribute('aria-expanded'), 'false')
+    assert.equal(screen.queryByText('Inside'), null)
+    fireEvent.click(head)
+    assert.equal(head.getAttribute('aria-expanded'), 'true')
+    assert(screen.getByText('Inside').closest('.m-grow[data-open]') != null)
+    fireEvent.click(head)
+    assert.equal(screen.queryByText('Inside'), null)
   })
 })
