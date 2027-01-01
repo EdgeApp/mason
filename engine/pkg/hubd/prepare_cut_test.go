@@ -109,6 +109,7 @@ func TestCutRead_LateDestinationFailureTakesThePhoneOut(t *testing.T) {
 // then, and prepared again at the next tick.
 func TestCutRead_LateStartFailure(t *testing.T) {
 	env := readyIPhone(t)
+	logged := captureLog(t)
 	shortHolds(t)
 	answer := env.answersLate("IPHONE-1")
 	env.clock.advance(30 * time.Minute)
@@ -118,6 +119,9 @@ func TestCutRead_LateStartFailure(t *testing.T) {
 	env.waitPrep("IPHONE-1", isState(daemon.PrepFailed))
 	if r, _ := env.recOf("IPHONE-1"); r.destination || !env.cd().wantedSince.IsZero() {
 		t.Fatalf("failed as %+v", r)
+	}
+	if !strings.Contains(logged(), "retried at "+env.at(0)) {
+		t.Errorf("the log does not say that it is retried at once:\n%s", logged())
 	}
 	env.works()
 	env.tickSettled()
@@ -268,6 +272,7 @@ func TestCutRead_ARetrysOwnReasonIsListed(t *testing.T) {
 	}{
 		{daemon.WrapErr(daemon.CodeDeviceError, errors.New(build)), "no signing certificate was found"},
 		{daemon.Errorf(daemon.CodeInterrupted, "attach IPHONE-1 cancelled"), errNoAnswer.Error()},
+		{startErr("IPHONE-1", ineligible("Lab iPhone is locked")), "Lab iPhone is locked"},
 	} {
 		env := readyIPhone(t)
 		shortHolds(t)
@@ -296,6 +301,7 @@ func TestCutRead_AnAnswerBeforeTheCutIsRecorded(t *testing.T) {
 	}{
 		{false, nil, daemon.PrepReady, ""},
 		{false, startErr("IPHONE-1", notAnswering), daemon.PrepFailed, "did not answer ready"},
+		{false, startErr("IPHONE-1", ineligible("Lab iPhone is locked")), daemon.PrepFailed, "locked"},
 		{true, nil, daemon.PrepReady, ""},
 		{true, startErr("IPHONE-1", notAnswering), daemon.PrepFailed, "did not answer ready"},
 		{true, startErr("IPHONE-1", ineligible("Lab iPhone is locked")), daemon.PrepFailed, "locked"},
@@ -311,11 +317,16 @@ func TestCutRead_AnAnswerBeforeTheCutIsRecorded(t *testing.T) {
 		}
 		r := p.beginLocked("IPHONE-1", rec, c.read)
 		p.mu.Unlock()
-		p.late("IPHONE-1", rec, false, readResult{wdaErr: c.err})
+		res := readResult{wdaErr: c.err}
+		if c.err == nil {
+			res.address = &daemon.DeviceAddress{IPv4: iphoneIP, Source: "wda"}
+		}
+		p.late("IPHONE-1", rec, false, res)
 		p.apply("IPHONE-1", rec, r.gen, cutRead("ios", c.read))
 		r.cancel()
 		p.runs.done()
-		if d := env.device("IPHONE-1"); d.Prep.State != c.state || !strings.Contains(d.Prep.Reason, c.why) || d.Ready != (c.state == daemon.PrepReady) {
+		if d := env.device("IPHONE-1"); d.Prep.State != c.state || !strings.Contains(d.Prep.Reason, c.why) || d.Ready != (c.state == daemon.PrepReady) ||
+			c.err == nil && (d.Address == nil || d.Prep.Reason != "") {
 			t.Errorf("read %v, after %v: %+v", c.read, c.err, d.Prep)
 		}
 	}
@@ -407,31 +418,35 @@ func TestCutRead_TheDriverStartsAfterTheLimit(t *testing.T) {
 	}
 }
 
-// A session that never ends is a driver that does not start: the phone is out
-// once lateMax has passed, and prepared again when the session has ended.
+// A session that never ends is a driver that does not start, a read's or a
+// wake's: the phone is out once lateMax has passed, and prepared again when the session has ended.
 func TestCutRead_NoAnswerAtAll(t *testing.T) {
-	env := readyIPhone(t)
-	shortHolds(t)
 	prev := lateMax
 	lateMax = 50 * time.Millisecond
 	t.Cleanup(func() { lateMax = prev })
-	answer := env.answersLate("IPHONE-1")
-	env.clock.advance(30 * time.Minute)
-	env.s.prep.tick()
-	d := env.waitPrep("IPHONE-1", isState(daemon.PrepFailed))
-	if d.Prep.Reason != errNoAnswer.Error() {
-		t.Errorf("reason %q", d.Prep.Reason)
+	for _, wake := range []bool{false, true} {
+		env := readyIPhone(t)
+		shortHolds(t)
+		answer := env.answersLate("IPHONE-1")
+		if !wake {
+			env.clock.advance(30 * time.Minute)
+		}
+		env.s.prep.tick()
+		d := env.waitPrep("IPHONE-1", isState(daemon.PrepFailed))
+		if d.Prep.Reason != errNoAnswer.Error() {
+			t.Errorf("reason %q", d.Prep.Reason)
+		}
+		sessions := env.sessions.Load()
+		env.clock.advance(5 * time.Minute)
+		env.tickSettled()
+		if n := env.sessions.Load() - sessions; n != 0 {
+			t.Errorf("%d more sessions while it runs", n)
+		}
+		answer(daemon.Errorf(daemon.CodeInterrupted, "attach cancelled"))
+		env.works()
+		env.tickSettled()
+		env.wantReady("once the session ended", "IPHONE-1", true)
 	}
-	sessions := env.sessions.Load()
-	env.clock.advance(5 * time.Minute)
-	env.tickSettled()
-	if n := env.sessions.Load() - sessions; n != 0 {
-		t.Errorf("%d more sessions while it runs", n)
-	}
-	answer(daemon.Errorf(daemon.CodeInterrupted, "attach cancelled"))
-	env.works()
-	env.tickSettled()
-	env.wantReady("once the session ended", "IPHONE-1", true)
 }
 
 // A cut preparation's late answer counts too: a destination failure brings USB
@@ -579,4 +594,290 @@ func TestCutRead_NoneKeepsADueResetWaiting(t *testing.T) {
 	if r.n.Load() != 1 {
 		t.Errorf("%d resets", r.n.Load())
 	}
+}
+
+// An iPhone listed not ready for a moment while its retry, out of the lane,
+// still starts its driver: that session ends with its record, and the
+// preparation that follows it works.
+func TestCutRead_ADroppedRecordEndsItsRetry(t *testing.T) {
+	env := readyIPhone(t)
+	shortHolds(t)
+	start := make(chan struct{})
+	prev := env.s.deps.NewDriver
+	env.s.deps.NewDriver = func(ctx context.Context, id string, cfg daemon.AttachConfig) (core.Driver, daemon.DriverInfo, func(), error) {
+		<-start
+		d, info, cleanup, err := prev(ctx, id, cfg)
+		return statusDriver{d}, info, cleanup, err
+	}
+	env.setIOS(env.s.MaintenanceStatus)
+	p := env.s.prep
+	p.mu.Lock()
+	p.startFailedLocked("IPHONE-1", notAnswering, env.clock.now())
+	old := p.recs["IPHONE-1"]
+	p.mu.Unlock()
+	env.tickSettled()
+	if r, _ := env.recOf("IPHONE-1"); r.outlived != 1 || r.life.Err() != nil {
+		t.Fatalf("not cut: %+v", r)
+	}
+	env.setReady("IPHONE-1", false)
+	env.listAll()
+	if old.life.Err() == nil {
+		t.Error("the retry's session goes on without its record")
+	}
+	env.setReady("IPHONE-1", true)
+	if _, err := env.local.Devices(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { r, ok := env.recOf("IPHONE-1"); return ok && r.onLane })
+	close(start)
+	env.settled()
+	env.wantReady("after the preparation that followed", "IPHONE-1", true)
+}
+
+// An earlier session answers while a wake runs. The wake's own answer is the
+// newer one; a wake that is cut has none, and the earlier one counts.
+func TestCutRead_AnAnswerDuringAWake(t *testing.T) {
+	for _, cut := range []bool{true, false} {
+		env, _ := newUSBEnv(t)
+		shortHolds(t)
+		p := env.s.prep
+		p.mu.Lock()
+		rec := p.recs["IPHONE-1"]
+		p.mu.Unlock()
+		stop := make(chan struct{})
+		env.setIOS(func(_ context.Context, _ string, attached func()) (map[string]any, error) {
+			p.late("IPHONE-1", rec, false, readResult{wdaErr: startErr("IPHONE-1", realDest)})
+			if cut {
+				<-stop
+			}
+			attached()
+			return statusWithIP(iphoneIP), nil
+		})
+		env.tickSettled()
+		if env.destFailed("IPHONE-1") != cut {
+			t.Errorf("cut %t: noted %t", cut, !cut)
+		}
+		env.wantReady("after the wake", "IPHONE-1", !cut)
+		close(stop)
+	}
+}
+
+// A CoreDevice reset that is due waits for a session that was cut and still
+// starts its driver, which the reset would break.
+func TestCutRead_AResetWaitsForTheDriverThatStarts(t *testing.T) {
+	env, _, r := newWedgeEnv(t)
+	shortHolds(t)
+	answer := env.answersLate("IPHONE-1")
+	env.clock.advance(30 * time.Minute)
+	env.tickSettled()
+	env.isCut("IPHONE-1")
+	env.noteDestFail("IPHONE-1")
+	env.noteDestFail("IPHONE-2")
+	env.tickSettled()
+	if r.n.Load() != 0 {
+		t.Fatal("a reset ran while the driver was starting")
+	}
+	answer(daemon.Errorf(daemon.CodeInterrupted, "attach cancelled"))
+	waitFor(t, func() bool { r, _ := env.recOf("IPHONE-1"); return r.unheard == 0 })
+	env.works()
+	env.tickSettled()
+	if r.n.Load() != 1 {
+		t.Errorf("%d resets once it had ended", r.n.Load())
+	}
+}
+
+// A wedge whose iPhones work again ends, and its drain with it, while another
+// device's lease still keeps the reset off: nothing waits for a reset then.
+func TestCutRead_ALeasedDeviceDoesNotKeepAHealedWedge(t *testing.T) {
+	env, _, r := newWedgeEnv(t)
+	env.works()
+	env.lease(env.remote, daemon.LeaseRequest{Device: "TV-1", TTLSec: 3600})
+	env.noteDestFail("IPHONE-1")
+	env.noteDestFail("IPHONE-2")
+	env.tickSettled()
+	env.tickSettled()
+	if w := env.wedgeOf(); w != nil || env.cd().draining || r.n.Load() != 0 {
+		t.Fatalf("wedge %v, %+v, %d resets", w, env.cd(), r.n.Load())
+	}
+	env.lease(env.remote, daemon.LeaseRequest{Device: "IPHONE-1", TTLSec: 60})
+}
+
+// A reservation that starts between a read's late failure and the idle tick
+// that prepares the phone waits for that preparation.
+func TestCutRead_AReservationWaitsForTheTicksPreparation(t *testing.T) {
+	for _, works := range []bool{true, false} {
+		ctx := context.Background()
+		env := readyIPhone(t)
+		shortHolds(t)
+		answer := env.answersLate("IPHONE-1")
+		env.clock.advance(30 * time.Minute)
+		r := env.mustReserve(env.remote, daemon.ReservationRequest{Device: "IPHONE-1", StartAt: env.at(3 * time.Minute), TTLSec: 600})
+		env.s.prep.tick()
+		env.isCut("IPHONE-1")
+		answer(startErr("IPHONE-1", notAnswering))
+		env.waitPrep("IPHONE-1", isState(daemon.PrepFailed))
+		env.clock.advance(3*time.Minute + 11*time.Second)
+		env.sweep()
+		if l, err := env.remote.Lease(ctx, r.ID); err != nil || l.Lease.State != daemon.LeaseScheduled {
+			t.Fatalf("before the tick: %+v %v", l, err)
+		}
+		if works {
+			env.works()
+			env.tickSettled()
+		} else {
+			env.clock.advance(reservationPrepWait) // no tick came
+		}
+		env.sweep()
+		l, err := env.remote.Lease(ctx, r.ID)
+		if works && (err != nil || l.Lease.State != daemon.LeaseActive) || !works && err == nil {
+			t.Errorf("works %t: %+v %v", works, l, err)
+		}
+	}
+}
+
+// The time a cut session spends on the WebDriverAgent build, its own or the
+// one it waits for, is not its driver's start: the phone stays ready, and is
+// out only lateMax after the build.
+func TestCutRead_ABuildIsNoStart(t *testing.T) {
+	prev := lateMax
+	lateMax = 100 * time.Millisecond
+	t.Cleanup(func() { lateMax = prev })
+	env := readyIPhone(t)
+	shortHolds(t)
+	var built atomic.Pointer[time.Time]
+	env.s.deps.DriverBuild = func(id string) (bool, time.Time) {
+		if at := built.Load(); id == "IPHONE-1" && at != nil {
+			return false, *at
+		}
+		return true, time.Time{}
+	}
+	env.answersLate("IPHONE-1")
+	env.clock.advance(30 * time.Minute)
+	env.s.prep.tick()
+	env.isCut("IPHONE-1")
+	time.Sleep(4 * lateMax)
+	env.isCut("IPHONE-1")
+	at := time.Now()
+	built.Store(&at)
+	env.waitPrep("IPHONE-1", isState(daemon.PrepFailed))
+	if took := time.Since(at); took < lateMax {
+		t.Errorf("failed %s after its build", took)
+	}
+}
+
+// A phone's own answer is the reason listed, in place of the cut read's that
+// failed it, and a person is told of a locked phone whatever had failed before.
+func TestCutRead_ThePhonesOwnAnswerIsTheReason(t *testing.T) {
+	for text, want := range map[string]string{notAnswering: "did not answer ready", ineligible("Lab iPhone is locked"): "Lab iPhone is locked"} {
+		env := readyIPhone(t)
+		shortHolds(t)
+		answer := env.answersLate("IPHONE-1")
+		p := env.s.prep
+		p.mu.Lock()
+		p.answerFailedLocked("IPHONE-1", notAnswering, false, env.clock.now())
+		p.forgetAnswerLocked("IPHONE-1")
+		p.mu.Unlock()
+		env.clock.advance(30 * time.Minute)
+		env.tickSettled()
+		if d := env.device("IPHONE-1"); d.Prep.State != daemon.PrepFailed || d.Prep.Reason != readCut {
+			t.Fatalf("after the cut %+v", d.Prep)
+		}
+		answer(startErr("IPHONE-1", text))
+		if d := env.device("IPHONE-1"); !strings.Contains(d.Prep.Reason, want) || d.Prep.RetryAt != env.at(0) {
+			t.Errorf("after its answer %+v, want %q, tried again at once", d.Prep, want)
+		}
+	}
+	// A cut read that lists an earlier answer's reason is no different.
+	late := readyIPhone(t)
+	shortHolds(t)
+	p := late.s.prep
+	p.mu.Lock()
+	p.answerFailedLocked("IPHONE-1", "Lab iPhone is locked", false, late.clock.now())
+	p.mu.Unlock()
+	answer := late.answersLate("IPHONE-1")
+	late.clock.advance(30 * time.Minute)
+	late.tickSettled()
+	if d := late.device("IPHONE-1"); d.Ready || d.Prep.Reason != "Lab iPhone is locked" {
+		t.Fatalf("after the cut %+v", d.Prep)
+	}
+	answer(startErr("IPHONE-1", notAnswering))
+	if d := late.device("IPHONE-1"); !strings.Contains(d.Prep.Reason, "did not answer ready") || d.Prep.RetryAt != late.at(0) {
+		t.Errorf("after its answer %+v, want its own reason, tried again at once", d.Prep)
+	}
+	env := readyIPhone(t)
+	env.lease(env.local, daemon.LeaseRequest{Device: "IPHONE-1", TTLSec: 3600})
+	for _, c := range []struct{ text, want string }{{notAnswering, "did not answer ready"}, {ineligible("Lab iPhone is locked"), "Lab iPhone is locked"}} {
+		heal := env.failDriverWith(&daemon.DriverStartError{Err: errors.New("WDA start failed: " + c.text)})
+		_, err := env.local.Attach(context.Background(), "IPHONE-1", *attachCfg)
+		wantErrCode(t, err, daemon.CodeDeviceError)
+		heal()
+		if d := env.device("IPHONE-1"); d.Ready || !strings.Contains(d.Prep.Reason, c.want) {
+			t.Errorf("after an attach that failed %+v, want %q", d.Prep, c.want)
+		}
+	}
+}
+
+// A due CoreDevice reset that only the hub's own work keeps waiting holds the
+// retry of every iPhone, one that does not want it too: its driver's start would
+// keep the reset waiting for minutes. While a device in use keeps the reset off,
+// the retry runs.
+func TestCutRead_NoRetryKeepsADueResetWaiting(t *testing.T) {
+	env, _, _ := newWedgeEnv(t)
+	p := env.s.prep
+	env.noteDestFail("IPHONE-1")
+	env.noteDestFail("TV-1")
+	if len(env.wedgeOf()) != 2 {
+		t.Fatalf("wedge %v", env.wedgeOf())
+	}
+	p.mu.Lock()
+	p.startFailedLocked("IPHONE-2", notAnswering, env.clock.now())
+	p.mu.Unlock()
+	env.works()
+	for _, inUse := range [][]string{nil, {"TV-1"}} {
+		p.mu.Lock()
+		p.cd.blockedBy = inUse
+		p.mu.Unlock()
+		sessions := env.sessions.Load()
+		p.tickOne("IPHONE-2", env.clock.now(), &wakeShare{})
+		env.settled()
+		if n := env.sessions.Load() - sessions; n != int32(len(inUse)) {
+			t.Errorf("%d sessions with %v in use", n, inUse)
+		}
+	}
+}
+
+// Preparing an iPhone again while its cut retry still starts the driver is
+// refused: a second session would fail on the first one's attachment.
+func TestCutRead_PreparingAgainWhileTheDriverStarts(t *testing.T) {
+	env := readyIPhone(t)
+	shortHolds(t)
+	answer := env.answersLate("IPHONE-1")
+	p := env.s.prep
+	p.mu.Lock()
+	p.startFailedLocked("IPHONE-1", notAnswering, env.clock.now())
+	p.mu.Unlock()
+	env.tickSettled()
+	sessions := env.sessions.Load()
+	code, e, _ := postPrepare(t, env.local, "IPHONE-1")
+	if want := "device IPHONE-1 is still starting WebDriverAgent (no lease holds it); try again in a minute"; code != 409 || e == nil || e.Message != want || e.Details["since"] != env.at(0) {
+		t.Errorf("prepare: %d %v", code, e)
+	}
+	if n := env.sessions.Load() - sessions; n != 0 {
+		t.Errorf("%d more sessions", n)
+	}
+	answer(nil)
+	env.wantReady("once its driver started", "IPHONE-1", true)
+	env.works()
+	if code, e, _ := postPrepare(t, env.local, "IPHONE-1"); code != 200 {
+		t.Errorf("prepare after it: %d %v", code, e)
+	}
+	// A ready phone whose read was cut names no moment since when it is not ready.
+	env.waitPrep("IPHONE-1", isState(daemon.PrepReady))
+	answer = env.answersLate("IPHONE-1")
+	env.clock.advance(30 * time.Minute)
+	env.tickSettled()
+	if code, e, _ := postPrepare(t, env.local, "IPHONE-1"); code != 409 || e == nil || e.Details["since"] != nil {
+		t.Errorf("prepare of a ready phone: %d %v", code, e)
+	}
+	answer(nil)
 }

@@ -711,6 +711,7 @@ func (p *preparer) restart(id string, ep *usbEpisode) {
 		// (awaitingRelist), so it starts on a prepared phone.
 		if rec != nil && (rec.state == "" || rec.state == daemon.PrepFailed && !rec.running) {
 			delete(p.recs, id)
+			rec.end()
 			logger.Info("prepare %s: not listed after USB re-enumeration; it is prepared when it is listed again", id)
 			p.cdRefreshLocked(p.now())
 		}

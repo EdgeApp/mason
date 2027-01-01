@@ -23,6 +23,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/devicefarm"
 	"github.com/devicelab-dev/maestro-runner/pkg/driver/computer"
+	wdadriver "github.com/devicelab-dev/maestro-runner/pkg/driver/wda"
 	"github.com/devicelab-dev/maestro-runner/pkg/emulator"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 	"github.com/devicelab-dev/maestro-runner/pkg/simulator"
@@ -66,6 +67,7 @@ func daemonDeps() daemon.Deps {
 		MockProps:          daemonMockProps,
 		KeptCapture:        HasKeptCapture,
 		AloneOnUSB:         quicktime.Alone,
+		DriverBuild:        wdadriver.BuildState,
 		Providers:          map[string]func() (cloudprov.RemoteProvider, error){"devicefarm": deviceFarmProvider(devicefarm.Options{})},
 		NewRemoteDriver:    newRemoteAppiumDriver,
 		Serving:            plantStaleAttachments,

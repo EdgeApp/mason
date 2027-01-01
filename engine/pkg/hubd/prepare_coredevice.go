@@ -531,6 +531,15 @@ func (p *preparer) cdHoldsWithoutLocked(id string, now time.Time, ended string) 
 	return ep != nil && !ep.stopped && ep.wantsReset
 }
 
+// cdOnlyWaitsLocked reports whether the reset is due at now and nothing but the
+// hub's own work keeps it waiting. No idle tick retries a failed iPhone then,
+// whether or not it wants the reset, which prepares it too: a driver that does
+// not start takes minutes to say so, and two such phones in turn would leave the
+// reset no moment. The caller holds p.mu.
+func (p *preparer) cdOnlyWaitsLocked(now time.Time) bool {
+	return !p.cd.wantedSince.IsZero() && !now.Before(p.cdDueLocked()) && !p.cd.reserved && len(p.cd.blockedBy) == 0
+}
+
 // resettingNow reports whether a reset runs.
 func (p *preparer) resettingNow() bool {
 	p.mu.Lock()
@@ -703,8 +712,8 @@ func (p *preparer) cdRefusalLocked(id string) *daemon.Error {
 // maybeReset starts the wanted reset when it is due and the machine's
 // Apple devices are idle, and records what a drain could end (blockedBy,
 // reserved). The tick calls it first, so the tick's own retries and wakes
-// do not keep the machine busy, and holds the retries of the iPhones that
-// want it while it is due and about to run (cdHoldsLocked). It reports
+// do not keep the machine busy, and holds the iPhones' retries while it is due
+// and about to run (tickOne). It reports
 // whether it started one.
 func (p *preparer) maybeReset() bool {
 	now := p.now()
@@ -771,6 +780,8 @@ func (p *preparer) maybeReset() bool {
 				busy = id + " is re-enumerating on USB"
 			case rec != nil && (rec.running || rec.probing):
 				busy = id + " is being prepared or read"
+			case rec != nil && rec.unheard > 0:
+				busy = id + " still starts its driver"
 			case rec != nil && rec.wakeQueued:
 				busy = id + " has a wake queued"
 			}

@@ -5322,8 +5322,9 @@ The address is read again every 30 minutes while nobody drives the phone,
 and when a lease is released or expires on a phone whose address is that
 old, before it can be leased again; a lease that arrives during a read waits
 for it. A phone that last answered with a failure (its attach found it
-locked, say) is read, or prepared again when its retry is due, as its lease
-ends in any way, a lease request whose own attach failed included; a
+locked, or its WebDriverAgent did not start, say) is listed `ready: false`
+and prepared again as its lease ends in any way, a lease request whose own
+attach failed included; a
 reservation that starts then waits for the result. `POST
 /api/v2/test-devices/devices/<id>/prepare` prepares a phone again now (a
 Retry), and needs `testDevices.manage`; `mason devices prepare <id>` sends

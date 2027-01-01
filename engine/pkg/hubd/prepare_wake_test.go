@@ -293,6 +293,38 @@ func TestWake_AFailedSessionIsReadAtTheNextTick(t *testing.T) {
 	}
 }
 
+// Wakes whose sessions fail, on an iPhone whose reads work, back off: each has
+// the next tick read the phone, and then 1, 2, 4 ticks pass over it.
+func TestWake_FailingSessionsBackOff(t *testing.T) {
+	env := newWakeEnv(t, 1, true)
+	p := env.s.prep
+	var sessions atomic.Int32
+	p.mu.Lock()
+	rec := p.recs["IPHONE-1"]
+	p.iosStatus = func(_ context.Context, _ string, attached func()) (map[string]any, error) {
+		sessions.Add(1)
+		p.mu.Lock()
+		wake := rec.retryAt.IsZero()
+		p.mu.Unlock()
+		if wake {
+			return nil, startErr("IPHONE-1", notAnswering)
+		}
+		attached()
+		return statusWithIP(iphoneIP), nil
+	}
+	p.mu.Unlock()
+	var got []int
+	for range 13 {
+		before := sessions.Load()
+		p.tick()
+		env.settled()
+		got = append(got, int(sessions.Load()-before))
+	}
+	if want := "[1 1 0 1 1 0 0 1 1 0 0 0 0]"; fmt.Sprint(got) != want {
+		t.Fatalf("sessions per tick %v, want %s", got, want)
+	}
+}
+
 // A wake whose session works but whose wake fails (a passcode) backs off
 // as a failed session does, and the address that session read is kept:
 // such an iPhone is not attached and held every tick.

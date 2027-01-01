@@ -16,9 +16,9 @@ package hubd
 //   - a phone whose last answer is a failure is not given back to the pool
 //     at a lease's end, or as its record is made again, before a preparation,
 //     a read under a hold or an attach of it has worked. Its record is
-//     failed, or, still ready (a locked phone's attach, a wake), is read
-//     under a hold first. A wake alone never takes an idle phone out of the
-//     pool.
+//     failed, or, still ready (a wake), is read under a hold first. A wake
+//     that fails never takes an idle phone out of the pool by itself; one
+//     whose session has still not ended lateMax after its limit does.
 //
 // Every place that could break them, and what the last answer becomes there
 // ("kept": it does not change). A new one belongs on this list, and in the
@@ -37,8 +37,12 @@ package hubd
 //     discarded, when its record has gone, and during a USB recovery or a
 //     CoreDevice reset.
 //   - an attach ends (noteAttach): ready (attachWorkedLocked), or failed
-//     (failAttachLocked, attachCannotWorkLocked), also while a run is on the
-//     phone. Kept for any other failure, and for a device that is not shared.
+//     (startFailedLocked), also while a run is on the phone, and a ready record
+//     that nothing runs on is failed too. Kept for a driver that did not
+//     start, for a reason that names no state of the phone, on a phone that is
+//     failed already (but for the reason of a run that was cut) or on a hub
+//     with no team; for any other failure, such as
+//     an app that does not install; and for a device that is not shared.
 //
 // A lease or a hold ends:
 //   - a lease, released, expired, its own attach failed, or its device
@@ -152,8 +156,8 @@ func (p *preparer) answerLocked(id string, rec *prepState) {
 
 // answerFailedLocked makes a failure at now, for reason and on its
 // destination or not, the last answer of device id, whose record, if it has
-// one, does not say so: an attach of a device with no record, or a wake or a
-// locked phone's attach, which leave the record ready. The addresses stay.
+// one, does not say so: an attach of a device with no record, or one while a
+// run is under way, or a wake, which leaves the record ready. The addresses stay.
 // The caller holds p.mu.
 func (p *preparer) answerFailedLocked(id, reason string, destination bool, now time.Time) {
 	p.last[id] = savedPrep{State: daemon.PrepFailed, Reason: reason, Destination: destination, FailedAt: now, Address: p.last[id].Address, Guard: p.last[id].Guard}
@@ -239,7 +243,6 @@ func (p *preparer) inUseLocked(id string, rec *prepState, why string) {
 			at = now
 		}
 		p.failRecordLocked(id, rec, last.Reason, last.Destination, at, now)
-		rec.retryAt = now
 	default:
 		rec.state, rec.step, rec.reason, rec.retryAt = daemon.PrepReady, "", "", time.Time{}
 		if rec.address == nil || last.State != daemon.PrepReady {

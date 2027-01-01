@@ -150,6 +150,7 @@ async function call(method: string, path: string, body?: unknown, quiet = false,
 interface Device {
   id: string
   localId?: string
+  ready?: boolean
   available?: boolean
   prep?: {
     state: string
@@ -173,7 +174,7 @@ async function devices(quiet = false): Promise<Map<string, Device>> {
 function brief(d: Device | undefined): string {
   if (d == null) return 'not listed'
   const r = d.prep?.recovery
-  return `${d.prep?.state ?? 'no prep'}${d.prep?.reason != null ? ` (${d.prep.reason})` : ''} available=${d.available} usbAttempts=${r?.usbAttempts ?? 0} coreDeviceReset=${JSON.stringify(r?.coreDeviceReset ?? null)}`
+  return `${d.prep?.state ?? 'no prep'}${d.prep?.reason != null ? ` (${d.prep.reason})` : ''} available=${d.available} ready=${d.ready} usbAttempts=${r?.usbAttempts ?? 0} coreDeviceReset=${JSON.stringify(r?.coreDeviceReset ?? null)}`
 }
 
 /** Polls the listing every 2 s until done says so, for up to limit ms. */
@@ -311,6 +312,7 @@ async function attachPhase(): Promise<void> {
   assert.equal(d?.prep?.state, 'failed', brief(d))
   assert.equal(d?.prep?.step, 'webdriveragent')
   assert.match(d?.prep?.reason ?? '', injected)
+  assert.equal(d?.ready, false, 'listed ready with a failed preparation')
   // available is left out when false.
   assert.notEqual(d?.available, true)
   const refused = await lease(a, false)
@@ -320,7 +322,9 @@ async function attachPhase(): Promise<void> {
   // One failure is below the threshold: no reset, the phone heals.
   await poll('ready again by USB recovery or the retry, with no reset', 7 * 60_000, (l) => {
     const p = l.get(a)?.prep
-    return p?.state === 'ready' && p.recovery?.coreDeviceReset == null
+    const ready = l.get(a)?.ready === true
+    assert.ok(!ready || p?.state === 'ready', 'listed ready before its preparation worked')
+    return ready && p?.state === 'ready' && p.recovery?.coreDeviceReset == null
   })
   assert.doesNotMatch(engineLines(), /restarting CoreDeviceService/)
   await attachWorks(a)

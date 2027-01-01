@@ -17,13 +17,17 @@ package hubd
 //     mark. A preparation or read that fails for any other reason (signing,
 //     WebDriverAgent's start budget) counts as one: it decides the record,
 //     whose own retry follows. A wake's other failure leaves all of these,
-//     and no wake changes the record;
+//     and no wake fails the record, unless its session has still not ended
+//     lateMax after its limit (late);
 //   - it says nothing of the device: it was cut at its time limit (what it
-//     says once it ends counts as above: late), its client went, or, with no team to sign WebDriverAgent, none ran
+//     says once it ends counts as above: late), its client went, or, with no
+//     team to sign WebDriverAgent, none ran
 //     (readResult.untested); or an attach failed for a reason that names no
-//     state of the device (its caller's signing, a start budget, a session).
+//     state of the device (its caller's signing, an app, a start budget).
 //     The noted failure, the wedge, the episode and the want stay as they
-//     were, though the record may be ready again.
+//     were, though the record may be ready again, or, when the driver did not
+//     start, failed until the hub has prepared the phone
+//     (attachStartFailedLocked).
 //
 // The first three are answers. Each device's last one outlives its record
 // (prepare_state.go), whose two rules decide whether the phone may be leased.
@@ -56,9 +60,10 @@ package hubd
 // last known address, which its lease may be forwarding to; an Apple
 // device with no record (an Apple TV) is marked (attachMark). An attach that
 // works makes the device ready, whatever had failed (attachWorkedLocked). One
-// that finds the phone locked, say, leaves a ready record ready while its
-// lease lasts, and the phone is read under a hold before it is leased again
-// (attachCannotWorkLocked). A device that is not shared is neither noted nor
+// that finds the phone locked, say, or whose driver does not start, fails a
+// ready record, not on its destination, and the phone is prepared as its lease
+// ends, before it is leased again (attachCannotWorkLocked,
+// attachStartFailedLocked). A device that is not shared is neither noted nor
 // marked, and unsharing one forgets both.
 //
 // A mark wants the reset, lists the device failed and refuses its leases
@@ -461,12 +466,8 @@ func (p *preparer) noteAttach(ctx context.Context, id string, ae *daemon.Error) 
 		changed = p.attachWorkedLocked(id, now)
 	case ae.Code != daemon.CodeDeviceError:
 		return
-	case destinationFailure(ae.Message):
-		p.noteDestFailLocked(id, now)
-		p.failAttachLocked(id, ae.Message, now)
-		changed = true
-	case ctx.Err() == nil && unfixableReason(ae.Message) != "":
-		changed = p.attachCannotWorkLocked(id, oneLineReason(ae.Message), now)
+	case destinationFailure(ae.Message), ctx.Err() == nil && (unfixableReason(ae.Message) != "" || startFailure(ae)):
+		changed = p.startFailedLocked(id, ae.Message, now)
 	}
 	if changed {
 		p.cdRefreshLocked(now)
@@ -557,7 +558,7 @@ func (p *preparer) startFailedLocked(id, msg string, now time.Time) bool {
 // not ready for a moment, or in a USB recovery), the failure is the last
 // answer, which the run or the record made next follows. A record that has
 // failed already is left as it is, with what recovers it, but for the reason
-// of a retry that was cut. It wants no CoreDevice reset, and marks no Apple TV:
+// of a run that was cut; a read's is due at once too. It wants no CoreDevice reset, and marks no Apple TV:
 // no preparation would ever test one again. Nor does it do anything on a hub
 // with no team, where the caller's own signs the driver. It reports whether
 // anything changed. The caller holds p.mu.
@@ -571,8 +572,11 @@ func (p *preparer) attachStartFailedLocked(id, reason string, now time.Time) boo
 		p.answerFailedLocked(id, reason, false, now)
 	case rec.state == daemon.PrepReady:
 		p.failRecordLocked(id, rec, reason, false, now, now)
-	case !rec.destination && rec.reason == errNoAnswer.Error():
-		rec.reason = reason // a retry that was cut: this is its answer
+	case rec.cutFailure():
+		if rec.cut == readCut {
+			rec.retryAt = now // as after a read whose phone was still ready
+		}
+		rec.reason, rec.cut = reason, "" // its run was cut: this is its answer
 		p.answerFailedLocked(id, reason, false, now)
 		return true
 	default:
@@ -584,18 +588,38 @@ func (p *preparer) attachStartFailedLocked(id, reason string, now time.Time) boo
 	return true
 }
 
+// cutFailure reports whether rec is failed because its run was cut, whatever
+// reason it lists, or its session did not end: what the session then says is the
+// reason.
+func (rec *prepState) cutFailure() bool {
+	return rec.state == daemon.PrepFailed && !rec.destination && (rec.cut != "" || rec.reason == errNoAnswer.Error())
+}
+
 // attachCannotWorkLocked follows an attach of Apple device id that failed at
 // now for reason, a state a restart cannot fix. All that an earlier
 // destination failure left ends (restartCannotFixLocked), and the failure is
-// the device's last answer, whatever runs on the phone. A ready record stays
-// ready for the lease that holds the phone, and the phone is read under a hold
-// once it is idle, before it is leased again. It reports whether anything
-// changed. The caller holds p.mu and refreshes the reset's state.
+// the device's last answer, whatever runs on the phone. A ready record that
+// nothing runs on fails, due at once: the phone is prepared as its lease ends,
+// before it is leased again. A record that had failed has this for its reason
+// from now on: a person can help. It reports whether anything changed. The caller
+// holds p.mu and refreshes the reset's state.
 func (p *preparer) attachCannotWorkLocked(id, reason string, now time.Time) bool {
 	changed := p.restartCannotFixLocked(id, reason, now)
 	p.answerFailedLocked(id, reason, false, now)
-	if rec := p.recs[id]; rec != nil && rec.state == daemon.PrepReady {
+	rec := p.recs[id]
+	switch {
+	case rec == nil:
+	case rec.state == daemon.PrepReady:
+		if !rec.running && !rec.probing {
+			p.failRecordLocked(id, rec, reason, false, now, now)
+			changed = true
+		}
 		rec.retryAt = now
+	case rec.state == daemon.PrepFailed && !rec.running:
+		if rec.cut == readCut {
+			rec.retryAt = now
+		}
+		rec.reason, rec.cut, changed = reason, "", true
 	}
 	return changed
 }
@@ -616,7 +640,7 @@ func (p *preparer) failAttachLocked(id, msg string, now time.Time) {
 			rec.retryAt = now // the run may end without an answer
 		}
 	case rec != nil:
-		p.failRecordLocked(id, rec, oneLineReason(msg), true, now, now)
+		p.failRecordLocked(id, rec, oneLineReason(msg), true, now, p.failedRetryLocked(id, now, true))
 	default:
 		if p.cd.marks == nil {
 			p.cd.marks = map[string]*attachMark{}
@@ -641,10 +665,10 @@ func (p *preparer) failAttachLocked(id, msg string, now time.Time) {
 // record keeps its address: the phone may be leased, with ports forwarded to
 // it or its traffic shaped, and only a read says it changed. The caller holds
 // p.mu and refreshes the reset's state.
-func (p *preparer) failRecordLocked(id string, rec *prepState, reason string, destination bool, at, now time.Time) {
+func (p *preparer) failRecordLocked(id string, rec *prepState, reason string, destination bool, at, retryAt time.Time) {
 	setSince(rec, daemon.PrepFailed, at)
-	rec.state, rec.step, rec.reason, rec.retryAt = daemon.PrepFailed, daemon.PrepStepWDA, reason, p.failedRetryLocked(id, now, destination)
-	rec.destination, rec.failedAt = destination, at
+	rec.state, rec.step, rec.reason, rec.retryAt = daemon.PrepFailed, daemon.PrepStepWDA, reason, retryAt
+	rec.destination, rec.failedAt, rec.cut = destination, at, ""
 	if ep := p.episodes[id]; destination && ep != nil && !ep.inFlight && (ep.attempts >= usbAttemptsMax || ep.notUSB) {
 		ep.wantsReset = true
 	}
