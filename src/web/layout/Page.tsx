@@ -24,6 +24,8 @@ export interface PageProps {
   fill?: boolean
   /** The page's own banners, ranked with the shell's over content that fills. */
   notices?: readonly BannerItem[]
+  /** What stands under the banners, over content that fills, and travels as they come and go. */
+  over?: ReactNode
   children?: ReactNode
 }
 
@@ -42,6 +44,7 @@ export function Page({
   actions,
   fill = false,
   notices,
+  over,
   children,
 }: PageProps): JSX.Element {
   const { setMeta } = useShell()
@@ -66,6 +69,7 @@ export function Page({
         </h1>
         <div className="m-fill__over">
           <ShellBanners overlay more={notices} />
+          {over}
         </div>
         {children}
       </div>

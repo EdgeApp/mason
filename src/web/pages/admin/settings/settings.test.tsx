@@ -1209,7 +1209,11 @@ describe('Settings → API keys', () => {
     fireEvent.click(
       within(sheet).getByRole('switch', { name: 'Limit permissions' }),
     )
-    await within(sheet).findByRole('group', { name: 'Test devices' })
+    const group = await within(sheet).findByRole('group', {
+      name: 'Test devices',
+    })
+    // The list grows in under the switch, and one list fades into the next.
+    assert(group.closest('.m-resize > .m-swap')?.closest('.m-grow') != null)
     const storage = (): string[] | null => {
       const group = within(sheet).queryByRole('group', {
         name: 'Test storage',

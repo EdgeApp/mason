@@ -17,7 +17,7 @@
 .m-topology__was, .m-topology__was * { pointer-events: none; animation: none !important; transition: none !important; }
 
 .m-topology__lines { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
-.m-topology__lines path { fill: none; stroke: var(--m-border-control); stroke-width: 1.5; stroke-dasharray: 5 0; vector-effect: non-scaling-stroke; transition: stroke var(--m-dur-fast) var(--m-ease-stiff), stroke-dasharray var(--m-dur-fast) var(--m-ease-stiff), stroke-width var(--m-dur-fast) var(--m-ease-stiff); }
+.m-topology__lines path { fill: none; stroke: var(--m-border-control); stroke-width: 1.5; stroke-dasharray: 5 0; vector-effect: non-scaling-stroke; transition: stroke var(--m-dur-fast) var(--m-ease-stiff), stroke-dasharray var(--m-dur-fast) var(--m-ease-stiff), stroke-width var(--m-dur-fast) var(--m-ease-stiff), stroke-opacity var(--m-dur-fast) var(--m-ease-stiff); }
 /* A whole line is dashes with no gap, so that the gaps open and close. */
 .m-topology__lines path[data-dashed] { stroke-dasharray: 5 5; }
 .m-topology__lines path[data-lit] { stroke: var(--m-focus-ring); stroke-width: 2.5; }
@@ -53,7 +53,15 @@
 .m-topology__object[data-big] .m-topology__name { font-size: 15px; line-height: 19px; font-weight: 600; }
 .m-topology__object[aria-pressed='true'] .m-topology__name { color: var(--m-text-link); }
 .m-topology__line { font-size: 12px; line-height: 16px; color: var(--m-text-secondary); font-variant-numeric: tabular-nums; }
-.m-topology__line, .m-topology__title { transition: opacity var(--m-dur-fast) var(--m-ease-stiff); }
+/* A line over it that comes or goes moves it, as the map's objects move. */
+.m-topology__said { position: relative; display: block; }
+.m-topology__line { position: absolute; inset: 0 0 auto; transition: opacity var(--m-dur-fast) var(--m-ease-stiff), transform var(--m-dur-slow) var(--m-ease-stiff); }
+.m-topology__title { transition: opacity var(--m-dur-fast) var(--m-ease-stiff); }
+
+/* What a filter or the spotlight leaves aside, over the opacity the stage writes. */
+.m-topology__object, .m-topology__tray, .m-topology__fold { transition: filter var(--m-dur-fast) var(--m-ease-stiff); }
+.m-topology__world [data-faint]:not(path) { filter: grayscale(1) opacity(0.28); }
+.m-topology__lines path[data-faint] { stroke-opacity: 0.2; }
 
 /* A value and the one before it lie over each other while they cross-fade. */
 .m-topology__swap { display: grid; }
@@ -98,26 +106,94 @@
   .m-topology__tools { left: var(--m-space-4); bottom: var(--m-space-4); }
 }
 
-/* An object's details (SidePane). What floats over the map goes along with
-   the pane's edge, in the pane's own time: the banners beside it, and the
-   map's buttons above it where it is a sheet. */
-.m-fill:has(> .m-topology) > .m-fill__over { transition: right var(--m-dur-sheet-out) var(--m-ease-exit); }
-.m-topology__tools { transition: transform var(--m-dur-sheet-out) var(--m-ease-exit), opacity var(--m-dur-fast) var(--m-ease-stiff), visibility 0s; }
-@media (min-width: 46.5em) and (min-height: 31.25em), (min-width: 80em) {
-  .m-fill:has(> .m-topology > .m-sidepane--right[data-open]) > .m-fill__over { right: calc(var(--m-sidepane-width) + var(--m-space-5)); transition: right var(--m-dur-sheet-in) var(--m-ease-gentle); }
+/* The filters and an object's details (SidePane), one at each side. What
+   floats over the map keeps between their edges and goes along with them, in
+   the pane's own time: the banners, the note and an empty state beside them,
+   and the map's buttons beside the filters, or above the details where these
+   are a sheet. The banners leave the top left corner to the Filters button. */
+.m-fill:has(> .m-topology) {
+  --m-filters-width: 17rem;
+  --m-pane-left: 0px; --m-pane-right: 0px; --m-beside: 8rem;
+  --m-move-left: var(--m-dur-sheet-out) var(--m-ease-exit); --m-move-right: var(--m-dur-sheet-out) var(--m-ease-exit);
 }
+.m-topology > .m-sidepane--left { width: min(100%, var(--m-filters-width)); }
+.m-topology > .m-sidepane--left > .m-sidepane__body { scrollbar-width: thin; }
+@media (min-width: 46.5em) and (min-height: 31.25em), (min-width: 80em) {
+  .m-fill:has(> .m-topology > .m-sidepane--left[data-open]) { --m-pane-left: var(--m-filters-width); --m-beside: var(--m-filters-width); --m-move-left: var(--m-dur-sheet-in) var(--m-ease-gentle); }
+  .m-fill:has(> .m-topology > .m-sidepane--right[data-open]) { --m-pane-right: var(--m-sidepane-width); --m-move-right: var(--m-dur-sheet-in) var(--m-ease-gentle); }
+}
+.m-fill:has(> .m-topology) > .m-fill__over > .m-banners, .m-topology__noted { margin-inline: var(--m-beside) var(--m-pane-right); transition: margin-left var(--m-move-left), margin-right var(--m-move-right); }
+.m-fill:has(> .m-topology) > .m-fill__over > .m-banners { transition: margin-left var(--m-move-left), margin-right var(--m-move-right), margin-top var(--m-move-right); }
+/* A banner's action is under its words wherever both panes could leave no room
+   beside them, so that it never changes places as a pane slides. */
+@media (max-width: 79.99em) {
+  .m-fill:has(> .m-topology) > .m-fill__over .m-banner { flex-wrap: wrap; }
+  .m-fill:has(> .m-topology) > .m-fill__over .m-banner__actions { width: 100%; padding-left: 2.375rem; }
+}
+/* Beside the details a middling window has no room for a banner next to the button: it goes under it. */
+@media (min-width: 46.5em) and (min-height: 31.25em) and (max-width: 62.49em) {
+  .m-fill:has(> .m-topology > .m-sidepane--right[data-open]) { --m-move-left: var(--m-move-right); }
+  .m-fill:has(> .m-topology > .m-sidepane--left[data-open]) { --m-move-right: var(--m-move-left); }
+  .m-fill:has(> .m-topology > .m-sidepane--right[data-open]) > .m-fill__over > .m-banners { margin-left: 0; margin-top: 3.25rem; }
+  .m-fill:has(> .m-topology > .m-sidepane--right[data-open]) > .m-fill__over > .m-banners ~ .m-topology__top > .m-topology__noted { margin-left: 0; }
+}
+.m-topology__empty, .m-topology__middle { left: var(--m-pane-left); right: var(--m-pane-right); transition: left var(--m-move-left), right var(--m-move-right); }
+.m-topology__tools { transform: translateX(var(--m-pane-left)); transition: transform var(--m-move-left), opacity var(--m-dur-fast) var(--m-ease-stiff), visibility 0s; }
 @media (max-width: 46.49em), (max-height: 31.24em) and (max-width: 79.99em) {
-  .m-topology:has(> .m-sidepane[data-open]) .m-topology__tools { transform: translateY(calc(-1 * var(--m-details-sheet, 0px))); transition: transform var(--m-dur-sheet-in) var(--m-ease-gentle), opacity var(--m-dur-fast) var(--m-ease-stiff), visibility 0s; }
+  .m-fill:has(> .m-topology) { --m-beside: 0px; }
+  .m-topology:has(> .m-sidepane--right[data-open]) .m-topology__tools { transform: translateY(calc(-1 * var(--m-details-sheet, 0px))); transition: transform var(--m-dur-sheet-in) var(--m-ease-gentle), opacity var(--m-dur-fast) var(--m-ease-stiff), visibility 0s; }
 }
 /* Between the banners and the sheet there may be no room for them. */
-.m-topology[data-tight]:has(> .m-sidepane[data-open]) .m-topology__tools { transform: none; opacity: 0; visibility: hidden; transition: opacity var(--m-dur-instant) var(--m-ease-exit), visibility 0s var(--m-dur-instant); }
-/* With less motion they fade in where they now stand. */
-@media (prefers-reduced-motion: reduce) {
-  .m-fill:has(> .m-topology) > .m-fill__over { transition: none; }
-  .m-fill:has(> .m-topology > .m-sidepane[data-open]) > .m-fill__over { animation: m-fade-in var(--m-dur-fast) ease-out; }
-  .m-topology:has(> .m-sidepane) .m-topology__tools { transition: none; animation: m-fade-in var(--m-dur-fast) ease-out; }
-  .m-topology:not([data-tight]):has(> .m-sidepane[data-open]) .m-topology__tools { transition: none; animation: m-fade-back var(--m-dur-fast) ease-out; }
+.m-topology[data-tight]:has(> .m-sidepane--right[data-open]) .m-topology__tools { transform: none; opacity: 0; visibility: hidden; transition: opacity var(--m-dur-instant) var(--m-ease-exit), visibility 0s var(--m-dur-instant); }
+
+/* The Filters button and the note of how many match, under the banners. */
+.m-topology__top { display: flex; align-items: center; gap: var(--m-space-4); }
+.m-topology__opens { position: absolute; left: 0; top: 0; pointer-events: auto; }
+.m-topology__noted { flex: 1; min-width: 0; display: grid; justify-items: center; }
+.m-topology__note { display: inline-flex; align-items: center; gap: var(--m-space-2); max-width: 100%; padding: var(--m-space-2) var(--m-space-2) var(--m-space-2) var(--m-space-3); border-radius: var(--m-radius-pill); background: var(--m-surface-overlay); box-shadow: var(--m-shadow-2), inset 0 0 0 1px var(--m-edge); font-variant-numeric: tabular-nums; pointer-events: auto; }
+/* Its tints lie inside it, over a surface the map does not show through. */
+.m-topology__open.m-btn { background: var(--m-surface-overlay); box-shadow: var(--m-shadow-2), inset 0 0 0 0 transparent; }
+.m-topology__open.m-btn:hover { box-shadow: var(--m-shadow-2), inset 0 0 0 3rem var(--m-surface-hover); }
+.m-topology__open.m-btn[data-on] { box-shadow: var(--m-shadow-2), inset 0 0 0 3rem var(--m-accent-soft); }
+.m-topology__open.m-btn[data-on]:hover { box-shadow: var(--m-shadow-2), inset 0 0 0 3rem var(--m-accent-soft-hover); }
+@media (max-width: 46.49em), (max-height: 31.24em) and (max-width: 79.99em) {
+  .m-topology__opens { position: static; }
+  .m-topology__open.m-btn { --h: var(--m-target-min); }
+  .m-topology__noted { justify-items: end; margin-inline-start: auto; }
 }
+
+/* With less motion what floats fades in where it now stands: each pair of
+   places next to each other has an animation of its own name. */
+@keyframes m-fade-beside { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .m-topology__line { transition-duration: var(--m-dur-fast); }
+  .m-fill:has(> .m-topology) { --m-beside-fade: m-fade-in; --m-tools-fade: m-fade-in; }
+  .m-fill:has(> .m-topology > .m-sidepane--left[data-open]) { --m-beside-fade: m-fade-back; --m-tools-fade: m-fade-back; }
+  .m-fill:has(> .m-topology > .m-sidepane--right[data-open]) { --m-beside-fade: m-fade-beside; }
+  .m-fill:has(> .m-topology > .m-sidepane--left[data-open] ~ .m-sidepane--right[data-open]) { --m-beside-fade: m-fade-in; }
+  .m-fill:has(> .m-topology) > .m-fill__over > .m-banners, .m-topology__fade:is(.m-topology__noted, .m-topology__empty, .m-topology__middle):not([data-leaving]) { transition: none; animation: var(--m-beside-fade) var(--m-dur-fast) ease-out; }
+  .m-topology__tools { transition: none; animation: var(--m-tools-fade) var(--m-dur-fast) ease-out; }
+  .m-topology:has(> .m-sidepane--right[data-open]) .m-topology__tools { transition: none; }
+}
+@media (prefers-reduced-motion: reduce) and (max-width: 46.49em), (prefers-reduced-motion: reduce) and (max-height: 31.24em) and (max-width: 79.99em) {
+  .m-topology:not([data-tight]):has(> .m-sidepane--right[data-open]) .m-topology__tools { animation-name: m-fade-back; }
+}
+
+/* The filters. No thumb passes its end on this page. */
+.m-topology .m-seg[data-thumb]::before { transition-duration: var(--m-dur-fast); transition-timing-function: var(--m-ease-stiff); }
+.m-topology .m-toggle input, .m-topology .m-toggle input::after { transition-duration: var(--m-dur-fast); transition-timing-function: var(--m-ease-stiff); }
+.m-filters { display: flex; flex-direction: column; gap: var(--m-space-5); }
+.m-filters .m-seg { display: grid; }
+.m-filters .m-seg__opt { min-width: 0; padding-inline: var(--m-space-2); }
+.m-filters__switches { display: flex; flex-direction: column; gap: var(--m-space-4); }
+.m-filters .m-toggle { flex-direction: row-reverse; justify-content: space-between; font-size: 0.875rem; }
+.m-filters .m-check { font-size: 0.875rem; }
+/* A finger's stays at 16px, under which a phone zooms in on a field. */
+@media (min-width: 46.5em) and (pointer: fine) { .m-filters .m-input { font-size: 0.875rem; } }
+.m-filters__option { padding-bottom: var(--m-space-3); transition: color var(--m-dur-fast) var(--m-ease-stiff); }
+.m-filters__option[data-none] { color: var(--m-text-tertiary); }
+.m-filters__scrolling { display: flex; flex-direction: column; gap: var(--m-space-3); }
+.m-filters__scrolling > h3 { margin: 0; font-size: 0.875rem; font-weight: 600; }
 .m-details { --m-gap: var(--m-space-6); }
 .m-details__part { display: flex; flex-direction: column; gap: var(--m-space-3); min-width: 0; }
 .m-details__part > h3 { margin: 0; font-weight: 600; color: var(--m-text-secondary); }

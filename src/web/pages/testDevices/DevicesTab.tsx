@@ -50,6 +50,7 @@ import { Button, buttonClass } from '../../ui/Button.js'
 import { Card } from '../../ui/Card.js'
 import { Chip } from '../../ui/Chip.js'
 import { EmptyState } from '../../ui/EmptyState.js'
+import { FilterButton } from '../../ui/FilterButton.js'
 import { TextInput } from '../../ui/Field.js'
 import {
   KeyedGroup,
@@ -70,12 +71,7 @@ import {
   typeOf,
   type LeaseState,
 } from './device.js'
-import {
-  DeviceCount,
-  FilterChips,
-  FilterSheet,
-  Funnel,
-} from './DeviceFilter.js'
+import { DeviceCount, FilterChips, FilterSheet } from './DeviceFilter.js'
 import {
   activeCount,
   filterDevices,
@@ -1148,8 +1144,10 @@ export function DevicesTab(): JSX.Element {
               total={shown.devices?.length}
               filtered={filtered}
             />
-            <Funnel
+            <FilterButton
               ref={funnel}
+              label="Filter devices"
+              dialog
               active={activeCount(filter)}
               disabled={
                 shown.devices == null || (list.length === 0 && !filtered)

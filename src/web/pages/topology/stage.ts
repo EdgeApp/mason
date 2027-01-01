@@ -288,6 +288,14 @@ export class Stage {
     this.refit({ instant })
   }
 
+  /**
+   * Other objects are drawn, as the viewer filters them: everything in view
+   * again. With `whole` only where everything was.
+   */
+  refill({ whole = false }: { whole?: boolean } = {}): void {
+    if (!whole || this.whole) this.refit()
+  }
+
   private refit({ instant = false }: { instant?: boolean } = {}): void {
     if (this.layout == null) return
     const room = this.room()
