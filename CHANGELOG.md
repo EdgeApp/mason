@@ -40,6 +40,7 @@
 - fixed: A pool machine that was being snapshotted when the master stopped is destroyed once the master starts again. It stayed at the provider, and went on costing money.
 - fixed: On a shared Android phone, `openLink` and `openBrowser` of a web link, with the default uiautomator2 driver, get past Chrome's first run, which hides the page while Chrome's data is new or was cleared. They decline its welcome screen ("Make Chrome your own") with **Stay signed out** and its notifications dialog with **No thanks**: no account is added and nothing is cleared, and Chrome's terms are accepted. Steps that look for something on the page used to fail with "Element not found". A phone past its first run is asked once, and again after a step stopped Chrome, and a phone no hub shares is left alone. A flow with its own taps on these screens should drop them or make them `optional` (EdgeApp/mason#121).
 - added: On the Nodes page each node's card draws its last hour of load in one graph: CPU and memory against the left scale, upload and download against the right, which follows the bandwidth used from 100 Mbps up. A pointer, a finger or the arrow keys read a moment. CPU, Memory and Network switches over the cards turn lines on and off in every graph.
+- changed: The notices over a page's content open, close, come and go smoothly on every page, and what is below them moves along. Only what shows as the page opens is there at once.
 
 ## 2.19.0 (2026-12-31)
 

@@ -61,7 +61,9 @@ type Wait = 'transition' | 'animation'
  * card in it shows. With `keep` it holds its children while closed too, inert
  * and hidden from assistive tech, for a table whose columns are as wide as
  * what their cells hold. With `inertClosing` it is inert from the moment it
- * starts to close, for content with a button that must not act twice.
+ * starts to close, for content with a button that must not act twice. With
+ * `still`, what it holds as it mounts is drawn at
+ * once under Reduce Motion too, where anything else fades in.
  */
 export function Reveal({
   open,
@@ -70,6 +72,7 @@ export function Reveal({
   unclipped = false,
   keep = false,
   inertClosing = false,
+  still = false,
   children,
 }: {
   open: boolean
@@ -82,12 +85,17 @@ export function Reveal({
   keep?: boolean
   /** Out of reach as soon as it starts to close. */
   inertClosing?: boolean
+  /** For what a page opens with: no fade until it has been closed. */
+  still?: boolean
   children?: ReactNode
 }): JSX.Element {
   const wrapper = useRef<HTMLDivElement>(null)
   const pad = useRef<HTMLDivElement>(null)
   const last = useRef<ReactNode>(children)
   if (open) last.current = children
+  /** Open ever since it mounted. */
+  const first = useRef(open)
+  if (!open) first.current = false
   const [held, setHeld] = useState(open)
   const wait = useRef<Wait | null>(null)
   const leaving = !open && held
@@ -144,6 +152,7 @@ export function Reveal({
       )}
       data-open={open ? '' : undefined}
       data-leaving={leaving ? '' : undefined}
+      data-still={still && first.current ? '' : undefined}
       onTransitionEnd={onTransitionEnd}
       onAnimationEnd={onAnimationEnd}
     >

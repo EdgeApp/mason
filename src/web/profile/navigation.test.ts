@@ -37,6 +37,7 @@ describe('Navigation per node and role', () => {
         'Build:Artifacts',
         'Distribute:Install apps',
         'Distribute:Devices',
+        'Cluster:Topology',
         'Cluster:Cloud',
         'Cluster:Nodes',
         'Cluster:Test devices',
@@ -87,7 +88,13 @@ describe('Navigation per node and role', () => {
       items: readonly { section: string; label: string }[],
     ): string[] =>
       items.filter((e) => e.section === 'Cluster').map((e) => e.label)
-    assert.deepEqual(cluster(NAV), ['Cloud', 'Nodes', 'Test devices', 'Logs'])
+    assert.deepEqual(cluster(NAV), [
+      'Topology',
+      'Cloud',
+      'Nodes',
+      'Test devices',
+      'Logs',
+    ])
     const logs = navItem('logs')!
     assert.deepEqual(
       [logs.href, logs.permission, logs.least, logs.masterOnly, logs.icon],
@@ -103,12 +110,35 @@ describe('Navigation per node and role', () => {
     assert(labels('master', 'manager').includes('Logs'))
   })
 
+  it('U9 lists Topology first in Cluster for managers and administrators, on the master only', () => {
+    const topology = navItem('topology')!
+    assert.deepEqual(
+      [
+        topology.href,
+        topology.permission,
+        topology.least,
+        topology.masterOnly,
+        topology.icon,
+      ],
+      ['/topology', 'nodes.read', 'manager', true, 'graph_2_turned'],
+    )
+    for (const role of ['manager', 'admin'] as const) {
+      const cluster = navFor('master', permissionsOf(role)).filter(
+        (e) => e.section === 'Cluster',
+      )
+      assert.equal(cluster[0]!.key, 'topology')
+      assert(!labels('host', role).includes('Topology'))
+    }
+    for (const role of ['developer', 'tester'] as const)
+      assert(!labels('master', role).includes('Topology'))
+  })
+
   it('groups by section, dropping empty ones', () => {
     assert.deepEqual(
       navSections(navFor('master', permissionsOf('admin'))).map(
         (s) => `${s.section} ${s.items.length}`,
       ),
-      ['Build 2', 'Distribute 2', 'Cluster 4', 'Admin 4'],
+      ['Build 2', 'Distribute 2', 'Cluster 5', 'Admin 4'],
     )
     assert.deepEqual(
       navSections(navFor('host', permissionsOf('tester'))).map(
@@ -129,6 +159,7 @@ describe('Navigation per node and role', () => {
       [
         'Artifacts',
         'Devices',
+        'Topology',
         'Cloud',
         'Nodes',
         'Test devices',
@@ -160,7 +191,7 @@ describe('Navigation per node and role', () => {
     assert.deepEqual(shorts(three.tabs), ['Projects', 'Artifacts', 'Install'])
     assert.deepEqual(three.more, [])
     // Without Projects or Install apps, the first two, and More the rest.
-    const admin2 = tabBar(NAV.slice(5))
+    const admin2 = tabBar(NAV.slice(6))
     assert.deepEqual(shorts(admin2.tabs), ['Nodes', 'Test'])
     assert.deepEqual(shorts(admin2.more), [
       'Logs',
