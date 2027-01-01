@@ -3356,14 +3356,18 @@ describe('Master database, setup and import', function () {
         (await api(node, 'GET', '/api/v2/elsewhere', admin)).status,
         404,
       )
-      // Expired keys stop working.
-      const keys = node.master!.keys
+      // Expired keys stop working. The clock is the test's own, so a slow
+      // write cannot use up the key's time before its first use.
+      let now = Date.now()
+      const keys = new MasterKeys(
+        new MasterDatabase(node.master!.database.db, () => now),
+      )
       const soon = keys.create(localOperator, {
         role: 'developer',
-        expiresAt: Date.now() + 50,
+        expiresAt: now + 50,
       })
       assert(keys.authenticate(soon.token) != null)
-      await new Promise((resolve) => setTimeout(resolve, 80))
+      now += 50
       assert.equal(keys.authenticate(soon.token), undefined)
       assert.equal(keys.authenticate(42), undefined)
       // The operator makes keys through the control socket.

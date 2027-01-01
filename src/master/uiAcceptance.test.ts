@@ -36,6 +36,8 @@ import { pinnedFetch } from '../node/pinnedFetch.js'
 import { startNode, type RunningNode } from '../node/serve.js'
 import { branchKey } from '../shared/catalog.js'
 import { cluster, type Cluster } from '../test/cluster.js'
+import { FakeApple } from '../test/fakeApple.js'
+import { FakeAppleWebSession } from '../test/fakeAppleWebSession.js'
 import { FakeCloud } from '../test/fakeCloud.js'
 import { FakeSpaces } from '../test/fakeSpaces.js'
 import {
@@ -1953,6 +1955,12 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await b.script('history.back()')
       await b.visible('their latest builds and runs')
       await at('/projects')
+      // Loaded, and grown to its height: until then its lower rows are clipped.
+      await holds(
+        b,
+        "document.querySelector('#project-fixture') != null && document.getAnimations().every((a) => a.playState !== 'running' || a.timeline !== document.timeline || a.effect.getComputedTiming().endTime === Infinity)",
+        'the page at rest',
+      )
     }
     try {
       await masterSignIn(b, 'paul', PASSWORDS.paul!)
@@ -1993,7 +2001,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         stops.join('\n'),
       )
       // Alpha's row: a chip per branch it built, newest first, each opening its run.
-      const alphaRow = `#project-fixture li.m-approw:has(a[href="${alphaPage}"])`
+      const alphaRow = `#project-fixture .m-approw:has(a[href="${alphaPage}"])`
       await b.script(
         `const row = document.querySelector(${JSON.stringify(alphaRow)}); const chips = [...row.querySelectorAll('a.m-runchip:not(.m-runchip--more)')].map((chip) => chip.getAttribute('href') + ' ' + chip.querySelector('.m-runchip__branch').textContent).join(); if (chips !== ${JSON.stringify(
           [
@@ -4465,10 +4473,10 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await manager.visible('master')
       await holds(
         manager,
-        "document.querySelector('.m-list__row button') != null",
+        "document.querySelector('button.m-list__row') != null",
         'the master’s Edit',
       )
-      await manager.tap('.m-list__row button')
+      await manager.tap('button.m-list__row')
       await manager.visible('Found on')
       await holds(
         manager,
@@ -4626,10 +4634,10 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       await manager.open('/test-devices?tab=nodes')
       await holds(
         manager,
-        "document.querySelector('.m-list__row button') != null",
+        "document.querySelector('button.m-list__row') != null",
         'the master’s Edit',
       )
-      await manager.tap('.m-list__row button')
+      await manager.tap('button.m-list__row')
       const OPTIONS =
         '[...document.querySelectorAll(\'dialog [role="option"]\')]'
       await holds(
@@ -5116,6 +5124,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
   const n14SampleScript = (
     reads: Record<string, string>,
     ms: number,
+    next = 'requestAnimationFrame(() => setTimeout(read, 0))',
   ): string => `
     const t0 = performance.now()
     const state = { list: [], done: false }
@@ -5133,7 +5142,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       else state.done = true
     }
     // Read after each frame is painted, once Resize's observer has run.
-    const next = () => requestAnimationFrame(() => setTimeout(read, 0))
+    const next = () => ${next}
     next()
   `
   /**
@@ -8176,7 +8185,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     }
   })
 
-  it('N20 the VMs tab says how busy each VM is: a figure fades to its next, and an idle line collapses once its VM is used', async () => {
+  it('N20 the VMs tab says how busy each VM is: a figure fades to its next, and an idle line collapses once its VM is used, and the load averages take a second line where they need one', async () => {
     // The master's clock starts behind, so the VMs have readings and an idle
     // time once it has caught up with the browser's.
     const MINUTE = 60_000
@@ -8263,7 +8272,10 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         })
       let last = started
       /** Two minutes on: what each VM did since the last collection, and the next. */
-      const pass = async (busyShare: number): Promise<void> => {
+      const pass = async (
+        busyShare: number,
+        load = [busyShare * 4, 1.2, 0.9],
+      ): Promise<void> => {
         behind -= 2 * MINUTE
         const seconds = (now() - last) / 1000
         last += seconds * 1000
@@ -8272,7 +8284,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         reading.receivedBytes += (26 * 1000 * seconds) / 8
         reading.sentBytes += (1700 * 1000 * seconds) / 8
         reading.cpuPeakPercent = Math.min(100, busyShare * 130)
-        reading.load = [busyShare * 4, 1.2, 0.9]
+        reading.load = load
         idleMonitor.reading.busySeconds += 0.002 * 4 * seconds
         idleMonitor.reading.sentBytes += (0.4 * 1000 * seconds) / 8
         idleMonitor.reading.receivedBytes += (0.6 * 1000 * seconds) / 8
@@ -8282,8 +8294,13 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       const fresh = await make('Test run 409')
 
       trust(n20.master)
-      const signedIn = async (name: string, size: string): Promise<Browser> => {
-        const page = await browser(name, n20.master, size, { scale: 2 })
+      let count = 4
+      const signedIn = async (
+        name: string,
+        size: string,
+        scale: 1 | 2 = 2,
+      ): Promise<Browser> => {
+        const page = await browser(name, n20.master, size, { scale })
         pages.push(page)
         await masterSignIn(page, 'ada', PASSWORDS.paul!)
         await holds(page, "location.pathname !== '/sign-in'", 'signed in')
@@ -8291,8 +8308,8 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         await page.script("document.documentElement.dataset.theme = 'light'")
         await holds(
           page,
-          "document.querySelectorAll('[data-vm]').length === 4",
-          'four VMs',
+          `document.querySelectorAll('[data-vm]').length === ${count}`,
+          `${count} VMs`,
         )
         return page
       }
@@ -8316,13 +8333,13 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         'Currently active Tester VMs from the cloud pools. Each is a temporary VM, which is removed when idle or when its time ends.',
       )
       assert.deepEqual((await figures(wide, busy)).slice(0, 3), [
-        '38% / Load 1.52',
+        '38% / 1.5 1.2 0.9',
         '69% / Disk 61%',
         '↓ 26 kbps / ↑ 1.7 Mbps',
       ])
       const quiet = await figures(wide, idle)
       assert.deepEqual(quiet.slice(0, 3), [
-        '0.2% / Load 0.00',
+        '0.2% / 0.0 0.0 0.0',
         '14% / Disk 13%',
         '↓ 0.6 kbps / ↑ 0.4 kbps',
       ])
@@ -8339,22 +8356,21 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         reads: Record<string, string>,
         act: () => Promise<void>,
         done: string,
+        page = wide,
       ): Promise<N14Frame[]> => {
-        await wide.script(n14SampleScript(reads, 8_000))
-        await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
+        await page.script(n14SampleScript(reads, 8_000))
+        await holds(page, 'window.masonN14.list.length >= 3', 'sampling')
         await act()
         const from = Date.now()
-        await holds(wide, done, what)
+        await holds(page, done, what)
         assert(Date.now() - from < 6_500, `${what} within 6 s`)
-        await holds(wide, 'window.masonN14.done === true', `${what}: frames`)
+        await holds(page, 'window.masonN14.done === true', `${what}: frames`)
         return JSON.parse(
-          await value(wide, 'JSON.stringify(window.masonN14.list)'),
+          await value(page, 'JSON.stringify(window.masonN14.list)'),
         ) as N14Frame[]
       }
       const cpu = `${row(busy)}.children[5].querySelector('.m-arrive:not([data-ghost])')`
       await wide.script('window.masonN20 = true')
-      await wide.command('startRecording', 'n20-vms')
-      await settle()
       const faded = await sampled(
         'The CPU figure',
         {
@@ -8366,7 +8382,7 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       assert(
         faded.some((f) => f.next === 1 && f.opacity! > 0 && f.opacity! < 100),
-        'the new figure fades in',
+        `the new figure fades in: ${faded.map((f) => `${f.next}/${f.opacity}@${f.t}`).join(' ')}`,
       )
       log.push(...frameLog('The CPU figure fades to its next', faded, []))
 
@@ -8438,25 +8454,105 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         ...frameLog('The idle line collapses in the table', moved, moves),
         ...frameLog('It collapses on the cards', cards, []),
       )
-      writeFileSync(path.join(root, 'n20-vms-frames.log'), log.join('\n'))
-      await settle()
-      await wide.command('stopRecording')
-      keepRecording('n20-vms', 'vms-figures-motion.mp4')
       assert.equal(await value(wide, 'window.masonN20'), 'true', 'no reload')
 
-      // 4. The table fits its card from its smallest window up, each cell whole.
+      // 4. In the table's narrower columns: a figure fades to its next, a VM's
+      // first reading grows its second lines in, and averages of 10 and more
+      // ease the row to a second line, the row below moving with it.
+      const added = await make('Test run 410')
+      count = 5
+      // This visit installs the new VM's monitor; the next one reads it.
+      await pass(0.4, [9.9, 9.8, 9.7])
+      // Recorded at one pixel a point: drawn without a GPU, twice that films a few frames a second.
+      const middle = await signedIn('mason-n20-1366', '1366x900', 1)
+      const line = (id: string): string =>
+        `${row(id)}.children[5].querySelector('.m-testdevices__text > .m-grow').getBoundingClientRect().height`
+      assert.match((await figures(middle, added))[0]!, /^—$/)
+      assert.equal((await figures(middle, busy))[0], '40% / 9.9 9.8 9.7')
+      await middle.command('startRecording', 'n20-load')
+      await settle()
+      const grown = await sampled(
+        'The first reading',
+        { line: line(added) },
+        async () => await pass(0.62, [9.9, 9.8, 9.7]),
+        `${row(added)}.querySelector('.m-testdevices__load') != null`,
+        middle,
+      )
+      const wrapped = await sampled(
+        'Averages of 10 and more',
+        {
+          line: line(busy),
+          row: `${row(busy)}.getBoundingClientRect().height`,
+          below: `${row(mac)}.getBoundingClientRect().top`,
+          load: `(() => { const e = ${row(busy)}.querySelector('.m-testdevices__load'); return e.textContent === '12.4 10.8 11.2' ? e.getBoundingClientRect().height : 0 })()`,
+        },
+        async () => await pass(0.97, [12.4, 10.8, 11.2]),
+        `${row(busy)}.textContent.includes('12.4 10.8 11.2')`,
+        middle,
+      )
+      const drawn = new Set(
+        wrapped.map((frame) => frame.load!).filter((height) => height > 0),
+      )
+      assert.equal(drawn.size, 1, 'each value is on its line from the first')
+      await settle()
+      await middle.command('stopRecording')
+      keepRecording('n20-load', 'vms-load-motion.mp4')
+      const eased = (
+        [
+          [grown, 'line'],
+          [wrapped, 'line'],
+          [wrapped, 'row'],
+          [wrapped, 'below'],
+        ] as const
+      ).map(([frames, key]) => {
+        const m = n14MovesSmoothly(frames, key)
+        assert(m.to > m.from, `${key} grows: ${m.from} → ${m.to}`)
+        return `${key}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+      })
+      log.push(
+        ...frameLog(
+          'A first reading grows its line in',
+          grown,
+          eased.slice(0, 1),
+        ),
+        ...frameLog('The load takes a second line', wrapped, eased.slice(1)),
+      )
+      writeFileSync(path.join(root, 'n20-vms-frames.log'), log.join('\n'))
+
+      // 5. The table fits its card from its smallest window up, each cell
+      // whole, beside a scroll bar that takes width too.
       const whole =
         "(() => { const wrap = document.querySelector('.m-table-wrap'); return wrap.scrollWidth <= wrap.clientWidth && [...wrap.querySelectorAll('.m-grow__clip')].every((e) => e.scrollWidth <= e.clientWidth) })()"
-      assert.equal(await value(wide, whole), 'true', 'the table fits at 1440')
-      for (const width of [1366, 1280]) {
-        const page = await signedIn(`mason-n20-${width}`, `${width}x900`)
-        assert.equal(await value(page, whole), 'true', `it fits at ${width}`)
-        assert.equal(await value(page, fits), 'true', `the page at ${width}`)
+      const small = await signedIn('mason-n20-1280', '1280x900')
+      for (const [page, width] of [
+        [wide, 1440],
+        [middle, 1366],
+        [small, 1280],
+      ] as const) {
+        await holds(
+          page,
+          `${row(busy)}.textContent.includes('12.4 10.8 11.2')`,
+          `the averages at ${width}`,
+        )
+        for (const bar of [0, 15]) {
+          await page.script(
+            `document.documentElement.style.width = 'calc(100vw - ${bar}px)'`,
+          )
+          await settle()
+          const at = `${width} less ${bar}`
+          assert.equal(await value(page, whole), 'true', `the table at ${at}`)
+          assert.equal(await value(page, fits), 'true', `the page at ${at}`)
+        }
+        await page.script("document.documentElement.style.width = ''")
         await settle()
+        if (page === wide) continue
+        // A picture leaves a scroll bar's width out, which at 1280 draws cards.
+        await page.script("document.documentElement.style.overflow = 'hidden'")
         await page.shot(`vms-tab-${width}.png`)
+        await page.script("document.documentElement.style.overflow = ''")
       }
 
-      // 5. The same as cards on a phone; both themes, and text at twice its size.
+      // 6. The same as cards on a phone; both themes, and text at twice its size.
       assert.equal(
         await value(
           narrow,
@@ -8491,6 +8587,1789 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       used?.end()
       for (const page of pages) await page.close()
       await rig.close()
+    }
+  })
+
+  /** Waits, for a motion to end or a page to settle. */
+  const pause = async (ms = 700): Promise<void> =>
+    await new Promise((resolve) => setTimeout(resolve, ms))
+  /** Samples `reads` on every frame for `ms` while `act` runs and until `done` holds. */
+  const paintedFrames = async (
+    page: Browser,
+    what: string,
+    reads: Record<string, string>,
+    ms: number,
+    act: () => Promise<void>,
+    done: string,
+  ): Promise<N14Frame[]> => {
+    await atRest(page, reads, what)
+    // Read last among the page's size observers, just before each paint: a
+    // read after it can land between an answer drawn and its first paint.
+    await page.script(
+      n14SampleScript(
+        reads,
+        ms,
+        'requestAnimationFrame(() => { const last = new ResizeObserver(() => { last.disconnect(); read() }); last.observe(document.documentElement) })',
+      ),
+    )
+    await holds(page, 'window.masonN14.list.length >= 3', 'sampling')
+    const from = Date.now()
+    await act()
+    await holds(page, done, what)
+    assert(Date.now() - from < ms - 1_000, `${what} within the frames`)
+    for (const until = from + ms; Date.now() < until; ) await pause(250)
+    await holds(page, 'window.masonN14.done === true', `${what}: frames`)
+    return JSON.parse(
+      await value(page, 'JSON.stringify(window.masonN14.list)'),
+    ) as N14Frame[]
+  }
+
+  it('N26 each node’s card ends with a line and how busy it is: a figure fades to its next, the second lines grow in with a first reading, the load takes a second line where it needs one, and every figure is whole on a phone', async () => {
+    const none = { platform: 'win32' as const }
+    const n26 = await cluster(path.join(root, 'n26'), {
+      workers: [
+        { name: 'granite', monitor: none },
+        { name: 'quarry', monitor: none, setup: false },
+        { name: 'basalt', monitor: none, setup: false, labels: ['hold'] },
+        { name: 'slate', monitor: none, setup: false },
+      ],
+    })
+    const master = n26.master.master!
+    const gate = path.join(root, 'n26-gate')
+    const pages: Browser[] = []
+    try {
+      await n26.startHost('builds', { monitor: none })
+      const p = clientParameters(
+        Buffer.from('n26-paul-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Ada Admin',
+        username: 'ada',
+        role: 'admin',
+        emails: ['ada@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.paul!, p),
+          clientParameters: p,
+        },
+      })
+      // basalt is busy with a stage that runs until the gate's file is there.
+      const repo = n26.repo('fixtures/hold')
+      repo.commit({
+        'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.workflow('hold', { triggers: [{ request: true }] }, (w) => {
+    w.stage('hold', { on: { labels: ['hold'] }, run: hold })
+  })
+}
+export async function hold(ctx: Stage) {
+  const { existsSync } = await import('node:fs')
+  while (!existsSync(${JSON.stringify(gate)})) await new Promise((resolve) => setTimeout(resolve, 250))
+}
+`,
+      })
+      master.saveProject(localOperator, 'hold', {
+        name: 'Hold',
+        repository: repo.url,
+        rules: [{ pattern: 'master', mode: 'request' }],
+        apps: [],
+      })
+      const created = await n26.api('POST', '/api/v2/runs', {
+        project: 'hold',
+        branch: 'master',
+        workflow: 'hold',
+      })
+      assert.equal(created.status, 202, created.text)
+      await n26.until(
+        () => master.scheduler.busy(n26.fingerprint('basalt')),
+        120_000,
+        'basalt running the stage',
+      )
+      const GB = 2 ** 30
+      /** A node says how busy it is, over its own link. */
+      const says = (name: string, fields: Record<string, unknown>): void =>
+        void master.nodeMonitors.methods().events!['node.monitor']!(
+          {
+            ageMs: 0,
+            cpuPercent: 38,
+            cpuPeakPercent: 61,
+            load: [1.9, 2.8, 2.4],
+            memoryUsedBytes: 21.6 * GB,
+            memoryTotalBytes: 64 * GB,
+            diskUsedBytes: 610e9,
+            diskTotalBytes: 994e9,
+            receivedKbps: 26,
+            sentKbps: 1700,
+            ...fields,
+          },
+          master.registry.link(n26.fingerprint(name))!,
+        )
+      const everyOne = (): void => {
+        says('granite', {})
+        says('basalt', { cpuPercent: 91, load: [12.4, 10.8, 11.2] })
+        says('builds', { cpuPercent: 3, load: [0.2, 0.1, 0.1] })
+      }
+      says('slate', {})
+      await n26.stopWorker('slate')
+      await n26.until(
+        () => master.registry.link(n26.fingerprint('slate')) == null,
+        20_000,
+        'slate offline',
+      )
+      everyOne()
+
+      trust(n26.master)
+      const card = (name: string): string =>
+        `document.querySelector('[data-node="${name}"]')`
+      const signedIn = async (
+        name: string,
+        size: string,
+        scale: 1 | 2,
+      ): Promise<Browser> => {
+        const page = await browser(name, n26.master, size, { scale })
+        pages.push(page)
+        await masterSignIn(page, 'ada', PASSWORDS.paul!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/nodes')
+        await page.script("document.documentElement.dataset.theme = 'light'")
+        await holds(
+          page,
+          "document.querySelectorAll('.m-nodes__monitor').length === 5",
+          'five nodes',
+        )
+        // A phone's scroll bar lies over the page; this Chrome's takes 15 px.
+        if (page !== pages[0])
+          await page.script(
+            "document.documentElement.style.scrollbarWidth = 'none'",
+          )
+        await pause()
+        return page
+      }
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const cells = async (page: Browser, name: string): Promise<string[]> =>
+        JSON.parse(
+          await value(
+            page,
+            `JSON.stringify([...${card(name)}.querySelectorAll('.m-nodes__monitor td')].map((cell) => [...cell.querySelector('.m-testdevices__text').children].map((line) => line.textContent).filter(Boolean).join(' / ')))`,
+          ),
+        ) as string[]
+      /** Looks away from the page and back, which reads the nodes at once. */
+      const readAgain = async (page: Browser): Promise<void> => {
+        await page.script(
+          "const away = (hidden) => { Object.defineProperty(document, 'hidden', { configurable: true, value: hidden }); document.dispatchEvent(new Event('visibilitychange')) }; away(true); setTimeout(() => away(false), 100)",
+        )
+      }
+      const log: string[] = []
+      // 1. Every card ends with the line, then the table, inside the card.
+      const wide = await signedIn('mason-n26', '1440x900', 2)
+      const ends =
+        "[...document.querySelectorAll('[data-node]')].every((card) => { const wrap = card.lastElementChild; const [a, b] = [card.getBoundingClientRect(), wrap.getBoundingClientRect()]; return wrap.matches('.m-nodes__monitor') && wrap.previousElementSibling.matches('.m-card__body') && getComputedStyle(wrap).borderTopWidth === '1px' && b.left >= a.left && b.right <= a.right && b.bottom <= a.bottom && wrap.scrollWidth <= wrap.clientWidth && parseFloat(getComputedStyle(wrap).borderBottomLeftRadius) === parseFloat(getComputedStyle(card).borderBottomLeftRadius) - 1 })"
+      assert.equal(await value(wide, ends), 'true', 'the line and the table')
+      assert.equal(
+        await value(
+          wide,
+          `[...${card('granite')}.querySelectorAll('th')].map((e) => e.textContent).join()`,
+        ),
+        'CPU,Memory,Network',
+      )
+      assert.deepEqual(await cells(wide, 'granite'), [
+        '38% / 1.9 2.8 2.4',
+        '34% / Disk 61%',
+        '↓ 26 kbps / ↑ 1.7 Mbps',
+      ])
+      assert.equal((await cells(wide, 'basalt'))[0], '91% / 12.4 10.8 11.2')
+      assert.equal((await cells(wide, 'builds'))[0], '3.0% / 0.2 0.1 0.1')
+      for (const name of ['quarry', 'slate'])
+        assert.deepEqual(await cells(wide, name), ['—', '—', '—'], name)
+      for (const [name, word] of [
+        ['basalt', 'Busy'],
+        ['slate', 'Offline'],
+      ] as const)
+        assert.equal(
+          await value(
+            wide,
+            `${card(name)}.querySelector('.m-status').textContent.includes('${word}')`,
+          ),
+          'true',
+          word,
+        )
+      await wide.shot('n26-wide.png')
+
+      // 2. The page reads again by itself: the next figure fades in, with no
+      // reload, and nothing else moves.
+      await wide.script('window.masonN26 = true')
+      const cpu = `${card('granite')}.querySelector('td .m-arrive:not([data-ghost])')`
+      const box = (of: string): string => `(${of}).getBoundingClientRect()`
+      const place = (of: string): string => `${box(of)}.top + scrollY`
+      const cell = (name: string, at: number): string =>
+        `${card(name)}.querySelectorAll('td .m-testdevices__text')[${at}]`
+      const still = {
+        card: `${box(card('granite'))}.height`,
+        below: place(card('quarry')),
+        last: place(card('builds')),
+        load: place(`${card('granite')}.querySelector('.m-testdevices__load')`),
+        memory: `${box(cell('granite', 1))}.left`,
+        network: `${box(cell('granite', 2))}.left`,
+      }
+      const faded = await paintedFrames(
+        wide,
+        'The CPU figure',
+        {
+          ...still,
+          opacity: `100 * getComputedStyle(${cpu}).opacity`,
+          next: `${cpu}.textContent === '91%' ? 1 : 0`,
+        },
+        38_000,
+        async () => {
+          says('granite', { cpuPercent: 91 })
+          // Its own read comes within 30 seconds of the last.
+          await pause(5_000)
+        },
+        `${cpu}.textContent === '91%'`,
+      )
+      assert(
+        faded.some((f) => f.next === 1 && f.opacity! > 0 && f.opacity! < 100),
+        'the new figure fades in',
+      )
+      for (const key of Object.keys(still))
+        assert.equal(
+          new Set(faded.map((frame) => frame[key])).size,
+          1,
+          `${key} does not move`,
+        )
+      assert.equal(await value(wide, 'window.masonN26'), 'true', 'no reload')
+      const turn = faded.findIndex((frame) => frame.next === 1)
+      log.push(
+        ...frameLog(
+          'The CPU figure fades to its next, the frames around it',
+          faded.slice(Math.max(0, turn - 5), turn + 40),
+          [`${faded.length} frames in all; nothing else moved in any`],
+        ),
+      )
+
+      // 3. On the smallest phone, filmed: a figure fades, a first reading
+      // grows its second lines in, and averages of 10 and more take a second
+      // line, the cards below moving with each.
+      const small = await signedIn('mason-n26-320', '320x844', 1)
+      everyOne()
+      says('granite', { load: [9.9, 9.8, 9.7] })
+      await readAgain(small)
+      await holds(
+        small,
+        `${card('granite')}.textContent.includes('9.9 9.8 9.7')`,
+        'the load on one line',
+      )
+      const line = (name: string): string =>
+        `${box(`${card(name)}.querySelector('.m-testdevices__text > .m-grow')`)}.height`
+      const show = async (name: string): Promise<void> => {
+        await small.script(
+          `scrollTo({ top: ${place(`${card(name)}.querySelector('.m-nodes__monitor')`)} - 300, behavior: 'instant' })`,
+        )
+        await pause()
+      }
+      await show('granite')
+      await small.command('startRecording', 'n26-cards')
+      await pause()
+      says('granite', { cpuPercent: 64, load: [9.9, 9.8, 9.7] })
+      await readAgain(small)
+      await holds(small, `${cpu}.textContent === '64%'`, 'the next figure')
+      await pause(1_500)
+      await show('quarry')
+      const grown = await paintedFrames(
+        small,
+        'The first reading',
+        { line: line('quarry'), below: place(card('basalt')) },
+        6_000,
+        async () => {
+          says('quarry', { cpuPercent: 12, load: [0.4, 0.3, 0.2] })
+          await readAgain(small)
+        },
+        `${card('quarry')}.querySelector('.m-testdevices__load') != null`,
+      )
+      await show('granite')
+      const wrapped = await paintedFrames(
+        small,
+        'Averages of 10 and more',
+        {
+          line: line('granite'),
+          card: `${box(card('granite'))}.height`,
+          below: place(card('quarry')),
+        },
+        6_000,
+        async () => {
+          says('granite', { cpuPercent: 97, load: [12.4, 10.8, 11.2] })
+          await readAgain(small)
+        },
+        `${card('granite')}.textContent.includes('12.4 10.8 11.2')`,
+      )
+      await small.command('stopRecording')
+      keepRecording('n26-cards', 'node-cards-motion.mp4')
+      const eased = (
+        [
+          [grown, 'line'],
+          [grown, 'below'],
+          [wrapped, 'line'],
+          [wrapped, 'card'],
+          [wrapped, 'below'],
+        ] as const
+      ).map(([frames, key]) => {
+        const m = n14MovesSmoothly(frames, key)
+        assert(m.to > m.from, `${key} grows: ${m.from} → ${m.to}`)
+        return `${key}: ${m.from} → ${m.to} px, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)} px`
+      })
+      log.push(
+        ...frameLog(
+          'A first reading grows its lines in',
+          grown,
+          eased.slice(0, 2),
+        ),
+        ...frameLog('The load takes a second line', wrapped, eased.slice(2)),
+      )
+      writeFileSync(path.join(root, 'n26-cards-frames.log'), log.join('\n'))
+
+      // 4. The widest rates: the table fits its card, CPU starts where the
+      // card's header and body do, and each text is whole in its own cell.
+      const phone = await signedIn('mason-n26-390', '390x844', 2)
+      for (const name of ['granite', 'builds'])
+        says(name, {
+          cpuPercent: 100,
+          load: name === 'granite' ? [12.4, 10.8, 11.2] : [1.9, 2.8, 2.4],
+          memoryUsedBytes: 64 * GB,
+          diskUsedBytes: 994e9,
+          receivedKbps: 999,
+          sentKbps: 998_000,
+        })
+      /** The texts of every table that leave their cell, or are cut by what clips them, the table's scroller aside. */
+      const cut = `JSON.stringify([...document.querySelectorAll('.m-nodes__monitor :is(th, td)')].flatMap((cell) => {
+        const walk = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT)
+        const out = []
+        while (walk.nextNode()) {
+          const range = document.createRange()
+          range.selectNodeContents(walk.currentNode)
+          const text = range.getBoundingClientRect()
+          if (text.width === 0) continue
+          for (let e = walk.currentNode.parentElement; !e.matches('.m-nodes__monitor'); e = e.parentElement) {
+            if (e !== cell && getComputedStyle(e).overflowX === 'visible') continue
+            const box = e.getBoundingClientRect()
+            if (text.left < box.left - 0.5 || text.right > box.right + 0.5 || text.top < box.top - 0.5 || text.bottom > box.bottom + 0.5)
+              out.push([walk.currentNode.textContent, e.className || e.tagName, Math.round(text.right - box.right), Math.round(text.bottom - box.bottom)].join(' '))
+          }
+        }
+        return out
+      }))`
+      const unscrolled =
+        "[...document.querySelectorAll('.m-nodes__monitor')].every((wrap) => wrap.scrollWidth <= wrap.clientWidth)"
+      const left = (selector: string): string =>
+        `(() => { const e = ${card('granite')}.querySelector('${selector}'); const range = document.createRange(); range.selectNodeContents(e); return Math.round(range.getBoundingClientRect().left) })()`
+      for (const [page, width] of [
+        [phone, 390],
+        [small, 320],
+      ] as const) {
+        await readAgain(page)
+        await holds(
+          page,
+          `['granite', 'builds'].every((name) => document.querySelector('[data-node="' + name + '"]').textContent.includes('998 Mbps'))`,
+          'the widest rates',
+        )
+        await pause()
+        assert.equal(
+          (await cells(page, 'granite'))[2],
+          '↓ 999 kbps / ↑ 998 Mbps',
+        )
+        assert.equal(await value(page, cut), '[]', `whole at ${width}`)
+        assert.equal(await value(page, unscrolled), 'true', `fits at ${width}`)
+        const start = await value(page, left('th'))
+        assert.equal(await value(page, left('dt')), start, 'as the body')
+        assert.equal(
+          await value(
+            page,
+            `Math.round(${card('granite')}.querySelector('.m-glyphbox').getBoundingClientRect().left)`,
+          ),
+          start,
+          'as the header',
+        )
+        assert.equal(await value(page, left('.m-testdevices__load')), start)
+      }
+      // At 390 px the usual averages stay on one line; at 320 the larger take two.
+      const lineOf = async (page: Browser, name: string): Promise<number> =>
+        Number(
+          await value(
+            page,
+            `${box(`${card(name)}.querySelector('.m-testdevices__load')`)}.height`,
+          ),
+        )
+      const one = await lineOf(phone, 'builds')
+      assert.equal(await lineOf(small, 'builds'), one)
+      assert((await lineOf(small, 'granite')) > one * 1.5, 'two lines at 320')
+
+      // 5. Both themes, and text at twice its size, where the table scrolls
+      // in its card on a phone and the page does not.
+      for (const [page, name] of [
+        [wide, 'wide'],
+        [phone, '390'],
+        [small, '320'],
+      ] as const) {
+        await page.script(
+          `${card('granite')}.scrollIntoView({ block: 'start', behavior: 'instant' }); scrollBy(0, -80)`,
+        )
+        for (const look of ['light', 'dark']) {
+          await page.script(
+            `document.documentElement.dataset.theme = '${look}'`,
+          )
+          assert.equal(await value(page, fits), 'true', `${name}, ${look}`)
+          await pause()
+          await page.shot(`n26-${name}-${look}.png`)
+        }
+        await page.script("document.documentElement.style.fontSize = '200%'")
+        await pause()
+        assert.equal(await value(page, fits), 'true', `${name} at 200%`)
+        if (page === phone)
+          assert.equal(await value(page, unscrolled), 'false', 'it scrolls')
+        assert.equal(await value(page, cut), '[]', `whole, ${name} at 200%`)
+        await page.shot(`n26-${name}-200.png`)
+        await page.script("document.documentElement.style.fontSize = ''")
+      }
+    } finally {
+      writeFileSync(gate, '')
+      for (const page of pages) await page.close()
+      await n26.close()
+    }
+  })
+
+  /** Says "whole" when the element `of` has focus and no ancestor cuts its focus ring, else what is wrong. */
+  const ringOf = (of: string): string => `(() => {
+    const e = document.activeElement
+    if (e !== ${of}) return 'focus is on ' + e.outerHTML.slice(0, 80)
+    const style = getComputedStyle(e)
+    if (!e.matches(':focus-visible') || style.outlineStyle === 'none') return 'no ring'
+    const reach = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset)
+    const a = e.getBoundingClientRect()
+    for (let up = e.parentElement; up !== document.body; up = up.parentElement) {
+      if (getComputedStyle(up).overflowX === 'visible') continue
+      const b = up.getBoundingClientRect()
+      if (a.left - reach < b.left - 0.5 || a.right + reach > b.right + 0.5 || a.top - reach < b.top - 0.5 || a.bottom + reach > b.bottom + 0.5)
+        return 'cut by ' + up.className
+    }
+    return 'whole'
+  })()`
+
+  it('N27 Projects & apps warns administrators alone that the Apple ID needs a sign-in and opens its card, which follows the sign-in; the page’s rows, chips, cards and pills move as they change', async () => {
+    const appleId = 'builds@example.com'
+    const password = 'Apple-Password-9'
+    const apple = new FakeApple(appleId, password)
+    const web = new FakeAppleWebSession()
+    // Its team's signing cannot be set up here, so nothing asks Apple's API.
+    web.refuse = 403
+    web.refusePath = /apiKeys/
+    apple.web = web
+    await apple.start()
+    const none = { platform: 'win32' as const }
+    const n27 = await cluster(path.join(root, 'n27'), {
+      workers: [
+        { name: 'granite', labels: ['xcode'], monitor: none },
+        { name: 'basalt', labels: ['hold'], setup: false, monitor: none },
+      ],
+      masterOptions: {
+        appleEndpoints: apple.endpoints,
+        appleFetch: async () => new Response('{}', { status: 404 }),
+      },
+    })
+    const master = n27.master.master!
+    const gate = path.join(root, 'n27-gate')
+    const pages: Browser[] = []
+    const log: string[] = []
+    try {
+      const builds = await n27.startHost('builds', { monitor: none })
+      await master.settings.set(localOperator, 'host', {
+        origin: origin(builds),
+        workerOrigin: builds.web!.url,
+      })
+      for (const [name, username, role, secret] of [
+        ['Ada Admin', 'ada', 'admin', PASSWORDS.paul!],
+        ['Mona Manager', 'mona', 'manager', PASSWORDS.mona!],
+        ['Dev Developer', 'dev', 'developer', PASSWORDS.dev!],
+      ] as const) {
+        const p = clientParameters(
+          Buffer.from(`n27-${username}`.padEnd(16, '-'))
+            .toString('hex')
+            .slice(0, 32),
+          DEFAULT_PASSWORD_COSTS,
+        )
+        await master.people.create(localOperator, {
+          name,
+          username,
+          role,
+          emails: [`${username}@example.test`],
+          password: {
+            clientHash: await clientPasswordHash(secret, p),
+            clientParameters: p,
+          },
+        })
+      }
+      await master.settings.set(localOperator, 'nodeTypes', {
+        'mac-xcode': { software: { xcode: ['26.1'], xcodeDefault: '26.1' } },
+      })
+
+      // Tools builds no app ID; Aurora's are iOS and macOS, Borealis' Android.
+      const LONG =
+        'feature/a-branch-whose-name-is-sixty-characters-long-in-all1'
+      assert.equal(LONG.length, 60)
+      const repo = n27.repo('fixtures/tools')
+      const files = {
+        'Masonfile.ts': `
+import type { Setup, Stage } from '@mason/types'
+export function setup(m: Setup) {
+  m.apiVersion(1)
+  m.workflow('app', { triggers: [{ request: true }] }, (w) => {
+    w.stage('compile', { on: { labels: ['xcode'] }, tools: { xcode: '26.1' }, run: hold })
+  })
+  m.workflow('hold', { triggers: [{ request: true }] }, (w) => {
+    w.stage('hold', { on: { labels: ['hold'] }, run: hold })
+  })
+}
+export async function hold(ctx: Stage) {
+  const { existsSync } = await import('node:fs')
+  while (!existsSync(${JSON.stringify(gate)})) await new Promise((resolve) => setTimeout(resolve, 250))
+}
+`,
+      }
+      repo.commit(files)
+      repo.commit({ 'long.txt': 'long\n' }, LONG)
+      const rules = [{ pattern: '**', mode: 'request' as const }]
+      master.saveProject(localOperator, 'tools', {
+        name: 'Tools',
+        repository: repo.url,
+        rules,
+        apps: [],
+      })
+      for (const [slug, name, apps] of [
+        [
+          'aurora',
+          'Aurora',
+          [
+            {
+              bundleId: 'com.example.aurora',
+              name: 'Aurora',
+              platforms: ['ios', 'macos'],
+            },
+          ],
+        ],
+        [
+          'borealis',
+          'Borealis',
+          [
+            {
+              bundleId: 'com.example.borealis',
+              name: 'Borealis',
+              platforms: ['android'],
+            },
+          ],
+        ],
+      ] as const) {
+        const app = n27.repo(`fixtures/${slug}`)
+        app.commit(files)
+        master.saveProject(localOperator, slug, {
+          name,
+          repository: app.url,
+          rules,
+          apps: apps.map((entry) => ({
+            ...entry,
+            platforms: [...entry.platforms],
+          })),
+        })
+      }
+
+      const signIn = async (): Promise<void> => {
+        let status = await master.appleSignIn(localOperator, appleId, password)
+        if (status.state === 'needsCode')
+          status = await master.appleCode(localOperator, apple.code)
+        assert.equal(status.state, 'signedIn')
+      }
+      /** Apple ends the session, and answers no new sign-in the master makes by itself. */
+      const lapse = async (): Promise<void> => {
+        apple.expire()
+        apple.widgetKeyFrom = 'gone'
+        assert.equal((await master.apple.check()).state, 'expired')
+        apple.widgetKeyFrom = 'signout'
+      }
+      const LAPSED = `The Apple ID session for ${appleId} has lapsed`
+      await signIn()
+      await n27.until(
+        () => Object.keys(master.appleSigning.setupFailures()).length > 0,
+        20_000,
+        'the team’s setup refused',
+      )
+      await lapse()
+
+      trust(n27.master, builds)
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const box = (of: string): string => `(${of})?.getBoundingClientRect()`
+      const height = (of: string): string => `(${box(of)}?.height ?? 0)`
+      const place = (of: string): string => `(${box(of)}?.top + scrollY)`
+      /** The page's texts that a box which hides them cuts, one that scrolls or ends in an ellipsis aside. */
+      const clipped = `JSON.stringify((() => {
+        const page = document.querySelector('.m-page')
+        const walk = document.createTreeWalker(page, NodeFilter.SHOW_TEXT)
+        const out = []
+        while (walk.nextNode()) {
+          if (walk.currentNode.parentElement.closest('[data-ghost], .m-sr') != null) continue
+          const range = document.createRange()
+          range.selectNodeContents(walk.currentNode)
+          const text = range.getBoundingClientRect()
+          if (text.width === 0) continue
+          for (let e = walk.currentNode.parentElement; e !== page; e = e.parentElement) {
+            const style = getComputedStyle(e)
+            if (style.overflowX === 'visible') continue
+            if (style.textOverflow === 'ellipsis' || /auto|scroll/.test(style.overflowX)) break
+            const box = e.getBoundingClientRect()
+            if (text.left < box.left - 1 || text.right > box.right + 1) {
+              out.push(walk.currentNode.textContent + ' in ' + e.className)
+              break
+            }
+          }
+        }
+        return out
+      })())`
+      // The page's own: the shell's stand above the page's content.
+      const BANNER = "document.querySelector('.m-swap > .m-grow .m-banner')"
+      const TILES = "document.querySelector('.m-tiles')"
+      const card = (slug: string): string =>
+        `document.querySelector('#project-${slug}')`
+      const READY = `${TILES} != null && ${card('tools')} != null`
+      const opened = async (
+        name: string,
+        size: string,
+        username = 'ada',
+        secret = PASSWORDS.paul!,
+      ): Promise<Browser> => {
+        const page = await browser(name, n27.master, size)
+        pages.push(page)
+        await masterSignIn(page, username, secret)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        // Light on every page it opens.
+        await page.script("localStorage.setItem('mason-appearance', 'light')")
+        await page.open('/projects')
+        // A phone's scroll bar lies over the page; this Chrome's takes 15 px.
+        if (/^3[29]0x/.test(size))
+          await page.script(
+            "document.documentElement.style.scrollbarWidth = 'none'",
+          )
+        await holds(page, READY, 'Projects & apps')
+        await pause()
+        return page
+      }
+      /** Fails unless each value moves over several frames, and notes how. */
+      const eases = (
+        title: string,
+        frames: N14Frame[],
+        ...keys: string[]
+      ): Record<string, { from: number; to: number }> => {
+        const moves = Object.fromEntries(
+          keys.map((key) => [key, n14MovesSmoothly(frames, key)]),
+        )
+        log.push(
+          ...frameLog(
+            title,
+            frames,
+            Object.entries(moves).map(
+              ([key, m]) =>
+                `${key}: ${m.from} → ${m.to}, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)}`,
+            ),
+          ),
+        )
+        return moves
+      }
+
+      // 1. One yellow warning above the tiles, for an administrator alone.
+      const wide = await opened('mason-n27', '1440x900')
+      assert.equal(
+        await value(
+          wide,
+          `[...document.querySelectorAll('.m-page .m-banner')].filter((e) => e.textContent.includes('Apple ID')).map((e) => e.className + ' ' + e.textContent.includes(${JSON.stringify(LAPSED)}) + ' ' + (e.getBoundingClientRect().bottom <= ${box(TILES)}.top)).join()`,
+        ),
+        'm-banner m-banner--warning true true',
+      )
+      for (const [username, secret] of [
+        ['mona', PASSWORDS.mona!],
+        ['dev', PASSWORDS.dev!],
+      ] as const) {
+        const other = await opened(
+          `mason-n27-${username}`,
+          '1440x900',
+          username,
+          secret,
+        )
+        assert.equal(await value(other, `${BANNER} == null`), 'true', username)
+        await other.close()
+      }
+      const onHost = await browser('mason-n27-host', builds, '1440x900')
+      pages.push(onHost)
+      await hostSignIn(onHost, 'ada', PASSWORDS.paul!, '/projects')
+      await holds(onHost, READY, 'Projects & apps on the host')
+      assert.equal(
+        await value(
+          onHost,
+          `document.body.textContent.includes(${JSON.stringify(LAPSED)})`,
+        ),
+        'false',
+        'the host',
+      )
+      await onHost.close()
+
+      // 2. No node lists it, and a node's own step is there.
+      const granite = n27.fingerprint('granite')
+      master.nodeStates.methods().events!['node.reconciled']!(
+        {
+          inventory: {
+            ...master.scheduler.inventoryOf(granite)!,
+            checklist: [
+              { id: 'android', title: 'Accept the licences', done: false },
+            ],
+          },
+          log: '',
+        },
+        master.registry.link(granite)!,
+      )
+      await wide.open('/nodes')
+      await holds(
+        wide,
+        `document.querySelector('[data-node="granite"]')?.textContent.includes('Accept the licences')`,
+        'the node’s own step',
+      )
+      assert.equal(
+        await value(
+          wide,
+          "[...document.querySelectorAll('[data-node]')].some((e) => e.textContent.includes('Apple ID'))",
+        ),
+        'false',
+      )
+
+      // 3. A link to a section of Settings lands on its card, and stays there
+      // as the cards above it load.
+      await wide.script(
+        "[...document.querySelectorAll('a')].find((e) => e.textContent === 'Edit in Settings').click()",
+      )
+      const marked = (id: string): string =>
+        `document.querySelector('.m-sections__index [aria-current="true"]')?.getAttribute('href') === '#${id}'`
+      const landed = (id: string): string =>
+        `(() => { const e = document.getElementById('${id}'); return e != null && document.querySelector('.m-page [role=status][aria-label^="Loading"]') == null && Math.abs(e.getBoundingClientRect().top - parseFloat(getComputedStyle(e).scrollMarginTop) - (parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0)) < 2 })()`
+      await holds(wide, landed('nodeTypes'), 'the Node types card at the top')
+      await pause(1_500)
+      assert.equal(await value(wide, landed('nodeTypes')), 'true', 'it stays')
+      assert.equal(await value(wide, marked('nodeTypes')), 'true')
+      // So does its address opened by itself, and one loaded again.
+      await wide.open('/nodes')
+      await holds(wide, "location.pathname === '/nodes'", 'the Nodes page')
+      await wide.open('/settings#nodeTypes')
+      await holds(wide, landed('nodeTypes'), 'the card, by its address')
+      await wide.script(
+        'window.masonBefore = true; setTimeout(() => location.reload(), 50)',
+      )
+      await holds(
+        wide,
+        `window.masonBefore == null && ${landed('nodeTypes')}`,
+        'the card, loaded again',
+      )
+      await pause(1_500)
+      assert.equal(await value(wide, landed('nodeTypes')), 'true', 'it stays')
+      assert.equal(await value(wide, marked('nodeTypes')), 'true')
+
+      // 4. The warning opens the Apple ID's card, whose banner says the same.
+      const CARD = "document.querySelector('#apple-session')"
+      const LIVE = `${CARD}.querySelector('.m-banner__title .m-swap:not([data-ghost])')`
+      const shows = (text: string): string =>
+        `${LIVE}?.textContent.includes(${JSON.stringify(text)})`
+      await wide.open('/projects')
+      await holds(wide, `${BANNER} != null`, 'the warning')
+      // The card's first answer is held back, so its skeleton shows.
+      await wide.script(
+        "const read = Response.prototype.text; let held = false; Response.prototype.text = async function () { const text = await read.call(this); if (!held && this.url.endsWith('/api/v2/apple/signing')) { held = true; await new Promise((done) => { window.masonAnswer = done }) } return text }",
+      )
+      await wide.command('startRecording', 'n27-settings')
+      await wide.script(
+        `[...${BANNER}.querySelectorAll('a')].find((e) => e.textContent === 'Open Settings').click()`,
+      )
+      await holds(
+        wide,
+        `window.masonAnswer != null && ${CARD}?.querySelector('[role=status][aria-label^="Loading"]') != null`,
+        'the card’s skeleton',
+      )
+      eases(
+        'The card’s skeleton gives way',
+        await paintedFrames(
+          wide,
+          'The card read',
+          { card: height(CARD) },
+          4_000,
+          async () => void (await wide.script('window.masonAnswer()')),
+          `${LIVE} != null`,
+        ),
+        'card',
+      )
+      await holds(wide, landed('apple-session'), 'the Apple ID card at the top')
+      assert.equal(await value(wide, marked('apple-session')), 'true')
+      assert.equal(await value(wide, shows(LAPSED)), 'true')
+      assert.equal(
+        await value(
+          wide,
+          `${CARD}.querySelector('.m-banner').className.includes('m-banner--warning')`,
+        ),
+        'true',
+      )
+
+      // 5. It follows the sign-in: the words cross-fade and the code form
+      // takes the form's place; then the banner collapses as the signing part
+      // grows in.
+      await fill(wide, '#apple-session input[type="password"]', password)
+      const asked = await paintedFrames(
+        wide,
+        'Apple asks for a code',
+        {
+          card: height(CARD),
+          words: `100 * getComputedStyle(${LIVE}).opacity`,
+          next: `${shows('two-factor code')} ? 1 : 0`,
+        },
+        8_000,
+        async () => await press(wide, 'Sign in', '#apple-session'),
+        shows('two-factor code'),
+      )
+      eases('The code form takes the form’s place', asked, 'card')
+      assert(
+        asked.some((f) => f.next === 1 && f.words! > 0 && f.words! < 100),
+        'the warning’s words fade in',
+      )
+      await fill(
+        wide,
+        '#apple-session form[aria-label="Send the two-factor code"] input',
+        apple.code,
+      )
+      const pill = `${CARD}.querySelector('.m-card__header .m-arrive:not([data-ghost]) .m-status')?.textContent`
+      const ended = await paintedFrames(
+        wide,
+        'Signed in',
+        {
+          card: height(CARD),
+          banner: height(
+            `${CARD}.querySelector('.m-banner')?.closest('.m-grow')`,
+          ),
+          part: height(`${CARD}.querySelector('li')?.closest('.m-grow')`),
+        },
+        10_000,
+        async () =>
+          await press(wide, 'Send code to the master', '#apple-session'),
+        `${pill}.includes('Signed in') && ${CARD}.querySelector('.m-banner') == null && ${CARD}.querySelector('li') != null`,
+      )
+      const moves = eases('Signed in', ended, 'banner', 'part')
+      assert(moves.banner!.to < moves.banner!.from && moves.part!.to > 0)
+      const FORM = `${CARD}.querySelector('form[aria-label] input[type="password"]')?.closest('.m-grow')`
+      for (const open of [true, false])
+        eases(
+          `Sign in again ${open ? 'opens' : 'closes'} its form`,
+          await paintedFrames(
+            wide,
+            `Sign in again ${String(open)}`,
+            { form: height(FORM), card: height(CARD) },
+            4_000,
+            async () => await press(wide, 'Sign in again', '#apple-session'),
+            open ? `${FORM} != null` : `${FORM} == null`,
+          ),
+          'form',
+          'card',
+        )
+      await wide.command('stopRecording')
+      keepRecording('n27-settings', 'settings-apple-motion.mp4')
+
+      // 6. The session lapses while Projects & apps is open and nothing
+      // runs: the warning comes by itself. Then a run's stage waits for a Mac.
+      await wide.open('/projects')
+      await holds(wide, READY, 'Projects & apps')
+      assert.equal(await value(wide, `${BANNER} == null`), 'true', 'signed in')
+      const phone = await opened('mason-n27-390', '390x844')
+      const queued = async (
+        branch: string,
+        workflow: string,
+      ): Promise<string> => {
+        const made = await n27.api('POST', '/api/v2/runs', {
+          project: 'tools',
+          branch,
+          workflow,
+        })
+        assert.equal(made.status, 202, made.text)
+        return String(made.json.id)
+      }
+      const QUEUE = 'document.querySelector(\'section[aria-label="Queue"]\')'
+      const row = (stage: string, at: number): string =>
+        `[...${QUEUE}.querySelectorAll('li')].filter((e) => e.querySelector('.m-queue__name')?.textContent.endsWith('${stage}'))[${at}]`
+      const grow = (of: string): string => `(${of})?.querySelector('.m-grow')`
+      const chip = (branch: string): string =>
+        `[...${card('tools')}.querySelectorAll('.m-runchips a.m-runchip')].find((e) => e.textContent.includes('${branch}'))`
+      await wide.command('startRecording', 'n27-apple')
+      await pause()
+      const warned = await paintedFrames(
+        wide,
+        'The session lapses',
+        {
+          warning: height(`${BANNER}?.closest('.m-grow')`),
+          tiles: place(TILES),
+        },
+        12_000,
+        lapse,
+        `${BANNER} != null`,
+      )
+      eases('The warning grows in', warned, 'warning', 'tiles')
+      await wide.command('stopRecording')
+      let waiting = ''
+      const waits = await paintedFrames(
+        wide,
+        'A stage waits',
+        { row: height(grow(row('compile', 0))) },
+        12_000,
+        async () => {
+          waiting = await queued('master', 'app')
+        },
+        `${row('compile', 0)} != null`,
+      )
+      eases('The stage’s row grows in', waits, 'row')
+
+      // 7. A run on a new branch: its chip joins at the front, the cards
+      // below sliding, and its stage waits below the older one for its node.
+      await n27.stopWorker('basalt')
+      await wide.command('startRecording', 'n27-queue')
+      const recorded = Date.now()
+      await pause()
+      let held = ''
+      const joined = await paintedFrames(
+        wide,
+        'A run on a new branch',
+        {
+          chip: height(`${chip(LONG)}?.closest('.m-runchips > .m-grow')`),
+          below: place(card('aurora')),
+        },
+        12_000,
+        async () => {
+          held = await queued(LONG, 'hold')
+        },
+        `${chip(LONG)} != null && ${row('hold', 0)} != null`,
+      )
+      eases('A new branch’s chip joins its stack', joined, 'chip', 'below')
+      assert.equal(
+        await value(
+          wide,
+          `${card('tools')}.querySelector('.m-runchips a.m-runchip') === ${chip(LONG)}`,
+        ),
+        'true',
+        'at the front',
+      )
+      assert.equal(
+        await value(
+          wide,
+          `[...${QUEUE}.querySelectorAll('.m-queue__name')].map((e) => e.textContent).join()`,
+        ),
+        'tools · compile,tools · hold',
+      )
+      /** At 390 px the long branch wraps inside its card. */
+      const wraps = async (status: string): Promise<void> => {
+        await holds(
+          phone,
+          `${chip(LONG)}?.getAttribute('aria-label').endsWith('${status}')`,
+          `the phone’s chip ${status}`,
+        )
+        await pause()
+        assert.equal(
+          await value(
+            phone,
+            `(() => { const e = ${chip(LONG)}; const [a, b] = [e.getBoundingClientRect(), ${card('tools')}.getBoundingClientRect()]; const words = e.querySelector('.m-runchip__branch').getClientRects(); return a.right <= b.right && a.left >= b.left && e.scrollWidth <= e.clientWidth && (words.length > 1 || words[0].height > 24) })()`,
+          ),
+          'true',
+          `it wraps, ${status}`,
+        )
+        assert.equal(await value(phone, fits), 'true', status)
+      }
+      await wraps('Running')
+
+      // 8. Its node comes back and the stage starts: its place below the
+      // waiting one collapses as it grows in above it.
+      const over = `[...${QUEUE}.querySelectorAll('li')].indexOf(${row('hold', 0)}) < [...${QUEUE}.querySelectorAll('li')].indexOf(${row('compile', 0)})`
+      const started = await paintedFrames(
+        wide,
+        'The stage starts',
+        {
+          above: `(${over}) ? ${height(grow(row('hold', 0)))} : 0`,
+          under: `(${over}) ? ${height(grow(row('hold', 1)))} : ${height(grow(row('hold', 0)))}`,
+        },
+        30_000,
+        async () => {
+          await n27.startWorker({
+            name: 'basalt',
+            labels: ['hold'],
+            setup: false,
+            monitor: none,
+          })
+        },
+        `(${over}) && ${row('hold', 0)}.textContent.includes('Running') && ${row('hold', 1)} == null`,
+      )
+      const swapped = eases('A stage starts', started, 'above', 'under')
+      assert(swapped.above!.to > 0 && swapped.under!.to === 0)
+
+      // The ring of a row and of a chip is drawn whole.
+      for (const of of [`${row('hold', 0)}.querySelector('a')`, chip(LONG)]) {
+        await wide.script(
+          `const e = ${of}; e.scrollIntoView({ block: 'center', behavior: 'instant' }); const all = [...document.querySelectorAll('a, button, input')].filter((c) => c.getClientRects().length > 0 && c.closest('[inert]') == null); all[all.indexOf(e) - 1].focus()`,
+        )
+        await wide.command('pressKey', { key: 'Tab' })
+        await pause(300)
+        assert.equal(await value(wide, ringOf(of)), 'whole')
+      }
+
+      // 9. Signed in elsewhere, the queue unchanged: the warning collapses.
+      // Then the waiting run is cancelled and the other let finish: the rows
+      // give way to the line for none.
+      await wide.script("scrollTo({ top: 0, behavior: 'instant' })")
+      const ending = (Date.now() - recorded) / 1000
+      const calm = await paintedFrames(
+        wide,
+        'Signed in elsewhere',
+        {
+          warning: height(`${BANNER}?.closest('.m-grow')`),
+          tiles: place(TILES),
+        },
+        12_000,
+        signIn,
+        `${BANNER} == null`,
+      )
+      eases('The warning collapses', calm, 'warning', 'tiles')
+      const cleared = await paintedFrames(
+        wide,
+        'All done',
+        {
+          waiting: height(grow(row('compile', 0))),
+          running: height(grow(row('hold', 0))),
+        },
+        20_000,
+        async () => {
+          const cancelled = await n27.api(
+            'POST',
+            `/api/v2/runs/${waiting}/cancel`,
+            {},
+          )
+          assert.equal(cancelled.status, 200, cancelled.text)
+          await pause(1_500)
+          writeFileSync(gate, '')
+        },
+        `${QUEUE}.querySelector('li') == null && ${QUEUE}.textContent.includes('Nothing is running.')`,
+      )
+      eases('The rows collapse', cleared, 'waiting', 'running')
+      await wide.command('stopRecording')
+      keepRecording('n27-apple', 'n27-apple.mp4')
+      keepRecording('n27-queue', 'n27-queue.mp4')
+      // The warning's coming, then its going: the end of the other recording.
+      execFileSync('ffmpeg', [
+        '-y',
+        '-loglevel',
+        'error',
+        '-i',
+        path.join(artifacts!, 'n27-apple.mp4'),
+        '-i',
+        path.join(artifacts!, 'n27-queue.mp4'),
+        '-filter_complex',
+        `[0:v]fps=60[in];[1:v]fps=60,trim=start=${ending},setpts=PTS-STARTPTS[out];[in][out]concat=n=2:v=1:a=0`,
+        '-pix_fmt',
+        'yuv420p',
+        path.join(artifacts!, 'home-apple-motion.mp4'),
+      ])
+      await n27.until(
+        () => (master.run(held) as Json).status === 'succeeded',
+        20_000,
+        'the held run done',
+      )
+      await wraps('Succeeded')
+      await phone.shot('n27-390-chip.png')
+
+      // The rest of home-queue-motion.mp4, a recording for each part.
+      const films = ['n27-queue']
+      const film = async (page: Browser, name: string): Promise<void> => {
+        await page.command('startRecording', name)
+        films.push(name)
+        await pause()
+      }
+      const cut = async (page: Browser): Promise<void> => {
+        await page.command('stopRecording')
+        keepRecording(films.at(-1)!, `${films.at(-1)!}.mp4`)
+      }
+
+      // 10. The text filter drops a project's card and brings it back.
+      await film(wide, 'n27-filter')
+      for (const [text, done] of [
+        ['aurora', `${card('tools')} == null`],
+        ['', `${card('tools')} != null`],
+      ] as const) {
+        const filtered = await paintedFrames(
+          wide,
+          `Filter by "${text}"`,
+          {
+            tools: height(`${card('tools')}?.closest('.m-grow')`),
+            aurora: place(card('aurora')),
+          },
+          3_000,
+          async () =>
+            await fill(wide, 'input[aria-label="Filter app IDs"]', text),
+          done,
+        )
+        eases(`The text filter, "${text}"`, filtered, 'tools', 'aurora')
+      }
+
+      // 11. A platform's answer held back half a second: tiles, cards and
+      // panels dim together, and rise to full over several frames.
+      const holdAnswers = async (page: Browser): Promise<void> =>
+        void (await page.script(
+          "const read = Response.prototype.text; Response.prototype.text = async function () { const text = await read.call(this); if (this.url.includes('/api/v2/dashboard')) await new Promise((done) => setTimeout(done, 500)); return text }",
+        ))
+      const option = async (page: Browser, name: string): Promise<void> =>
+        void (await page.script(
+          `[...document.querySelectorAll('.m-filter button')].find((e) => e.textContent.startsWith('${name} ')).click()`,
+        ))
+      const settled = (name: string): string =>
+        `document.querySelector('.m-stale[data-stale]') == null && [...document.querySelectorAll('.m-filter button')].find((e) => e.textContent.startsWith('${name} ')).ariaPressed === 'true'`
+      await holdAnswers(wide)
+      for (const [name, dropped] of [
+        ['Android', true],
+        ['All', false],
+      ] as const) {
+        const shifted = await paintedFrames(
+          wide,
+          `The ${name} pill`,
+          {
+            tiles: `100 * getComputedStyle(${TILES}).opacity`,
+            panels:
+              "100 * getComputedStyle(document.querySelector('.m-split')).opacity",
+            aurora: height(`${card('aurora')}?.closest('.m-grow')`),
+          },
+          5_000,
+          async () => {
+            await option(wide, name)
+            await pause(200)
+          },
+          `${settled(name)} && (${card('aurora')} == null) === ${String(dropped)}`,
+        )
+        eases(`The ${name} pill`, shifted, 'aurora')
+        for (const key of ['tiles', 'panels']) {
+          const series = shifted.map((frame) => frame[key]!)
+          const dim = series.lastIndexOf(Math.min(...series))
+          assert(series[dim]! < 60, `${key} dim: ${series[dim]}`)
+          const rise = series.slice(dim)
+          assert.equal(rise.at(-1), 100, `${key} back to full`)
+          assert(
+            rise.filter((at) => at > 57 && at < 98).length >= 2,
+            `${key} rise over several frames: ${rise.slice(0, 30).join(' ')}`,
+          )
+        }
+      }
+
+      await cut(wide)
+
+      // 12. At 390 px the names under the Projects tile collapse and grow back.
+      const FOOT = "document.querySelector('.m-tiles .m-stat > .m-grow')"
+      await holdAnswers(phone)
+      await film(phone, 'n27-names')
+      for (const name of ['Android', 'All'])
+        eases(
+          `The Projects tile’s names at 390 px, ${name}`,
+          await paintedFrames(
+            phone,
+            `The ${name} pill at 390`,
+            {
+              names: height(FOOT),
+              pills: place("document.querySelector('.m-filter')"),
+              cards: place("document.querySelector('.m-split')"),
+            },
+            5_000,
+            async () => {
+              await option(phone, name)
+              await pause(200)
+            },
+            settled(name),
+          ),
+          'names',
+          'pills',
+          'cards',
+        )
+
+      await cut(phone)
+
+      // 13. From one project to all: Android's pill grows in from no width,
+      // those after it sliding, and the project's chip goes, the thumb on All.
+      for (const [page, width] of [
+        [wide, 1440],
+        [phone, 390],
+      ] as const) {
+        await page.open('/projects?project=aurora')
+        await holds(
+          page,
+          `${card('aurora')} != null && document.querySelector('.m-dashboard__project button') != null`,
+          'one project',
+        )
+        if (page === phone)
+          await page.script(
+            "document.documentElement.style.scrollbarWidth = 'none'",
+          )
+        await pause()
+        const pillOf = (name: string): string =>
+          `[...document.querySelectorAll('.m-filter button')].find((e) => e.textContent.startsWith('${name} '))`
+        assert.equal(await value(page, `${pillOf('Android')} == null`), 'true')
+        await film(page, `n27-one-${width}`)
+        const whole = await paintedFrames(
+          page,
+          `Every project at ${width}`,
+          {
+            android: `(${box(pillOf('Android'))}?.width ?? 0)`,
+            after: `${pillOf('macOS')}.offsetLeft`,
+            chip: `${box("document.querySelector('.m-dashboard__project')")}.width`,
+            pressed: `document.querySelector('.m-filter button[aria-pressed="true"]').textContent.startsWith('All') ? 1 : 0`,
+          },
+          4_000,
+          async () =>
+            void (await page.script(
+              "document.querySelector('.m-dashboard__project button').click()",
+            )),
+          `${pillOf('Android')} != null && document.querySelector('.m-dashboard__project button') == null`,
+        )
+        await cut(page)
+        const all = eases(
+          `Every project at ${width} px`,
+          whole,
+          'android',
+          'after',
+          'chip',
+        )
+        assert(all.android!.from === 0 && all.chip!.to === 0)
+        assert(whole.every((frame) => frame.pressed === 1))
+        assert.equal(
+          await value(
+            page,
+            "(() => { const track = document.querySelector('.m-filter'); track.scrollLeft = track.scrollWidth; const [a, b] = [track.getBoundingClientRect(), track.lastElementChild.getBoundingClientRect()]; const last = [...track.querySelectorAll('button')].at(-1).getBoundingClientRect(); track.scrollLeft = 0; return last.right <= a.right + 0.5 && b.width >= 0 })()",
+          ),
+          'true',
+          `the last pill at ${width}`,
+        )
+        assert.equal(await value(page, fits), 'true', String(width))
+      }
+
+      // One film of them all, the phone's in the middle of the frame.
+      execFileSync('ffmpeg', [
+        '-y',
+        '-loglevel',
+        'error',
+        ...films.flatMap((name) => [
+          '-i',
+          path.join(artifacts!, `${name}.mp4`),
+        ]),
+        '-filter_complex',
+        [
+          ...films.map(
+            (_, n) =>
+              `[${n}:v]fps=60,scale=w='min(1440,iw)':h='min(900,ih)':force_original_aspect_ratio=decrease,pad=1440:900:(ow-iw)/2:(oh-ih)/2:color=white,setsar=1[v${n}]`,
+          ),
+          `${films.map((_, n) => `[v${n}]`).join('')}concat=n=${films.length}:v=1:a=0`,
+        ].join(';'),
+        '-pix_fmt',
+        'yuv420p',
+        path.join(artifacts!, 'home-queue-motion.mp4'),
+      ])
+
+      // 14. A project renamed and its app on more platforms while the page is
+      // open, which a run makes it read again: at 390 px both take more lines.
+      const AURORA = card('aurora')
+      const CHIPS = `${AURORA}.querySelector('.m-approw__platforms:not([data-ghost])')`
+      const TITLE = `${AURORA}.querySelector('.m-project__link .m-arrive:not([data-ghost])')`
+      const changed = await paintedFrames(
+        phone,
+        'A project and its app change',
+        {
+          title: height(`${TITLE}?.parentElement`),
+          chips: height(`${CHIPS}?.parentElement`),
+          card: height(AURORA),
+          fresh: `${CHIPS}.children.length === 5 ? 100 * getComputedStyle(${CHIPS}).opacity : -1`,
+        },
+        12_000,
+        async () => {
+          master.saveProject(localOperator, 'aurora', {
+            name: 'Aurora and the whole northern sky',
+            repository: n27.repo('fixtures/aurora').url,
+            rules,
+            apps: [
+              {
+                bundleId: 'com.example.aurora',
+                name: 'Aurora',
+                platforms: ['ios', 'macos', 'android', 'windows', 'tvos'],
+              },
+            ],
+          })
+          await queued('master', 'hold')
+        },
+        `${CHIPS}.children.length === 5 && ${TITLE}.textContent.includes('northern')`,
+      )
+      eases('A project and its app change', changed, 'title', 'chips', 'card')
+      assert(
+        changed.some((frame) => frame.fresh! > 0 && frame.fresh! < 100),
+        'the platforms fade in',
+      )
+
+      // 15. The warning in both themes, and with text at twice its size.
+      await lapse()
+      for (const [page, name] of [
+        [wide, '1440'],
+        [phone, '390'],
+      ] as const)
+        for (const [where, ready] of [
+          ['/projects', `${BANNER} != null`],
+          ['/settings', `${LIVE} != null`],
+        ] as const) {
+          await page.open(where)
+          await holds(page, ready, `${where} with the warning`)
+          for (const look of ['light', 'dark']) {
+            await page.script(
+              `document.documentElement.dataset.theme = '${look}'`,
+            )
+            assert.equal(await value(page, fits), 'true', `${name} ${look}`)
+            await pause(300)
+            await page.shot(`n27-${where.slice(1)}-${name}-${look}.png`)
+          }
+          await page.script("document.documentElement.style.fontSize = '200%'")
+          await pause()
+          assert.equal(await value(page, fits), 'true', `${name} at 200%`)
+          await page.shot(`n27-${where.slice(1)}-${name}-200.png`)
+          await page.script("document.documentElement.style.fontSize = ''")
+        }
+
+      // 16. On the smallest phone at that size every text is whole, and
+      // each project's pill inside its card.
+      const small = await opened('mason-n27-320', '320x700')
+      await small.script("document.documentElement.style.fontSize = '200%'")
+      await pause()
+      assert.equal(await value(small, fits), 'true', '320 at 200%')
+      assert.equal(await value(small, clipped), '[]', 'whole at 320')
+      assert.equal(
+        await value(
+          small,
+          "[...document.querySelectorAll('.m-card__header .m-status')].filter((e) => { const [a, b] = [e.getBoundingClientRect(), e.closest('.m-card').getBoundingClientRect()]; return a.left < b.left || a.right > b.right }).map((e) => e.textContent).join()",
+        ),
+        '',
+        'the pills',
+      )
+      await small.shot('n27-projects-320-200.png')
+    } finally {
+      writeFileSync(gate, '')
+      writeFileSync(path.join(root, 'n27-home-frames.log'), log.join('\n'))
+      for (const page of pages) await page.close()
+      await n27.close()
+      await apple.close()
+    }
+  })
+
+  it('N28 a whole node row on Test devices opens the node’s editor by pointer, touch and keyboard, its ring whole; rows, counts, pills and the failed read move as they change', async () => {
+    const none = { platform: 'win32' as const }
+    const n28 = await cluster(path.join(root, 'n28'), {
+      coWorker: true,
+      engine: { binary: fakeEngineBinary(path.join(root, 'n28-bin')) },
+      workers: [
+        { name: 'granite', monitor: none },
+        { name: 'quarry', setup: false, monitor: none },
+      ],
+    })
+    const master = n28.master.master!
+    const pages: Browser[] = []
+    const log: string[] = []
+    let letGo = (): void => undefined
+    try {
+      setFakeBrowsers(path.join(n28.root, 'granite-daemon'), {
+        probe: {
+          state: 'ok',
+          source: 'chrome',
+          browser: 'Chrome/131.0.6778.86',
+          gpu: true,
+          videoDecode: true,
+          hevc: true,
+          checkedAt: new Date().toISOString(),
+        },
+        supported: ['generic', 'gpu', 'videoDecode', 'hevc'],
+        counts: { generic: 0, gpu: 0, videoDecode: 0, hevc: 0 },
+        offered: 0,
+      })
+      const granite = n28.fingerprint('granite')
+      await n28.until(
+        () =>
+          master.nodeDevices.browsersView(granite).probe != null &&
+          !master.nodeDevices.view(granite).pending,
+        30_000,
+        'granite’s browsers, and its configuration applied',
+      )
+      const p = clientParameters(
+        Buffer.from('n28-mona-padding').toString('hex').slice(0, 32),
+        DEFAULT_PASSWORD_COSTS,
+      )
+      await master.people.create(localOperator, {
+        name: 'Mona Manager',
+        username: 'mona',
+        role: 'manager',
+        emails: ['mona@example.test'],
+        password: {
+          clientHash: await clientPasswordHash(PASSWORDS.mona!, p),
+          clientParameters: p,
+        },
+      })
+      trust(n28.master)
+      const row = (name: string): string =>
+        `document.querySelector('.m-nodes__rows button[aria-label="Edit ${name}"]')`
+      const names =
+        "[...document.querySelectorAll('.m-nodes__rows button')].map((e) => e.ariaLabel.slice(5)).join()"
+      const box = (of: string): string => `(${of})?.getBoundingClientRect()`
+      const height = (of: string): string => `(${box(of)}?.height ?? 0)`
+      const CARD = "document.querySelector('.m-card[aria-label=Nodes]')"
+      const fits = 'document.documentElement.scrollWidth <= innerWidth'
+      const listed = async (page: Browser): Promise<void> => {
+        await holds(
+          page,
+          "document.querySelectorAll('.m-nodes__rows button').length === 3",
+          'three rows',
+        )
+        await pause()
+      }
+      const signedIn = async (name: string, size: string): Promise<Browser> => {
+        const page = await browser(name, n28.master, size)
+        pages.push(page)
+        await masterSignIn(page, 'mona', PASSWORDS.mona!)
+        await holds(page, "location.pathname !== '/sign-in'", 'signed in')
+        await page.open('/test-devices?tab=nodes')
+        await listed(page)
+        return page
+      }
+      /** The editor of `name` is open and still. */
+      const editing = async (page: Browser, name: string): Promise<void> => {
+        await holds(
+          page,
+          `document.querySelector('dialog[open]')?.textContent.includes('${name}’s test devices') && document.querySelector('dialog .m-resize[data-resizing]') == null`,
+          `${name}’s editor`,
+        )
+        await pause()
+      }
+      const close = async (page: Browser): Promise<void> => {
+        await press(page, 'Close', 'dialog footer')
+        await holds(page, "document.querySelector('dialog') == null", 'closed')
+      }
+      /** The middle of a row's empty space: over the row itself, right of all it says. */
+      const empty = async (
+        page: Browser,
+        name: string,
+      ): Promise<{ x: number; y: number }> => {
+        const at = JSON.parse(
+          await value(
+            page,
+            `(() => { const row = ${row(name)}; const a = row.getBoundingClientRect(); const walk = document.createTreeWalker(row.querySelector('.m-list__main'), NodeFilter.SHOW_TEXT); let right = 0; while (walk.nextNode()) { const range = document.createRange(); range.selectNodeContents(walk.currentNode); right = Math.max(right, range.getBoundingClientRect().right) } const x = Math.round((right + row.querySelector('.m-chev').getBoundingClientRect().left) / 2); const y = Math.round(a.top + a.height / 2); return JSON.stringify({ x, y, room: x - right, over: document.elementFromPoint(x, y).closest('button') === row }) })()`,
+          ),
+        ) as { x: number; y: number; room: number; over: boolean }
+        assert(at.over && at.room > 20, `${name}’s empty space`)
+        return { x: at.x, y: at.y }
+      }
+      const eases = (
+        title: string,
+        frames: N14Frame[],
+        ...keys: string[]
+      ): void => {
+        const moves = keys.map((key) => {
+          const m = n14MovesSmoothly(frames, key)
+          return `${key}: ${m.from} → ${m.to}, ${m.between} frames strictly between, largest step ${m.largest.toFixed(1)}`
+        })
+        log.push(...frameLog(title, frames, moves))
+      }
+
+      // 1. The row under the pointer is lit, across its whole width.
+      const wide = await signedIn('mason-n28', '1440x900')
+      const own = master.nodeDevices.view(n28.master.identity.fingerprint).node
+        .name
+      assert.equal(await value(wide, names), `${own},granite,quarry`)
+      const back = (name: string): string =>
+        `getComputedStyle(${row(name)}).backgroundColor`
+      const idle = await value(wide, back('granite'))
+      await wide.command('hoverOn', {
+        css: 'button[aria-label="Edit granite"]',
+      })
+      await pause(400)
+      const lit = await value(wide, back('granite'))
+      assert.notEqual(lit, idle, 'the hovered row is lit')
+      assert.equal(await value(wide, back('quarry')), idle)
+      assert.equal(
+        await value(
+          wide,
+          `(() => { const [a, b] = [${box(row('granite'))}, ${box(CARD)}]; return a.width >= b.width - 2.5 && getComputedStyle(${row('granite')}).cursor === 'pointer' })()`,
+        ),
+        'true',
+        'the row fills the card',
+      )
+
+      // 2. A press on its empty space opens the editor; Close gives focus back.
+      await wide.command('tapOnPoint', await empty(wide, 'granite'))
+      await editing(wide, 'granite')
+      await close(wide)
+      assert.equal(
+        await value(wide, `document.activeElement === ${row('granite')}`),
+        'true',
+        'focus is on the row',
+      )
+
+      // 3. By keyboard: every row's ring is whole; Enter and Space open it.
+      await wide.script(`${row(own)}.focus()`)
+      for (const [name, key] of [
+        ['granite', 'Enter'],
+        ['quarry', 'Space'],
+      ] as const) {
+        await wide.command('pressKey', { key: 'Tab' })
+        await pause(300)
+        assert.equal(await value(wide, ringOf(row(name))), 'whole', name)
+        await wide.shot(`n28-ring-${name}.png`)
+        await wide.command('pressKey', { key })
+        await editing(wide, name)
+        await close(wide)
+        assert.equal(
+          await value(wide, `document.activeElement === ${row(name)}`),
+          'true',
+          `focus is on ${name} after ${key}`,
+        )
+      }
+
+      // 4. Filmed: the tab loads, each row going from Loading… to its line.
+      const holdReads = async (body: string): Promise<void> =>
+        void (await wide.script(
+          `window.masonText ??= Response.prototype.text; Response.prototype.text = async function () { const text = await window.masonText.call(this); const at = new URL(this.url).pathname; ${body}; return text }`,
+        ))
+      const tab = async (label: string): Promise<void> =>
+        void (await wide.script(
+          `[...document.querySelectorAll('nav[aria-label="Test devices"] a')].find((e) => e.textContent === '${label}').click()`,
+        ))
+      await tab('Devices')
+      await holds(wide, `${CARD} == null`, 'the Devices tab')
+      await wide.command('startRecording', 'n28-rows')
+      await holdReads(
+        'if (/^.api.v2.nodes.[^/]+.devices$/.test(at)) await new Promise((done) => setTimeout(done, 700))',
+      )
+      const item = (at: number): string =>
+        `document.querySelectorAll('.m-nodes__rows > li')[${at}]`
+      const loaded = await paintedFrames(
+        wide,
+        'The tab loads',
+        {
+          loading: `document.querySelector('.m-nodes__rows .m-testdevices__line:not([data-ghost])')?.textContent === 'Loading…' ? 1 : 0`,
+          own: height(item(0)),
+          granite: height(item(1)),
+          quarry: height(item(2)),
+          line: `${row('granite')} == null ? 0 : 100 * getComputedStyle(${row('granite')}).opacity`,
+        },
+        6_000,
+        async () => {
+          await tab('Nodes')
+        },
+        "document.querySelectorAll('.m-nodes__rows button').length === 3",
+      )
+      const first = loaded.findIndex((frame) => frame.loading === 1)
+      assert(first >= 0, 'Loading… first')
+      eases('The tab loads', loaded.slice(first), 'own', 'granite', 'quarry')
+      assert(
+        loaded.some((frame) => frame.line! > 0 && frame.line! < 100),
+        'the line fades in',
+      )
+      await holdReads('')
+
+      // 5. A press, a change saved and Close: the row waits for its node,
+      // then says it is applied, and nothing in it moves.
+      const link = master.registry.link(granite)!
+      const request = link.request.bind(link)
+      const gate = new Promise<void>((resolve) => {
+        letGo = resolve
+      })
+      link.request = async (
+        ...args: Parameters<typeof request>
+      ): ReturnType<typeof request> => {
+        if (args[0] === 'testDevices.config') await gate
+        return await request(...args)
+      }
+      await wide.command('tapOnPoint', await empty(wide, 'granite'))
+      await editing(wide, 'granite')
+      await wide.tap('dialog button[aria-label="More browsers"]')
+      await press(wide, 'Save', 'dialog footer')
+      await wide.visible('Saved granite')
+      const PILLS = `${row('granite')}.querySelector('.m-row:not([data-ghost])')`
+      const COUNT = `[...${row('granite')}.querySelectorAll('.m-list__main > .m-secondary .m-arrive:not([data-ghost])')][2]`
+      const still = {
+        row: height(row('granite')),
+        below: `${box(row('quarry'))}.top`,
+      }
+      const closed = await paintedFrames(
+        wide,
+        'Close with a change waiting',
+        {
+          ...still,
+          waiting: `${PILLS}.textContent.includes('Waiting for granite') ? 1 : 0`,
+          pills: `100 * getComputedStyle(${PILLS}).opacity`,
+          one: `${COUNT}.textContent === '1' ? 1 : 0`,
+          count: `100 * getComputedStyle(${COUNT}).opacity`,
+        },
+        6_000,
+        async () => await close(wide),
+        `${PILLS}.textContent.includes('Waiting for granite') && ${COUNT}.textContent === '1'`,
+      )
+      const applied = await paintedFrames(
+        wide,
+        'The change applied',
+        {
+          ...still,
+          applied: `${PILLS}.textContent.includes('Applied') ? 1 : 0`,
+          pills: `100 * getComputedStyle(${PILLS}).opacity`,
+        },
+        6_000,
+        async () => letGo(),
+        `${PILLS}.textContent.includes('Applied')`,
+      )
+      for (const [frames, key, turned] of [
+        [closed, 'pills', 'waiting'],
+        [closed, 'count', 'one'],
+        [applied, 'pills', 'applied'],
+      ] as const)
+        assert(
+          frames.some((f) => f[turned] === 1 && f[key]! > 0 && f[key]! < 100),
+          `the ${key} fade to ${turned}`,
+        )
+      for (const frames of [closed, applied])
+        for (const key of Object.keys(still))
+          assert.equal(
+            new Set(frames.map((frame) => frame[key])).size,
+            1,
+            `${key} does not move`,
+          )
+      log.push(
+        ...frameLog('Close with a change waiting', closed, []),
+        ...frameLog('The change applied', applied, []),
+      )
+
+      // 6. A node paired while an editor is open grows its row in on Close,
+      // and one removed collapses it; the others keep theirs.
+      const basalt = `${row('basalt')}?.closest('li')`
+      await wide.script(`window.masonRow = ${row('granite')}`)
+      const reads = { basalt: height(basalt), card: height(CARD) }
+      await wide.command('tapOnPoint', await empty(wide, 'granite'))
+      await editing(wide, 'granite')
+      await n28.startWorker({ name: 'basalt', setup: false, monitor: none })
+      eases(
+        'A paired node’s row',
+        await paintedFrames(
+          wide,
+          'A paired node',
+          reads,
+          6_000,
+          async () => await close(wide),
+          `${row('basalt')} != null`,
+        ),
+        'basalt',
+        'card',
+      )
+      assert.equal(await value(wide, names), `${own},granite,quarry,basalt`)
+      await wide.command('tapOnPoint', await empty(wide, 'granite'))
+      await editing(wide, 'granite')
+      master.registry.remove(n28.fingerprint('basalt'))
+      eases(
+        'A removed node’s row',
+        await paintedFrames(
+          wide,
+          'A removed node',
+          reads,
+          6_000,
+          async () => await close(wide),
+          `${row('basalt')} == null`,
+        ),
+        'basalt',
+        'card',
+      )
+      assert.equal(
+        await value(wide, `window.masonRow === ${row('granite')}`),
+        'true',
+        'granite’s row is the same element',
+      )
+
+      // 7. The nodes' read fails: the list gives way to the failure.
+      await tab('Devices')
+      await holds(wide, `${CARD} == null`, 'the Devices tab')
+      await holdReads(
+        "if (at === '/api/v2/nodes') { await new Promise((done) => setTimeout(done, 1200)); throw new Error('The disk is full') }",
+      )
+      const SWAP = `${CARD}?.querySelector('.m-swap:not([data-ghost])')`
+      const failed = await paintedFrames(
+        wide,
+        'The nodes’ read fails',
+        {
+          list: `${SWAP}?.querySelector('.m-nodes__rows button') != null ? 1 : 0`,
+          failure: `${SWAP}?.querySelector('.m-empty') != null ? 1 : 0`,
+          opacity: `${SWAP} == null ? 0 : 100 * getComputedStyle(${SWAP}).opacity`,
+          card: height(CARD),
+        },
+        6_000,
+        async () => await tab('Nodes'),
+        `${CARD}?.textContent.includes('The nodes did not load') && ${CARD}.textContent.includes('The disk is full')`,
+      )
+      const gone = failed.findIndex((frame) => frame.failure === 1)
+      assert(gone > 0 && failed[gone - 1]!.list === 1, 'the list first')
+      assert(
+        failed.slice(gone).some((f) => f.opacity! > 0 && f.opacity! < 100),
+        'the failure fades in',
+      )
+      eases('The nodes’ read fails', failed.slice(gone - 1), 'card')
+      await pause()
+      await wide.command('stopRecording')
+      keepRecording('n28-rows', 'node-rows-motion.mp4')
+      await wide.shot('n28-failed.png')
+
+      // 8. On a phone a tap on the row opens it.
+      const phone = await signedIn('mason-n28-390', '390x844')
+      await phone.tap('button[aria-label="Edit quarry"]')
+      await editing(phone, 'quarry')
+      await close(phone)
+
+      // 9. Both themes, and text at twice its size: nothing scrolls sideways,
+      // and the chevron stays beside the row's text.
+      await wide.open('/test-devices?tab=nodes')
+      await listed(wide)
+      for (const [page, name] of [
+        [wide, '1440'],
+        [phone, '390'],
+      ] as const) {
+        for (const look of ['light', 'dark']) {
+          await page.script(
+            `document.documentElement.dataset.theme = '${look}'`,
+          )
+          await page.command('hoverOn', {
+            css: 'button[aria-label="Edit granite"]',
+          })
+          assert.equal(await value(page, fits), 'true', `${name}, ${look}`)
+          await page.shot(`n28-${name}-${look}.png`)
+        }
+        await page.script("document.documentElement.style.fontSize = '200%'")
+        await pause()
+        await page.shot(`n28-${name}-200.png`)
+        assert.equal(await value(page, fits), 'true', `${name} at 200%`)
+        assert.equal(
+          await value(
+            page,
+            `[...document.querySelectorAll('.m-nodes__rows button')].every((row) => { const a = row.getBoundingClientRect(); const main = row.querySelector('.m-list__main').getBoundingClientRect(); const chev = row.querySelector('.m-chev').getBoundingClientRect(); return row.scrollWidth <= row.clientWidth && chev.left >= main.right && chev.right <= a.right && [...row.querySelectorAll('.m-arrive, .m-status, strong')].every((e) => e.getBoundingClientRect().right <= main.right + 0.5) })`,
+          ),
+          'true',
+          `whole, ${name} at 200%`,
+        )
+        await page.script("document.documentElement.style.fontSize = ''")
+      }
+    } finally {
+      letGo()
+      writeFileSync(path.join(root, 'n28-rows-frames.log'), log.join('\n'))
+      for (const page of pages) await page.close()
+      await n28.close()
     }
   })
 
@@ -9533,7 +11412,9 @@ export async function page(ctx: Stage) {
         const t0 = performance.now()
         const state = { list: [], done: false, phase: 'save' }
         window.masonClose = state
-        const lines = () => [...document.querySelectorAll('li.m-list__row')].filter((li) => li.querySelector(':scope > .m-testdevices__resize'))
+        const lines = () => [...document.querySelectorAll('.m-nodes__rows > li')]
+        // Without the old text that fades out over a new one.
+        const said = (e) => { const copy = e?.cloneNode(true); copy?.querySelectorAll('[data-ghost]').forEach((ghost) => ghost.remove()); return copy?.textContent ?? '' }
         const frame = (source) => {
           const dialog = document.querySelector('dialog')
           const sheet = dialog?.querySelector('.m-largesheet')
@@ -9542,7 +11423,7 @@ export async function page(ctx: Stage) {
             t: Math.round(performance.now() - t0),
             source,
             phase: state.phase,
-            lines: lines().map((li) => { const r = li.getBoundingClientRect(); return { top: Math.round(r.top * 10) / 10, height: Math.round(r.height * 10) / 10, loading: li.textContent.includes('Loading…'), text: li.querySelector('.m-list__main > .m-secondary')?.textContent ?? '' } }),
+            lines: lines().map((li) => { const r = li.getBoundingClientRect(); return { top: Math.round(r.top * 10) / 10, height: Math.round(r.height * 10) / 10, loading: li.textContent.includes('Loading…'), text: said(li.querySelector('.m-list__main > .m-secondary')) } }),
             dialog: dialog != null,
             popover: dialog?.matches(':popover-open') ?? false,
             modal: dialog?.matches(':modal') ?? false,
@@ -10795,7 +12676,7 @@ export async function page(ctx: Stage) {
     const form = () => document.querySelector('dialog[open] .m-testdevices__filter')
     const rect = (element) => element.getBoundingClientRect()
     const options = () => [...form().querySelectorAll('.m-filter__opt, label')]
-    const words = (option) => (option.matches('label') ? option.querySelector('span') : option).firstChild.textContent.trim()
+    const words = (option) => option.querySelector('span').firstChild.textContent.trim()
     const named = (name) => options().find((option) => words(option) === name)
     const live = (element) => element.querySelector('.m-arrive:not([data-ghost])').textContent
     const said = (option) => words(option) + ' ' + live(option.querySelector('.m-count'))

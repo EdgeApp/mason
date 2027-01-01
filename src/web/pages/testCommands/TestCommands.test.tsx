@@ -79,6 +79,7 @@ function mount(
           nav: [],
           openPalette: () => undefined,
           setMeta: () => undefined,
+          startsAtHash: () => false,
         }}
       >
         {element}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
-import { until } from '../../../test/render.js'
+import { until, where } from '../../../test/render.js'
 import {
   apiKey,
   card,
@@ -434,6 +434,59 @@ describe('Settings → Apple ID', () => {
     )
   })
 
+  it('needs a code: a failure takes focus also while another form’s collapses, and after it has', async () => {
+    const refusal = (error: string): object => ({
+      status: 400,
+      body: { error },
+    })
+    openSettings({
+      [SIGNING]: signedOut({ needsCode: true, appleId: 'ada@example.test' }),
+      'POST /api/v2/apple/session/code': refusal('Wrong code'),
+      'POST /api/v2/apple/session/resend': refusal('No password is stored'),
+    })
+    const apple = await card('Apple ID for Xcode downloads')
+    await within(apple).findByText(/Apple sent a six-digit code/)
+    // Each failure stays drawn while it collapses, until its transition ends.
+    const style = document.createElement('style')
+    style.textContent = '.m-grow { transition-duration: 0.2s; }'
+    document.head.append(style)
+    try {
+      const fails = async (button: string, error: string): Promise<Element> => {
+        const press = within(apple).getByRole('button', { name: button })
+        press.focus()
+        fireEvent.click(press)
+        await until(
+          () =>
+            document.activeElement?.getAttribute('role') === 'alert' &&
+            document.activeElement.textContent!.includes(error),
+          `focus on “${error}”`,
+        )
+        return document.activeElement!
+      }
+      type('Two-factor code', '123456', apple)
+      const code = await fails('Send code to the master', 'Wrong code')
+      const resend = await fails('Send a new code', 'No password is stored')
+      assert(code.isConnected, 'the first still collapsing')
+      // The first fails again meanwhile, then the other: each has its element still.
+      assert.equal(await fails('Send code to the master', 'Wrong code'), code)
+      assert.equal(
+        await fails('Send a new code', 'No password is stored'),
+        resend,
+      )
+      // The first has collapsed and is gone; the other fails again as it collapses.
+      fireEvent.transitionEnd(code.closest('.m-grow')!, {
+        propertyName: 'grid-template-rows',
+      })
+      await until(() => !code.isConnected, 'the first gone')
+      assert.equal(
+        await fails('Send a new code', 'No password is stored'),
+        resend,
+      )
+    } finally {
+      style.remove()
+    }
+  })
+
   it('needs a code: when Apple refuses the new sign-in, the card reads its state again and offers the sign-in form', async () => {
     const notice =
       'Apple refused the sign-in for ada@example.test: Wrong password'
@@ -684,6 +737,156 @@ describe('Settings → Apple ID', () => {
     app.node.set(SIGNING, signedOut())
     fireEvent.click(within(failed).getByRole('button', { name: 'Retry' }))
     await within(failed).findByText('Not signed in.')
+  })
+
+  it('U9 follows the session in place: one warning banner, each state’s form, the pill and the signing part', async () => {
+    const lapsed = 'The Apple ID session for ada@example.test has lapsed'
+    const code = 'Apple asks for a two-factor code for ada@example.test'
+    const refused = 'Apple refused the sign-in for ada@example.test'
+    const appleId = 'ada@example.test'
+    const app = openSettings({
+      [SIGNING]: signedOut({
+        appleId,
+        notice: lapsed,
+        failures: { G5LQ7MERPK: 'Edge Labs: the Apple ID is not an Admin.' },
+      }),
+      'POST /api/v2/apple/session': { state: 'needsCode', appleId },
+    })
+    const apple = await card('Apple ID for Xcode downloads')
+    await within(apple).findByText(lapsed)
+    const style = document.createElement('style')
+    style.textContent = '.m-grow { transition-duration: 0.2s; }'
+    document.head.append(style)
+    try {
+      const banner = apple.querySelector('.m-banner')!
+      assert(banner.classList.contains('m-banner--warning'))
+      const grow = banner.closest('.m-grow')!
+      const pill = (): string =>
+        apple.querySelector(
+          '.m-card__header > .m-resize--group > .m-resize--width .m-status',
+        )!.textContent!
+      const follows = async (
+        signing: ReturnType<typeof signedOut>,
+        shown: string | RegExp,
+      ): Promise<void> => {
+        app.node.set(SIGNING, signing)
+        type('Apple ID', appleId, apple)
+        type('Password', 'hunter2', apple)
+        fireEvent.click(within(apple).getByRole('button', { name: 'Sign in' }))
+        await within(apple).findByText(shown)
+      }
+      assert.match(pill(), /Not signed in/)
+      const failed = within(apple).getByText(
+        'Edge Labs: the Apple ID is not an Admin.',
+      )
+      await follows(signedOut({ appleId, needsCode: true, notice: code }), code)
+      assert(apple.querySelector('.m-banner') === banner, 'the same banner')
+      assert.equal(within(apple).queryByText(lapsed), null)
+      assert.match(pill(), /Needs a code/)
+      within(apple).getByLabelText('Two-factor code')
+      assert.equal(within(apple).queryByLabelText('Password'), null)
+      assert.equal(
+        failed.closest('.m-grow')!.hasAttribute('data-open'),
+        false,
+        'the signed-out part collapses',
+      )
+
+      app.node.set(SIGNING, signedOut({ appleId, notice: refused }))
+      app.node.set('POST /api/v2/apple/session/resend', {
+        state: 'failed',
+        appleId,
+        error: 'no',
+      })
+      fireEvent.click(
+        within(apple).getByRole('button', { name: 'Send a new code' }),
+      )
+      await within(apple).findByText(refused)
+      assert(apple.querySelector('.m-banner') === banner, 'the same banner')
+
+      // Signed in: the banner collapses, and the signing part grows in.
+      await follows(signingFixture({ appleId }), /Signed in as/)
+      assert.match(pill(), /Signed in/)
+      assert.equal(grow.hasAttribute('data-open'), false)
+      assert.equal(within(apple).queryByLabelText('Two-factor code'), null)
+      const team = within(apple).getAllByRole('listitem')[0]!
+      const part = team.closest('.m-grow')!
+      assert(part.hasAttribute('data-open'))
+      assert(part.classList.contains('m-grow--reach'))
+      fireEvent.transitionEnd(grow, { propertyName: 'grid-template-rows' })
+      assert.equal(apple.querySelector('.m-banner'), null)
+
+      // Sign in again's form opens; its failure takes focus and leaves by itself.
+      const again = within(apple).getByRole('button', { name: 'Sign in again' })
+      fireEvent.click(again)
+      const password = within(apple).getByLabelText('Password')
+      assert(password.closest('.m-grow')!.hasAttribute('data-open'))
+      app.node.set('POST /api/v2/apple/session', {
+        status: 400,
+        body: { error: 'Apple refused the password' },
+      })
+      type('Password', 'hunter2', apple)
+      fireEvent.click(within(apple).getByRole('button', { name: 'Sign in' }))
+      const error = await within(apple).findByText('Apple refused the password')
+      await until(
+        () => document.activeElement === error.closest('[role=alert]'),
+        'focus on the error',
+      )
+      assert(error.closest('.m-grow')!.classList.contains('m-grow--reach'))
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('U9 the section index starts at the section the address names, else at the first', async () => {
+    const current = (): string | null | undefined =>
+      document
+        .querySelector('.m-sections__index [aria-current]')
+        ?.getAttribute('href')
+    openSettings({}, 'admin', '/settings#apple-session')
+    await screen.findByRole('heading', { level: 1, name: 'Settings' })
+    assert.equal(current(), '#apple-session')
+    cleanup()
+    openSettings({}, 'admin', '/settings#nothing')
+    await screen.findByRole('heading', { level: 1, name: 'Settings' })
+    assert.equal(
+      current(),
+      document.querySelector('.m-sections__index a')!.getAttribute('href'),
+    )
+  })
+
+  it('U9 the section index marks the section a link lands on, and none when Back keeps the browser’s place', async () => {
+    const current = (): string | null | undefined =>
+      document
+        .querySelector('.m-sections__index [aria-current]')
+        ?.getAttribute('href')
+    const go = async (to: string | number, title: string): Promise<void> => {
+      await act(async () => void where.navigate(to as string))
+      await screen.findByRole('heading', { level: 1, name: title })
+    }
+    openSettings({}, 'admin', '/settings#github')
+    await screen.findByRole('heading', { level: 1, name: 'Settings' })
+    assert.equal(current(), '#github')
+    await go('/groups', 'Groups')
+    // The page the app opened on is no longer opening.
+    await go(-1, 'Settings')
+    assert.equal(current(), undefined)
+    await go('/groups', 'Groups')
+    await go('/settings#nodeTypes', 'Settings')
+    assert.equal(current(), '#nodeTypes')
+    await go('/groups', 'Groups')
+    await go(-1, 'Settings')
+    assert.equal(current(), undefined)
+    fireEvent.click(
+      within(
+        screen.getByRole('navigation', { name: 'Settings sections' }),
+      ).getByRole('link', { name: 'Cluster' }),
+    )
+    assert.equal(current(), '#cluster')
+    // Back to one that names none starts at the first, as before.
+    await go('/settings', 'Settings')
+    await go('/groups', 'Groups')
+    await go(-1, 'Settings')
+    assert.equal(current(), '#apple-session')
   })
 
   it('shows a skeleton while the Apple ID loads', async () => {

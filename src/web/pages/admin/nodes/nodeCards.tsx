@@ -1,8 +1,8 @@
 // The paired nodes (screen-09-nodes): a card per node with its kind,
 // platform, type, slots and labels under its name, its status, what it runs
-// and reported, and its checklist; Edit as a form sheet, what it cannot
-// change above its fields (a host has only its name); and Pair a node, the
-// how-to and its fields in a sheet.
+// and reported, its checklist, and how busy it is; Edit as a form sheet, what
+// it cannot change above its fields (a host has only its name); and Pair a
+// node, the how-to and its fields in a sheet.
 import { asUnknown } from 'cleaners'
 import { memo, useId, useState, type FormEvent, type JSX } from 'react'
 import { Link } from 'react-router'
@@ -35,6 +35,7 @@ import { Icon } from '../../../ui/Icon.js'
 import type { IconName } from '../../../ui/icons.js'
 import { Sheet } from '../../../ui/Sheet.js'
 import { useToast } from '../../../ui/Toast.js'
+import { Cpu, Memory, monitorFigures, Network } from './monitor.js'
 import {
   CardError,
   CardLoading,
@@ -212,6 +213,42 @@ function Running({ stage }: { stage: string }): JSX.Element {
   )
 }
 
+/** How busy a node is, as it last said, at its card's end; dashes while it has said nothing. */
+function NodeMonitor({ node }: { node: Node }): JSX.Element {
+  const figures = node.monitor == null ? {} : monitorFigures(node.monitor)
+  return (
+    <div className="m-table-wrap m-nodes__monitor">
+      <table className="m-table" aria-label={`How busy ${node.name} is`}>
+        <colgroup>
+          <col className="m-nodes__cpu" />
+          <col className="m-nodes__memory" />
+          <col className="m-nodes__network" />
+        </colgroup>
+        <thead>
+          <tr>
+            <th scope="col">CPU</th>
+            <th scope="col">Memory</th>
+            <th scope="col">Network</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>
+              <Cpu figures={figures} />
+            </td>
+            <td>
+              <Memory figures={figures} />
+            </td>
+            <td>
+              <Network figures={figures} />
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
 /** One paired node, drawn again only when its read answers. */
 const NodeCard = memo(function NodeCard({
   node,
@@ -332,6 +369,7 @@ const NodeCard = memo(function NodeCard({
           </ul>
         </Reveal>
       </div>
+      <NodeMonitor node={node} />
     </article>
   )
 })
@@ -756,7 +794,10 @@ export function PairNodeSheet({
   )
 }
 
-/** Every paired node, or why none shows. */
+/**
+ * Every paired node, or why none shows. When a later read fails the cards
+ * stay, under the reason: their figures may no longer be current.
+ */
 export function NodeList({
   read,
   canChange,
@@ -769,31 +810,39 @@ export function NodeList({
   onEdit: (node: Node) => void
 }): JSX.Element {
   const state = readState(read)
+  const failure = (
+    <section className="m-card" aria-label="Nodes">
+      <CardError
+        what="The nodes"
+        message={read.error?.message ?? ''}
+        retry={read.reload}
+      />
+    </section>
+  )
   return (
-    <Resize>
-      <div key={state} className="m-swap m-stack m-stack--lg">
-        {state === 'read' ? (
-          <NodeCards
-            nodes={read.data ?? []}
-            canChange={canChange}
-            onPair={onPair}
-            onEdit={onEdit}
-          />
-        ) : (
-          <section className="m-card" aria-label="Nodes">
-            {state === 'failed' ? (
-              <CardError
-                what="The nodes"
-                message={read.error?.message ?? ''}
-                retry={read.reload}
-              />
-            ) : (
+    <>
+      <Reveal open={state === 'read' && read.error != null} unclipped>
+        {failure}
+      </Reveal>
+      <Resize>
+        <div key={state} className="m-swap m-stack m-stack--lg">
+          {state === 'read' && (
+            <NodeCards
+              nodes={read.data ?? []}
+              canChange={canChange}
+              onPair={onPair}
+              onEdit={onEdit}
+            />
+          )}
+          {state === 'failed' && failure}
+          {state === 'loading' && (
+            <section className="m-card" aria-label="Nodes">
               <CardLoading label="Loading the nodes" />
-            )}
-          </section>
-        )}
-      </div>
-    </Resize>
+            </section>
+          )}
+        </div>
+      </Resize>
+    </>
   )
 }
 

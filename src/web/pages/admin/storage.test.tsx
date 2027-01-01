@@ -363,6 +363,7 @@ describe('Storage', () => {
             nav: [],
             openPalette: () => undefined,
             setMeta: () => undefined,
+            startsAtHash: () => false,
           }}
         >
           <StorageCard />

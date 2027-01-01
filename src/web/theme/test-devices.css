@@ -75,9 +75,12 @@
 }
 /* A finger's buttons are wider: the preparation line starts at the cell's edge, so Retry fits. */
 @media (pointer: coarse) { .m-testdevices__table .m-testdevices__prep { padding-left: 0; } }
-/* A Nodes line: its first load grows from "Loading…" to the line (Resize), laid out as the row was. */
-.m-testdevices__resize { flex: 1; min-width: 0; }
-.m-testdevices__line { display: flex; align-items: center; gap: var(--m-space-4); }
+/* The first Nodes row has no rule, nor does what fades out over it. */
+.m-nodes__rows > li:first-child .m-testdevices__line { border-top: 0; }
+/* The last one, lit, keeps inside the card's rounded corners. */
+.m-nodes__rows > li:last-child .m-testdevices__line { border-radius: 0 0 calc(var(--m-radius-xl) - 1px) calc(var(--m-radius-xl) - 1px); }
+/* The narrowest phone at double text: a pill's word wider than its line breaks, with the room at the unfilled pill's end and most of the chevron's gap given to the text. */
+@container main (max-width: 11.99rem) { .m-testdevices__line { gap: var(--m-space-2); } .m-testdevices__line .m-status { padding-right: 0; overflow-wrap: anywhere; } }
 /* Each browser set's row joins and leaves in its own Reveal, padding and divider inside it; the list's divider comes back between them. */
 .m-browsers__set { list-style: none; }
 .m-browsers__set + .m-browsers__set .m-list__row { border-top: 1px solid var(--m-border-subtle); }
@@ -101,26 +104,33 @@
 .m-testdevices__sum { margin: 0; opacity: 0; visibility: hidden; font-variant-numeric: tabular-nums; transition: opacity var(--m-dur-fast) var(--m-ease-stiff), visibility var(--m-dur-fast); }
 .m-testdevices__sum[data-shown] { opacity: 1; visibility: visible; }
 /* Fixed columns, so a VM with a long purpose moves none of them: its text wraps, and past the width the table scrolls in its card. */
-.m-testdevices__vms { table-layout: fixed; min-width: 68rem; }
+.m-testdevices__vms { table-layout: fixed; min-width: 69.5rem; }
 .m-testdevices__vmprovider { width: 8rem; }
 .m-testdevices__vmsize { width: 8rem; }
 .m-testdevices__vmstate { width: 9.25rem; }
 .m-testdevices__vmrunning { width: 6rem; }
-.m-testdevices__vmfigure { width: 6rem; }
+.m-testdevices__vmcpu { width: 7.5rem; }
+.m-testdevices__vmmemory { width: 6rem; }
 .m-testdevices__vmnetwork { width: 7.5rem; }
 .m-testdevices__vmends { width: 8.25rem; }
 /* On a small window the columns are as narrow as their words allow, so all nine show; a size wraps at its hyphens, under the two lines a purpose has. */
-@container main (max-width: 72.24rem) {
+@container main (max-width: 73.74rem) {
   .m-testdevices__vms { min-width: 59.75rem; }
   .m-testdevices__vmprovider { width: 6.75rem; }
   .m-testdevices__vmsize { width: 5.75rem; }
   .m-testdevices__vmrunning { width: 5.75rem; }
-  .m-testdevices__vmfigure { width: 5.5rem; }
+  .m-testdevices__vmcpu { width: 6rem; }
+  .m-testdevices__vmmemory { width: 5.25rem; }
   .m-testdevices__vmnetwork { width: 6.5rem; }
   .m-testdevices__vmends { width: 7.75rem; }
 }
 .m-testdevices__vms td { overflow-wrap: anywhere; }
 .m-testdevices__vms td:first-child code { max-width: none; overflow: visible; white-space: normal; }
 .m-table.m-testdevices__vms { font-variant-numeric: tabular-nums; }
+/* The load averages: as wide as the column, so only a line more or less resizes them. A line breaks between two values, never inside one. */
+.m-testdevices__load { display: block; }
 /* A value that ends its line moves nothing as its width changes, so it only cross-fades. One with text after it, and the state's pill, ease. */
-[data-vm] .m-resize--width:last-child:not(.m-testdevices__state) { transition: none; }
+[data-vm] .m-resize--width:last-child:not(.m-testdevices__state),
+.m-nodes__monitor .m-resize--width:last-child,
+.m-queue__entry > .m-t-subhead > .m-resize--width:last-child,
+.m-builds__age > .m-resize--width:last-child { transition: none; }

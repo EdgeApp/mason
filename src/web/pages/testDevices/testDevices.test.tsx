@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { userEvent } from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 import type {
   TestMachine,
@@ -30,6 +31,7 @@ import {
 import { nodeOf, typeOf } from './device.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
 import { glyph } from '../../ui/icons.js'
+import { revealOf, swaps } from '../../test/nodes.js'
 import { held } from '../../test/settings.js'
 import { captureState, settling } from './NodesTab.js'
 import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
@@ -600,12 +602,27 @@ describe('Test devices', () => {
     })
 
     it('says why the VMs did not load', async () => {
-      openVms('admin', ALL, {
-        status: 503,
-        body: { error: 'The master is starting' },
+      let error = 'The master is starting'
+      let reads = 0
+      openVms('admin', ALL, async () => {
+        reads++
+        return await Promise.resolve(
+          new Response(JSON.stringify({ error }), { status: 503 }),
+        )
       })
-      await screen.findByRole('heading', { name: 'The VMs did not load' })
-      screen.getByText('The master is starting')
+      const title = await screen.findByRole('heading', {
+        name: 'The VMs did not load',
+      })
+      const reason = screen.getByText(error)
+      const failed = reads
+      await until(() => reads > failed + 1, 'failed the same way, twice')
+      assert(reason.isConnected, 'the same reason is not drawn again')
+      error = 'The database is locked'
+      const next = await screen.findByText(error)
+      assert(!reason.isConnected, 'another reason is drawn anew')
+      assert(swaps(next), 'to cross-fade while the height eases')
+      assert.equal(next.parentElement!.closest('p'), null, 'one paragraph')
+      assert(title.isConnected, 'the title stays')
     })
 
     it('keeps the list when a later read fails, says why, and Retry reads again', async () => {
@@ -711,29 +728,45 @@ describe('Test devices', () => {
       await vms()
       const figures = (id: string): string[] => cells(id).slice(5)
       assert.deepEqual(figures('tm-busy'), [
-        '12%Load 0.42',
+        '12%0.4 0.3 0.2',
         '39%Disk 61%',
         '↓ 26 kbps↑ 1.7 Mbps',
         '30 m',
       ])
       assert.deepEqual(names('tm-busy'), [
         'CPU 12%, peak 48% in the last 2 minutes',
+        'Load average: 0.4 over 1 minute, 0.3 over 5 minutes, 0.2 over 15 minutes',
         'Memory 3.1 of 8 GB',
         'Receives 26 kbps',
         'Sends 1.7 Mbps',
       ])
       assert.deepEqual(figures('tm-idle'), [
-        '0.4%Load 12.4',
+        '0.4%12.4 9.0 8.0',
         '39%Disk 61%',
         '↓ 0 kbps↑ 0.3 kbps',
         '30 mIdle 12 m of 30',
       ])
       assert.equal(figures('tm-own')[3], '30 mIdle 2 h 5 m', 'no pool ends it')
-      assert.equal(figures('tm-loaded')[0], '12%Load 123', 'fits its column')
+      assert.equal(figures('tm-loaded')[0], '12%123.4 9.0 8.0')
+      const load = document.querySelector('tr[data-vm="tm-idle"] [title^=Load]')
+      assert.equal(
+        load?.getAttribute('title'),
+        'Load average: 12.4 over 1 minute, 9.0 over 5 minutes, 8.0 over 15 minutes',
+      )
+      assert.equal(
+        load?.getAttribute('aria-label'),
+        load?.getAttribute('title'),
+      )
+      assert(
+        ![...document.querySelectorAll('[data-vm]')].some((line) =>
+          line.textContent?.includes('Load'),
+        ),
+        'no cell has the word',
+      )
       assert.equal(figures('tm-quiet')[3], '30 m', 'under 2 minutes')
       assert.deepEqual(
         figures('tm-first').slice(0, 3),
-        ['—Load 0.42', '39%Disk 61%', '—'],
+        ['—0.4 0.3 0.2', '39%Disk 61%', '—'],
         'the first reading has no averages',
       )
       for (const id of ['tm-new', 'tm-mac', 'tm-failed'])
@@ -768,18 +801,41 @@ describe('Test devices', () => {
       await until(() => part('97%') != null, 'the new CPU')
       assert.notEqual(part('97%'), cpu, 'a new figure is keyed by its text')
       assert.equal(part('39%'), memory, 'an unchanged one stays')
+      const averages = (): Element[] => ['0.4', '0.2'].map((v) => part(v)!)
+      const [five, others] = [part('0.3'), averages()]
+      assert(five != null && others.every((value) => value != null))
+      app.node.set(ALL, [
+        vm('tm-a', {
+          monitor: monitor({
+            cpuPercent: 97,
+            cpuPeakPercent: 100,
+            load: [0.42, 1.3, 0.2],
+          }),
+        }),
+      ])
+      await until(() => part('1.3') != null, 'the new 5-minute load')
+      assert.equal(part('0.3'), undefined, 'the old one gone')
+      assert(
+        averages().every((value, at) => value === others[at]),
+        'the other two stay',
+      )
+      app.node.set(ALL, [
+        vm('tm-a', { monitor: monitor({ load: [12.4, 1.3, 0.2] }) }),
+      ])
+      await until(() => part('12.4') != null, 'a load one digit longer')
+      assert.notEqual(part('0.2'), others[1], 'the line is swapped whole')
       await until(() => cells('tm-a')[8] === '30 m', 'the idle line gone')
       app.node.set(ALL, [vm('tm-a', { monitorError: 'Timed out' })])
       await until(() => cells('tm-a')[5] === '—', 'no figures')
       assert.deepEqual(cells('tm-a').slice(6), ['—', '—', '30 m'])
       app.node.set(ALL, [vm('tm-a', { monitor: monitor() })])
-      await until(() => cells('tm-a')[5] === '12%Load 0.42', 'figures again')
+      await until(() => cells('tm-a')[5] === '12%0.4 0.3 0.2', 'figures again')
     })
 
     it('U12 has no figures while a snapshot or a restore holds the VM', async () => {
       const app = openVms('admin', ALL, [vm('tm-a', { monitor: monitor() })])
       await vms()
-      assert.equal(cells('tm-a')[5], '12%Load 0.42')
+      assert.equal(cells('tm-a')[5], '12%0.4 0.3 0.2')
       const state = async (
         to: TestMachine['state'],
         cpu: string,
@@ -790,7 +846,7 @@ describe('Test devices', () => {
       for (const held of ['snapshotting', 'restoring', 'destroying'] as const) {
         await state(held, '—')
         assert.deepEqual(cells('tm-a').slice(6, 8), ['—', '—'], held)
-        await state('init-failed', '12%Load 0.42')
+        await state('init-failed', '12%0.4 0.3 0.2')
       }
     })
 
@@ -880,7 +936,7 @@ describe('Test devices', () => {
               `${term.textContent}: ${term.nextElementSibling?.textContent}`,
           )
         assert.deepEqual(facts('tm-a').slice(4), [
-          'CPU: 12%Load 0.42',
+          'CPU: 12%0.4 0.3 0.2',
           'Memory: 39%',
           'Disk: 61%',
           'Network: ↓ 26 kbps↑ 1.7 Mbps',
@@ -2104,6 +2160,28 @@ describe('Test devices → Nodes', () => {
         ...extra,
       },
       '/test-devices?tab=nodes',
+    )
+  }
+
+  /** A node's row in the list. */
+  const rowOf = async (name: string): Promise<HTMLElement> =>
+    await screen.findByRole('button', { name: `Edit ${name}` })
+  /** What a row says of its node's counts, or nothing while it has no line. */
+  const countsOf = (name: string): string | undefined =>
+    screen
+      .queryByRole('button', { name: `Edit ${name}` })
+      ?.querySelector('.m-list__main > .m-secondary')?.textContent ?? undefined
+  const listed = (): string[] =>
+    [
+      ...document.querySelectorAll(
+        'ul.m-nodes__rows > li .m-list__main strong',
+      ),
+    ].map((name) => name.textContent ?? '')
+  const closeEditor = (sheet: HTMLElement): void => {
+    fireEvent.click(
+      within(sheet.querySelector<HTMLElement>('footer')!).getByRole('button', {
+        name: 'Close',
+      }),
     )
   }
 
@@ -3512,7 +3590,7 @@ describe('Test devices → Nodes', () => {
     // The counts sit above the status pills.
     const main = document.querySelector('.m-testdevices__line .m-list__main')!
     assert.ok(
-      main.querySelector('.m-secondary + .m-row .m-status'),
+      main.querySelector('.m-secondary + .m-resize > .m-row .m-status'),
       'the pills below the counts',
     )
   })
@@ -3529,15 +3607,17 @@ describe('Test devices → Nodes', () => {
       },
     })
     await screen.findByRole('button', { name: 'Edit w2' })
-    const rows = [...document.querySelectorAll('ul.m-list > li.m-list__row')]
+    const rows = [...document.querySelectorAll('ul.m-list > li')]
     const loading = within(rows[1] as HTMLElement).getByText('Loading…')
     const resize = loading.closest('.m-resize')!
-    assert.ok(resize.matches('.m-testdevices__resize'))
-    assert.equal(resize.parentElement, rows[1])
+    assert.ok(rows[1]!.contains(resize))
+    // It has a row's padding and height, and nothing to press yet.
+    assert.ok(loading.parentElement!.matches('div.m-list__row'))
+    assert.equal(within(rows[1] as HTMLElement).queryByRole('button'), null)
     answer()
     await screen.findByRole('button', { name: 'Edit w1' })
     assert.equal(rows[1]!.querySelector('.m-resize'), resize)
-    assert.ok(resize.querySelector(':scope > .m-testdevices__line strong'))
+    assert.ok(resize.querySelector(':scope > button.m-list__row strong'))
     assert.equal(within(rows[1] as HTMLElement).queryByText('Loading…'), null)
   })
 
@@ -3553,9 +3633,12 @@ describe('Test devices → Nodes', () => {
         return new Response(JSON.stringify(workerView({ browsers })))
       },
     })
-    await screen.findByText(/^1 shared device · 1 shared browser · w1$/)
+    await until(
+      () => countsOf('w1') === '1 shared device · 1 shared browser · w1',
+      'w1’s counts',
+    )
     const before = [
-      ...document.querySelectorAll<HTMLElement>('ul.m-list > li.m-list__row'),
+      ...document.querySelectorAll<HTMLElement>('ul.m-list > li button'),
     ]
     assert.equal(before.length, 3)
     fireEvent.click(screen.getByRole('button', { name: 'Edit w1' }))
@@ -3580,19 +3663,212 @@ describe('Test devices → Nodes', () => {
     await until(() => reads() === sent + 3, 'one read per line')
     // While w1's read is out, every line keeps its content: no Loading….
     assert.equal(screen.queryByText('Loading…'), null)
-    screen.getByText(/^1 shared device · 1 shared browser · w1$/)
+    assert.equal(countsOf('w1'), '1 shared device · 1 shared browser · w1')
     const during = [
-      ...document.querySelectorAll<HTMLElement>('ul.m-list > li.m-list__row'),
+      ...document.querySelectorAll<HTMLElement>('ul.m-list > li button'),
     ]
     assert.deepEqual(during, before)
     assert.ok(before.every((line) => line.isConnected))
     release()
-    const changed = await screen.findByText(
-      /^1 shared device · 2 shared browsers · w1$/,
+    await until(
+      () => countsOf('w1') === '1 shared device · 2 shared browsers · w1',
+      'the new count',
     )
-    assert.ok(before[1]!.contains(changed), 'the count changed in place')
+    assert.ok(before[1]!.isConnected, 'the count changed in place')
     await new Promise((resolve) => setTimeout(resolve, 50))
     assert.equal(reads(), sent + 3, 'no second read')
+  })
+
+  it('U10 a node’s whole row is one button that opens its editor, described by what it shows, and focus returns to it on Close', async () => {
+    openNodes()
+    const w1 = (await rowOf('w1')) as HTMLButtonElement
+    assert.ok(w1.matches('button.m-list__row[type="button"]'))
+    assert.equal(w1.getAttribute('aria-haspopup'), 'dialog')
+    assert.equal(w1.querySelector('button, a, input, [tabindex]'), null)
+    const described = document.getElementById(
+      w1.getAttribute('aria-describedby')!,
+    )!
+    assert.ok(w1.contains(described))
+    assert.match(
+      described.textContent ?? '',
+      /^w1.*1 shared device · 0 shared browsers · w1.*Applied.*WebDriverAgent ready/,
+    )
+    assert.ok(w1.lastElementChild!.matches('.m-chev'))
+    // A focus ring at its edge is not cut.
+    assert.ok(revealOf(w1).matches('.m-grow--reach'))
+    // Its name, a pill and its own empty space.
+    for (const press of [
+      w1.querySelector('strong')!,
+      within(w1).getByText('WebDriverAgent ready'),
+      w1,
+    ]) {
+      w1.focus()
+      fireEvent.click(press)
+      closeEditor(
+        await screen.findByRole('dialog', { name: 'w1’s test devices' }),
+      )
+      await until(() => document.querySelector('dialog') == null, 'closed')
+      assert.equal(document.activeElement, w1)
+    }
+    const user = userEvent.setup()
+    for (const key of ['{Enter}', ' ']) {
+      await user.keyboard(key)
+      closeEditor(
+        await screen.findByRole('dialog', { name: 'w1’s test devices' }),
+      )
+      await until(() => document.querySelector('dialog') == null, 'closed')
+      assert.equal(document.activeElement, w1)
+    }
+  })
+
+  it('U10 a node whose read failed says why in a row that is no button', async () => {
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': {
+        status: 502,
+        body: { error: 'w1 is unreachable' },
+      },
+    })
+    await rowOf('w2')
+    const failed = await screen.findByText('w1 is unreachable')
+    assert.ok(failed.parentElement!.matches('div.m-list__row'))
+    assert.equal(failed.closest('li')!.querySelector('button'), null)
+    assert.equal(screen.queryByRole('button', { name: 'Edit w1' }), null)
+  })
+
+  it('U10 pills that change, come and go, and a changed count, keep the row and each other part of it', async () => {
+    const was = { ...settling }
+    settling.ms = 20
+    try {
+      let answer = workerView({ pending: true, wda: undefined })
+      openNodes({
+        '/api/v2/nodes/fp-w1/devices': () =>
+          new Response(JSON.stringify(answer)),
+      })
+      const w1 = await rowOf('w1')
+      const pills = (): HTMLElement => w1.querySelector('.m-row')!
+      const counts = (): Element[] => [
+        ...w1.querySelectorAll('.m-secondary .m-arrive'),
+      ]
+      assert.match(pills().textContent!, /Waiting for w1$/)
+      const [devicesWere, , browsersWere] = counts()
+      const waiting = pills()
+      const resize = waiting.parentElement!
+      assert.ok(resize.matches('.m-resize'))
+      // A pill comes, and a count changes.
+      answer = workerView({ pending: true, browsers: 2 })
+      await until(
+        () => /WebDriverAgent ready/.test(pills().textContent!),
+        'WDA',
+      )
+      assert.notEqual(pills(), waiting)
+      assert.equal(pills().parentElement, resize)
+      assert.equal(counts()[0], devicesWere)
+      assert.notEqual(counts()[2], browsersWere)
+      assert.equal(countsOf('w1'), '1 shared device · 2 shared browsers · w1')
+      // One changes and one goes.
+      answer = workerView({ wda: undefined })
+      await until(() => /Applied$/.test(pills().textContent!), 'applied')
+      assert.equal(pills().parentElement, resize)
+      assert.equal(await rowOf('w1'), w1)
+      assert.ok(w1.isConnected)
+    } finally {
+      Object.assign(settling, was)
+    }
+  })
+
+  it('U10 a node paired or removed when Close reads again joins or leaves in its own row, the others’ kept', async () => {
+    let answer = nodes.slice(0, 2)
+    openNodes({
+      '/api/v2/nodes': () => new Response(JSON.stringify(answer)),
+    })
+    const w1 = await rowOf('w1')
+    const mini = await rowOf('mini')
+    assert.deepEqual(listed(), ['mini · master', 'w1'])
+    const reopened = async (): Promise<void> => {
+      fireEvent.click(w1)
+      closeEditor(
+        await screen.findByRole('dialog', { name: 'w1’s test devices' }),
+      )
+    }
+    answer = nodes
+    await reopened()
+    const w2 = await rowOf('w2')
+    await until(() => revealOf(w2).hasAttribute('data-open'), 'w2 grown in')
+    assert.deepEqual(listed(), ['mini · master', 'w1', 'w2'])
+    answer = nodes.slice(0, 2)
+    revealOf(w2).style.transitionDuration = '220ms'
+    await reopened()
+    // It keeps what it showed until it has collapsed.
+    await until(() => !revealOf(w2).hasAttribute('data-open'), 'w2 leaving')
+    assert.ok(w2.isConnected)
+    fireEvent.transitionEnd(revealOf(w2), {
+      propertyName: 'grid-template-rows',
+    })
+    await until(() => !w2.isConnected, 'w2 gone')
+    assert.equal(document.querySelectorAll('ul.m-nodes__rows > li').length, 2)
+    assert.equal(await rowOf('w1'), w1)
+    assert.equal(await rowOf('mini'), mini)
+  })
+
+  for (const late of ['the nodes', 'the master'] as const)
+    it(`U10 the master’s in-process worker never gets a row, ${late} answering last`, async () => {
+      let release = (): void => undefined
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const most = { rows: 0 }
+      const watch = new MutationObserver(() => {
+        most.rows = Math.max(
+          most.rows,
+          document.querySelectorAll('ul.m-nodes__rows > li').length,
+        )
+      })
+      watch.observe(document.body, { childList: true, subtree: true })
+      try {
+        const lateReply = (body: unknown) => async (): Promise<Response> => {
+          await gate
+          return new Response(JSON.stringify(body))
+        }
+        openNodes({
+          ...(late === 'the nodes'
+            ? { '/api/v2/nodes': lateReply(nodes) }
+            : { '/api/v2/nodes/master/devices': lateReply(nodeView()) }),
+          '/api/v2/nodes/fp-master/devices': nodeView(),
+        })
+        await screen.findByRole('region', { name: 'Nodes' })
+        await idle(60)
+        assert.equal(most.rows, 1, 'the master’s row alone')
+        release()
+        await rowOf('w2')
+        await rowOf('w1')
+        assert.deepEqual(listed(), ['mini · master', 'w1', 'w2'])
+        assert.equal(most.rows, 3)
+      } finally {
+        watch.disconnect()
+      }
+    })
+
+  it('U10 a failed read of the nodes takes the list’s place', async () => {
+    let release = (): void => undefined
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    openNodes({
+      '/api/v2/nodes': async () => {
+        await gate
+        return new Response(JSON.stringify({ error: 'The disk is full' }), {
+          status: 500,
+        })
+      },
+    })
+    const list = (await rowOf('mini')).closest('.m-swap')!
+    const resize = list.parentElement!
+    assert.ok(resize.matches('.m-resize'))
+    release()
+    await screen.findByText('The nodes did not load')
+    screen.getByText('The disk is full')
+    assert.equal(list.isConnected, false)
+    assert.ok(resize.querySelector(':scope > .m-swap .m-empty'))
   })
 
   it('the editor’s body follows its height in a Resize, from “Loading the node…” to the editor', async () => {

@@ -196,6 +196,7 @@ import { logServiceHost, type LogFlags } from './logs/host.js'
 import { LogShipping } from './logs/shipping.js'
 import { hostname } from 'node:os'
 import { NodeDevices, type PoolBrowsers } from './nodeDevices.js'
+import { NodeMonitors } from './nodeMonitors.js'
 import { BrowserPools } from './browserPools.js'
 import {
   allowConditionerList,
@@ -513,6 +514,8 @@ export class Master {
   readonly logShipping: LogShipping
   /** Every node's device configuration, its push and the first-boot seed. */
   readonly nodeDevices: NodeDevices
+  /** How busy each worker and host says it is. */
+  readonly nodeMonitors: NodeMonitors
   readonly wda: WdaSigning
   private expiry: NodeJS.Timeout | undefined
   private backupTimer: NodeJS.Timeout | undefined
@@ -592,7 +595,10 @@ export class Master {
               )
             : mergeMethods(this.hosts.methods(), deviceTicketMethods(this)),
           mergeMethods(
-            mergeMethods(this.nodeDevices.methods(), this.wda.methods()),
+            mergeMethods(
+              mergeMethods(this.nodeDevices.methods(), this.wda.methods()),
+              this.nodeMonitors.methods(),
+            ),
             mergeMethods(
               mergeMethods(options.methods?.(role) ?? {}, this.logs.methods()),
               meshRelayMethods(this),
@@ -611,6 +617,10 @@ export class Master {
       removing: (fingerprint, name): void => {
         this.hostAddresses.removing(fingerprint, name)
       },
+    })
+    this.nodeMonitors = new NodeMonitors({
+      registry: this.registry,
+      now: (): number => this.database.now(),
     })
     // Only the VM host's part of the inventory, not its package lists,
     // kept until the scheduler stores the node's inventory again.
@@ -846,8 +856,7 @@ export class Master {
       nodeType: (name): NodeType | undefined =>
         storedNodeType(this.settings.value('nodeTypes')?.[name]),
       appleXcodes: (): AppleXcode[] => this.apple.cachedXcodes(),
-      masterChecklist: (): ChecklistItem[] =>
-        masterChecklist(this.apple.status(), this.nodeStates.wantsXcode()),
+      masterChecklist: (): ChecklistItem[] => this.appleSteps(),
       inventoryStored: (fingerprint): void => {
         storedFacts.forget(fingerprint)
       },
@@ -2228,7 +2237,7 @@ export class Master {
 
   /** What needs a person on the master, for `mason status` and the dashboard. */
   notices(): string[] {
-    const apple = this.apple.status()
+    const apple = this.appleWarning()
     const cloud = this.pools.notice()
     const backup = this.configured() ? this.backups.notice() : undefined
     const ca = this.sshCa.notice()
@@ -2237,7 +2246,7 @@ export class Master {
       ...(backup == null ? [] : [backup]),
       ...(mesh == null ? [] : [mesh]),
       ...this.appleSigning.notices(),
-      ...(apple.notice == null ? [] : [apple.notice]),
+      ...(apple == null ? [] : [apple]),
       ...(cloud == null ? [] : [cloud]),
       ...this.testStorage.notices(),
       ...(ca == null ? [] : [ca]),
@@ -2370,6 +2379,16 @@ export class Master {
     return undefined
   }
 
+  /** The Apple ID's sign-in, while a person must see to it. */
+  private appleSteps(): ChecklistItem[] {
+    return masterChecklist(this.apple.status(), this.nodeStates.wantsXcode())
+  }
+
+  /** Why someone must sign the Apple ID in, for Projects & apps and the notices; undefined while no one needs to. */
+  appleWarning(): string | undefined {
+    return this.appleSteps()[0]?.title
+  }
+
   /**
    * A node's last inventory summary and update state, for the nodes API. A
    * caller that asks about many nodes reads the current release once.
@@ -2379,21 +2398,21 @@ export class Master {
     releases: { current: string | undefined } = {
       current: this.updates.current(),
     },
+    { brief = false }: { brief?: boolean } = {},
   ): Record<string, unknown> {
     const inventory = this.scheduler.inventoryOf(fingerprint)
     const update = this.updates.state(fingerprint, releases)
     const nomac = this.registry.get(fingerprint)?.host.startsWith('nomac:')
-    const checklist = [
-      ...(inventory?.checklist ?? []).map((item) =>
-        nomac === true && item.id === 'helper' ? NOMAC_HELPER : item,
-      ),
-      ...masterChecklist(this.apple.status(), this.nodeStates.wantsXcode()),
-    ]
+    const checklist = (inventory?.checklist ?? []).map((item) =>
+      nomac === true && item.id === 'helper' ? NOMAC_HELPER : item,
+    )
     const managedBy = this.nodeManager(fingerprint)
+    const monitor = this.nodeMonitors.view(fingerprint)
     return {
       checklist,
+      ...(monitor == null ? {} : { monitor }),
       ...(managedBy == null ? {} : { managedBy }),
-      ...this.nodeStates.details(fingerprint),
+      ...(brief ? {} : this.nodeStates.details(fingerprint)),
       ...(inventory == null
         ? {}
         : {
@@ -2405,7 +2424,9 @@ export class Master {
               freeDisk: inventory.freeDisk,
               xcodes: inventory.xcodes ?? [],
               tools: inventory.tools,
-              ...(inventory.system == null ? {} : { system: inventory.system }),
+              ...(brief || inventory.system == null
+                ? {}
+                : { system: inventory.system }),
               ...(inventory.helper == null ? {} : { helper: inventory.helper }),
               ...(inventory.quarantine == null
                 ? {}

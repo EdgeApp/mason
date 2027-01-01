@@ -98,6 +98,8 @@ export interface NodeLinkOptions {
   heartbeatMs?: number
   handshakeTimeoutMs?: number
   onLink?(link: Link): void
+  /** The master configured this node over a link, which it does once it has registered the link. */
+  onConfigured?(link: Link): void
   onPaired?(fingerprint: string): void
   onRemoved?(): void
   /** The master asks this node to update to a version; absent, it refuses. */
@@ -196,7 +198,11 @@ export function serveNodeLinks(
             ...options.methods,
             requests: {
               ...options.methods.requests,
-              'node.configure': (params): Assignment => pairing.assign(params),
+              'node.configure': (params, link): Assignment => {
+                const assigned = pairing.assign(params)
+                options.onConfigured?.(link)
+                return assigned
+              },
               'node.update': (params): unknown => {
                 if (options.onUpdate == null)
                   throw new Error('This node does not update over the link')

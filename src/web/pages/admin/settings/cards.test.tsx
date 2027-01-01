@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
+import { swaps } from '../../../test/nodes.js'
 import { until } from '../../../test/render.js'
 import {
   BUDGET,
@@ -194,11 +195,31 @@ describe('Settings → GitHub', () => {
       [GITHUB]: { status: 500, body: { error: 'Nope' } },
     })
     const github = await card('GitHub')
-    await within(github).findByText(
-      /The GitHub connection could not be read: Nope/,
+    const reason = await within(github).findByText(
+      'The GitHub connection could not be read: Nope',
     )
+    const retry = within(github).getByRole('button', { name: 'Retry' })
+    retry.focus()
+    const reads = (): number =>
+      app.node.requests.filter((request) => request === `GET ${GITHUB}`).length
+    const failed = reads()
+    fireEvent.click(retry)
+    await until(() => reads() > failed, 'read again')
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    assert(reason.isConnected, 'the same reason is not drawn again')
+    app.node.set(GITHUB, { status: 500, body: { error: 'Locked' } })
+    fireEvent.click(retry)
+    const next = await within(github).findByText(
+      'The GitHub connection could not be read: Locked',
+    )
+    assert(!reason.isConnected, 'another reason is drawn anew')
+    assert(swaps(next), 'to cross-fade while the height eases')
+    assert.equal(within(github).getAllByRole('alert').length, 1, 'told once')
+    assert(document.activeElement === retry, 'Retry stays, and keeps focus')
     app.node.set(GITHUB, {})
-    fireEvent.click(within(github).getByRole('button', { name: 'Retry' }))
+    fireEvent.click(retry)
     await within(github).findByLabelText('Token')
     assert.equal(nowText('ssh'), 'Now: an SSH deploy key.')
     assert.equal(nowText('token'), 'Now: a personal access token.')

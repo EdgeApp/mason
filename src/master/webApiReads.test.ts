@@ -23,8 +23,9 @@ import {
   asSearchResults,
   asStatusInfo,
 } from '../shared/api/index.js'
+import { NODE_CARDS_PATH } from '../shared/api/nodes.js'
 import type { LiveFrame } from '../shared/live.js'
-import type { Role } from '../shared/permissions.js'
+import type { Permission, Role } from '../shared/permissions.js'
 import { FakeLiveSource } from '../test/fakeLiveSource.js'
 import { proofLog } from '../test/proofLog.js'
 import {
@@ -36,7 +37,7 @@ import {
   type Reply,
   type Who,
 } from '../test/readFixture.js'
-import { LiveSession } from './live.js'
+import { LiveSession, masterLiveSource } from './live.js'
 import { backupNotice } from './reads.js'
 import { masonfileTooLarge } from './scheduler.js'
 import { localOperator } from './roles.js'
@@ -162,6 +163,55 @@ describe('Master web API: the pages’ reads', function () {
     }
   })
 
+  it('U6 GET /api/v2/nodes?brief=1, which the Nodes page polls, leaves out the software log and the package list', async () => {
+    const { registry, nodeStates, scheduler } = master.master!
+    const { fingerprint } = registry
+      .list()
+      .find((node) => node.role === 'worker')!
+    const stored = scheduler.inventoryOf(fingerprint)!
+    const apt = Array.from({ length: 3_000 }, (_, n) => `lib-package-${n}`)
+    const reconciled = nodeStates.methods().events!['node.reconciled']!
+    const link = registry.link(fingerprint)!
+    reconciled(
+      {
+        inventory: {
+          ...stored,
+          system: { ...stored.system, apt, runtimes: [], launches: {} },
+        },
+        log: 'x'.repeat(64 * 1024),
+      },
+      link,
+    )
+    try {
+      const nodeAt = async (route: string): Promise<Reply['json']> => {
+        const reply = await get(route, as('manager'))
+        assert.equal(reply.status, 200, reply.text)
+        return reply.json.find(
+          (node: { fingerprint: string }) => node.fingerprint === fingerprint,
+        )
+      }
+      const whole = await nodeAt('/api/v2/nodes')
+      assert.equal(whole.reconcile.log.length, 64 * 1024)
+      assert.deepEqual(whole.inventory.system.apt, apt)
+      const brief = await nodeAt(NODE_CARDS_PATH)
+      const { reconcile, ...rest } = whole
+      assert(reconcile != null)
+      delete rest.inventory.system
+      // The master's own worker may say how busy it is between the two reads.
+      delete rest.monitor
+      delete brief.monitor
+      assert.deepEqual(brief, rest, 'and nothing else')
+      const size = JSON.stringify(brief).length
+      assert(size < 8 * 1024, `${size} bytes`)
+      await matrix(NODE_CARDS_PATH, ['manager', 'admin'])
+      const wrong = await get('/api/v2/nodes?brief=yes', as('admin'))
+      assert.equal(wrong.status, 400)
+      assert.equal(wrong.json.error, 'brief is 1 or absent')
+    } finally {
+      reconciled({ inventory: stored, log: '' }, link)
+    }
+  })
+
   it('GET /api/v2/notifications: the approvals a person may decide, and the master’s notices for managers', async () => {
     await matrix('/api/v2/notifications', roles)
     const manager = shape(
@@ -251,6 +301,128 @@ describe('Master web API: the pages’ reads', function () {
       (await get('/api/v2/dashboard', { key: f.keys.scoped })).status,
       403,
     )
+  })
+
+  it('U7 the shell’s status tells administrators alone why the Apple ID needs a sign-in, managers have it in their notifications, and no node lists it', async () => {
+    const { apple, keys, registry, scheduler, settings } = master.master!
+    const noticeFor = async (
+      who: Who,
+      node: RunningNode = master,
+    ): Promise<string | undefined> => {
+      const reply = await f.request(node, 'GET', '/api/v2/status', who)
+      assert.equal(reply.status, 200, reply.text)
+      return shape(asStatusInfo, reply.json).appleNotice
+    }
+    /** Whether the bell of someone of this role has the notice. */
+    const bellHas = async (
+      role: 'manager' | 'admin',
+      notice: string,
+    ): Promise<boolean> =>
+      shape(
+        asNotifications,
+        (await get('/api/v2/notifications', as(role))).json,
+      ).some(({ kind, text }) => kind === 'notice' && text === notice)
+    const { fingerprint } = registry
+      .list()
+      .find((node) => node.role === 'worker')!
+    const own = { id: 'android', title: 'Accept the licences', done: false }
+    const reconciled =
+      master.master!.nodeStates.methods().events!['node.reconciled']!
+    const link = registry.link(fingerprint)!
+    const stored = scheduler.inventoryOf(fingerprint)!
+    /** What each node's page lists, in full and as the Nodes page reads it. */
+    const listed = async (): Promise<string[]> => {
+      const ids: string[] = []
+      for (const route of ['/api/v2/nodes', NODE_CARDS_PATH])
+        for (const node of (await get(route, as('admin'))).json)
+          for (const item of node.checklist) ids.push(item.id)
+      return ids
+    }
+    const signedOut = apple.status.bind(apple)
+    assert.equal(signedOut().appleId, undefined)
+    const key = (permissions?: Permission[]): Who => ({
+      key: keys.create(localOperator, {
+        role: 'admin',
+        name: `apple ${permissions?.join() ?? 'all'}`,
+        ...(permissions == null ? {} : { permissions }),
+      }).token,
+    })
+    const whole = key()
+    const without = key(['builds.read'])
+    reconciled({ inventory: { ...stored, checklist: [own] }, log: '' }, link)
+    try {
+      // Never signed in, and no node type wants an Xcode: nothing to do.
+      assert.equal(await noticeFor(as('admin')), undefined)
+      await settings.set(localOperator, 'nodeTypes', {
+        'mac-xcode': { software: { xcode: ['26.1'], xcodeDefault: '26.1' } },
+      })
+      const appleId = 'builds@example.com'
+      const states: Array<[ReturnType<typeof signedOut>, string]> = [
+        [
+          { state: 'signedOut' },
+          'Sign in to an Apple ID for Xcode downloads: run mason apple sign-in on the master',
+        ],
+        ...(
+          [
+            ['expired', `The Apple ID session for ${appleId} has lapsed`],
+            ['needsCode', `Apple asks for a two-factor code for ${appleId}`],
+            ['failed', `Apple refused the sign-in for ${appleId}`],
+          ] as const
+        ).map(([state, notice]): [ReturnType<typeof signedOut>, string] => [
+          { appleId, state, notice },
+          notice,
+        ]),
+      ]
+      for (const [status, notice] of states) {
+        apple.status = (): typeof status => status
+        assert.equal(await noticeFor(as('admin')), notice, status.state)
+        assert.equal(await noticeFor(whole), notice, status.state)
+        for (const who of [as('manager'), as('developer'), without])
+          assert.equal(await noticeFor(who), undefined, status.state)
+        for (const role of ['manager', 'admin'] as const)
+          assert.equal(await bellHas(role, notice), true, status.state)
+        assert.equal(await noticeFor(f.on('host', 'admin'), f.host), undefined)
+        assert.deepEqual(await listed(), ['android', 'android'], status.state)
+      }
+      apple.status = (): ReturnType<typeof signedOut> => ({
+        appleId,
+        state: 'signedIn',
+      })
+      assert.equal(await noticeFor(as('admin')), undefined)
+      for (const [, notice] of states)
+        assert.equal(await bellHas('manager', notice), false)
+      // /live says so to an open page as it changes, with no run to change.
+      const sent: Array<string | undefined> = []
+      const session = new LiveSession(
+        masterLiveSource(master.master!),
+        () => ({ role: 'admin', label: 'test' }),
+        {
+          send: (text): void => {
+            const { event, data } = JSON.parse(text) as LiveFrame
+            assert.equal(event, 'status')
+            sent.push(shape(asStatusInfo, data).appleNotice)
+          },
+          close: (): void => undefined,
+        },
+      )
+      try {
+        session.receive(JSON.stringify({ subscribe: 'status', key: 'shell' }))
+        assert.deepEqual(sent, [undefined])
+        const signedIn = apple.status
+        const [lapsed, notice] = states[1]!
+        apple.status = (): typeof lapsed => lapsed
+        await f.c.until(() => sent.length > 1, 5000, 'the warning')
+        apple.status = signedIn
+        await f.c.until(() => sent.length > 2, 5000, 'its end')
+        assert.deepEqual(sent, [undefined, notice, undefined])
+      } finally {
+        session.end()
+      }
+    } finally {
+      apple.status = signedOut
+      await settings.set(localOperator, 'nodeTypes', {})
+      reconciled({ inventory: stored, log: '' }, link)
+    }
   })
 
   it('GET /api/v2/queue: the running and queued stages, within a key’s scopes', async () => {

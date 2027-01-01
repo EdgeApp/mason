@@ -86,15 +86,21 @@ export function runningStage(
   )?.name
 }
 
-/** `GET /api/v2/nodes`: each node's record and details, with what it is doing. */
-export function nodeViews(master: Master): NodeView[] {
+/**
+ * `GET /api/v2/nodes`: each node's record and details, with what it is doing;
+ * `brief` leaves out its software's log and package list, which can be long.
+ */
+export function nodeViews(
+  master: Master,
+  options: { brief?: boolean } = {},
+): NodeView[] {
   const releases = { current: master.updates.current() }
   return master.registry.list().map((node) => {
     const stage = runningStage(master, node.fingerprint)
     return {
       ...node,
       checklist: [],
-      ...master.nodeDetails(node.fingerprint, releases),
+      ...master.nodeDetails(node.fingerprint, releases, options),
       status: workerStatus(master, node),
       ...(stage == null ? {} : { stage }),
       sharedDevices: master.nodeDevices.sharedCount(node.fingerprint),
@@ -118,7 +124,14 @@ export function backupNotice(master: Master, actor: Actor): string | undefined {
   )
 }
 
-/** The master's shell status for a caller: its workers, and the banners that apply. */
+/** Why the Apple ID needs a sign-in, for the administrators who can see to it; managers have it in their notifications. */
+function appleNotice(master: Master, actor: Actor): string | undefined {
+  return actor.role === 'admin' && can(actor, 'apple.change')
+    ? master.appleWarning()
+    : undefined
+}
+
+/** The master's shell status for a caller: its workers, the banners that apply, and the Apple ID's warning. */
 export function masterStatus(
   master: Master,
   actor: Actor,
@@ -141,6 +154,7 @@ export function masterStatus(
   // For those who read the budget; the dollars stay out, as they change on every pass.
   const budget = can(actor, 'settings.read')
   const cloudBudget = budget ? master.pools.budgetLevel() : undefined
+  const apple = appleNotice(master, actor)
   return {
     node: 'master',
     cluster: cluster(master).status,
@@ -149,6 +163,7 @@ export function masterStatus(
     ...(budget && cloudBudget == null && master.pools.budgetPending()
       ? { cloudBudgetPending: true as const }
       : {}),
+    ...(apple == null ? {} : { appleNotice: apple }),
   }
 }
 

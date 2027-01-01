@@ -100,6 +100,38 @@
   gap: var(--m-space-3);
   padding-top: var(--m-space-2);
 }
+/* How busy a node is, under a line across its card. Its columns have fixed
+   widths, and a wider card shares its room out in proportion, so no figure
+   moves another. The least width fits a 320 px window; larger text scrolls
+   sideways in the card. Lit, its row keeps inside the card's corners. */
+.m-nodes__monitor {
+  border-top: 1px solid var(--m-border-subtle);
+  border-radius: 0 0 calc(var(--m-radius-xl) - 1px)
+    calc(var(--m-radius-xl) - 1px);
+}
+.m-nodes__monitor > .m-table {
+  table-layout: fixed;
+  min-width: 17.6rem;
+  font-variant-numeric: tabular-nums;
+}
+.m-nodes__cpu {
+  width: 5.6rem;
+}
+.m-nodes__memory {
+  width: 5.5rem;
+}
+.m-nodes__network {
+  width: 6.5rem;
+}
+/* Its sides are the card header's, at each width. */
+@container main (max-width: 37.49rem) {
+  .m-nodes__monitor > .m-table :is(th, td):first-child {
+    padding-left: var(--m-space-5);
+  }
+  .m-nodes__monitor > .m-table :is(th, td):last-child {
+    padding-right: var(--m-space-5);
+  }
+}
 /* A card's rows in Reveals, ruled between: the rule goes with its row. */
 .m-nodes__rows > li + li .m-list__row {
   border-top: 1px solid var(--m-border-subtle);

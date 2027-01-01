@@ -268,10 +268,10 @@ export interface TestMachineRequest {
 }
 
 /**
- * How busy a Linux test machine is, as Mason's monitor on it last said; the
- * master reads it about every 2 minutes. The percentages are of the whole
- * machine. CPU and bandwidth are averages between two readings, so they are
- * absent on the first one and after a reboot.
+ * How busy a Linux test machine is, as Mason's monitor on it last said, or a
+ * worker or host, as it said itself; about every 2 minutes. The percentages
+ * are of the whole machine. CPU and bandwidth are averages between two
+ * readings, so they are absent on the first one and after a reboot.
  */
 export interface TestMachineMonitor {
   /** When the machine wrote the reading. */

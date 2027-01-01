@@ -63,7 +63,11 @@ export function CardLoading({
   )
 }
 
-/** A card's body when its read failed: why, and Retry; `inside` a body that has the inset already. */
+/**
+ * A card's body when its read failed: why, and Retry; `inside` a body that has
+ * the inset already. Failing again for another reason, the new one fades in
+ * over the old while the height eases; Retry stays, and keeps focus.
+ */
 export function CardError({
   what,
   message,
@@ -77,9 +81,11 @@ export function CardError({
 }): JSX.Element {
   return (
     <div className={cx(!inside && 'm-card__body', 'm-stack')}>
-      <FormError>
-        {what} could not be read: {message}
-      </FormError>
+      <SwapText text={message}>
+        <FormError>
+          {what} could not be read: {message}
+        </FormError>
+      </SwapText>
       <div>
         <Button variant="secondary" size="sm" icon="refresh" onClick={retry}>
           Retry
@@ -117,6 +123,21 @@ export function StatePill({
           <StatusPill status={status} {...rest} />
         </span>
       )}
+    </Resize>
+  )
+}
+
+/**
+ * A `StatePill` at the end of a card's header: on a narrow page it has the
+ * line under the title at every width it takes, so neither it nor the title
+ * changes line as its state does, and its line grows in with the first state.
+ */
+export function HeaderPill(
+  props: Parameters<typeof StatePill>[0],
+): JSX.Element {
+  return (
+    <Resize className="m-resize--group">
+      <StatePill {...props} />
     </Resize>
   )
 }
@@ -163,7 +184,7 @@ export interface Submit {
  * before it had begun to close. A growth cut short is looked at again: another
  * may have taken its place, and one that closes instead shows nothing.
  */
-function bringIntoView(shown: HTMLElement): void {
+export function bringIntoView(shown: HTMLElement): void {
   const grow = shown.closest<HTMLElement>('.m-grow')
   const moves =
     grow != null && durationMs(getComputedStyle(grow).transitionDuration) > 0

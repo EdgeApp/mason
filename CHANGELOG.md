@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- changed: Test devices' VMs tab shows each VM's load over 1, 5 and 15 minutes under its CPU, one decimal each. The tooltip says which is which.
+- added: Every worker and host, the master's own worker included, reads its computer's CPU, load, memory, disk and bandwidth every 2 minutes and sends them to the master, which keeps the latest in memory. `GET /api/v2/nodes` answers them as each node's `monitor`, on Linux and macOS. Nodes of an earlier Mason have none.
+- added: On the Nodes page each node's card, a worker's or the host's, ends with a table of its CPU and load, memory and disk, and bandwidth each way, kept current every 30 seconds. `GET /api/v2/nodes?brief=1`, which the page reads, leaves out each node's software log and package list.
+- changed: The Apple ID for Xcode downloads has one warning. While it needs a sign-in, Projects & apps shows administrators a yellow warning that opens its card in Settings, which comes and goes by itself as the sign-in changes, and `GET /api/v2/status` answers them the reason as `appleNotice`. The notifications have it for managers too, also when no Apple ID was ever signed in and a node type wants an Xcode. No node lists it any more: `checklist` in `GET /api/v2/nodes` has the node's own steps alone. Stages still wait for the sign-in.
+- fixed: A link to a section of Settings, such as Edit in Settings on the Nodes page, lands on that section's card, from another page or opened by its address, and stays there while the cards above it load.
+- changed: On Test devices' Nodes tab a node's whole row opens its editor, by pointer, touch and keyboard, and lights up under the pointer. It takes the place of the row's Edit button.
+
 ## 2.18.0 (2026-12-31)
 
 - added: Init scripts run in a browser before every document's own scripts, in every tab, from the start URL on: a fake `getUserMedia`, say. The attach's `extra.initScripts` takes them as text or files, and `addInitScript` and `removeInitScript` change them from the next document on, in flows, the CLI, REST and the JavaScript client, on a leased browser too. With `allFrames` a script runs in every frame. Other devices answer `UNSUPPORTED` (EdgeApp/mason#80).
