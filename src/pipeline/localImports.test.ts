@@ -42,22 +42,34 @@ import { a as again } from './a.ts'
   })
 
   it('M1 scans any text in time linear in its length', () => {
-    const megabyte = 1024 * 1024
-    for (const text of [
-      `const s = "${'import '.repeat(megabyte / 7)}"`,
-      `const s = "${'export '.repeat(megabyte / 7)}"`,
-      '/*'.repeat(megabyte / 2),
-      '//'.repeat(megabyte / 2),
-      'import' + ' '.repeat(megabyte),
-      'export' + ' '.repeat(megabyte),
-      'import(' + ' '.repeat(megabyte),
-    ]) {
-      // The process's CPU time, not the wall clock: under load the scan waits
-      // for a CPU, and only the work it does tells linear from not.
+    // The process's CPU time, not the wall clock: under load the scan waits
+    // for a CPU, and only the work it does tells linear from not. Two
+    // lengths, not a limit: a shared core does the same work more slowly.
+    const spent = (text: string): number => {
       const started = process.cpuUsage()
       localImports(text)
       const { user, system } = process.cpuUsage(started)
-      assert((user + system) / 1000 < 2000, text.slice(0, 20))
+      return (user + system) / 1000
+    }
+    const whole = 512 * 1024
+    for (const text of [
+      (size: number): string => `const s = "${'import '.repeat(size / 7)}"`,
+      (size: number): string => `const s = "${'export '.repeat(size / 7)}"`,
+      (size: number): string => '/*'.repeat(size / 2),
+      (size: number): string => '//'.repeat(size / 2),
+      (size: number): string => 'import' + ' '.repeat(size),
+      (size: number): string => 'export' + ' '.repeat(size),
+      (size: number): string => 'import(' + ' '.repeat(size),
+    ]) {
+      spent(text(whole / 8))
+      const quarterMs = spent(text(whole / 4))
+      const wholeMs = spent(text(whole))
+      // Linear is 4 times the quarter's, quadratic 16. Under 100 ms it is
+      // linear whatever the clock's grain makes of the quarter.
+      assert(
+        wholeMs < 100 || wholeMs < 8 * quarterMs,
+        `${text(8)}: ${quarterMs} ms, then ${wholeMs} ms`,
+      )
     }
     // An unterminated block comment hides the rest; one ending keeps it.
     assert.deepEqual(
