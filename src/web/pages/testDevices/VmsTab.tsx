@@ -101,10 +101,10 @@ function figuresOf({
 }
 
 /** How long a machine has been idle at `now`, and of how long its pool gives it. */
-function idleOf(
-  { idleSince, idleEndsAt }: TestMachine,
+export function idleOf(
+  { idleSince, idleEndsAt }: Pick<TestMachine, 'idleSince' | 'idleEndsAt'>,
   now: number,
-): Partial<Shown> {
+): Pick<Shown, 'idle' | 'idleOf'> {
   if (idleSince == null || now - idleSince < IDLE_SHOWN_MS) return {}
   const minutes = Math.floor((now - idleSince) / MINUTE_MS)
   return idleEndsAt == null
