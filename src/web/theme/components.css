@@ -563,7 +563,7 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 @media (max-width: 46.49em) {
   .m-scrim { place-items: end stretch; padding: 0; }
   .m-formsheet { width: 100%; max-height: 92dvh; border-radius: var(--m-radius-sheet) var(--m-radius-sheet) 0 0; border-bottom: 0; }
-  .m-formsheet::before { content: ''; align-self: center; width: 2.25rem; height: 5px; border-radius: 3px; background: var(--m-border-strong); margin-top: var(--m-space-3); }
+  .m-formsheet::before { content: ''; flex: none; align-self: center; width: 2.25rem; height: 5px; border-radius: 3px; background: var(--m-border-strong); margin-top: var(--m-space-3); }
   .m-formsheet__foot { padding-bottom: calc(var(--m-space-4) + env(safe-area-inset-bottom)); }
   .m-formsheet__foot .m-btn { flex: 1; --h: var(--m-target-min); }
 }
@@ -661,6 +661,14 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-disclosure > summary::before { content: '\e409'; font-family: var(--m-font-icon); font-size: 1.125rem; color: var(--m-text-tertiary); transition: transform var(--m-dur-base) var(--m-ease-gentle); }
 .m-disclosure[open] > summary::before { transform: rotate(90deg); }
 .m-disclosure > summary:hover { background: var(--m-surface-hover); }
+/* A group that grows open under a button of its name (Disclosure). */
+.m-expander { border-top: 1px solid var(--m-border-subtle); }
+.m-expander > h3 { margin: 0; }
+.m-expander__head { display: flex; align-items: center; justify-content: space-between; gap: var(--m-space-4); width: 100%; min-height: var(--m-target-min); padding: 0; border: 0; border-radius: var(--m-radius-xs); background: none; color: var(--m-text); font: inherit; font-size: 0.875rem; font-weight: 600; text-align: start; cursor: pointer; }
+.m-expander__head > .m-icon { color: var(--m-text-tertiary); transition: transform var(--m-dur-fast) var(--m-ease-stiff); }
+.m-expander__head[aria-expanded='true'] > .m-icon { transform: rotate(180deg); }
+.m-expander__body { display: flex; flex-direction: column; gap: var(--m-space-3); padding-bottom: var(--m-space-3); }
+.m-expander__body > .m-btn { align-self: flex-start; }
 .m-disclosure__body { padding: 0 var(--m-space-5) var(--m-space-4) 2.75rem; }
 
 /* Log viewer: always the dark terminal. */
@@ -945,13 +953,13 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-sidepane__head { flex: none; display: flex; align-items: center; gap: var(--m-space-4); padding: var(--m-space-4) var(--m-space-4) var(--m-space-4) var(--m-space-6); }
 .m-sidepane__title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--m-space-2); }
 .m-sidepane__title > h2 { border-radius: var(--m-radius-xs); }
-/* With large text the title has a line to itself, under the picture and Close, and the state one under it. */
+/* With large text the title has a line to itself, under the picture and Close, and the state one under it; with Close alone beside it, it stays there. */
 @container sidepane (max-width: 18rem) {
-  .m-sidepane__head { flex-wrap: wrap; }
-  .m-sidepane__head > * { order: 2; }
-  .m-sidepane__head > :first-child, .m-sidepane__head > .m-btn { order: 0; }
-  .m-sidepane__head > .m-btn { margin-inline-start: auto; }
-  .m-sidepane__head > .m-sidepane__title { order: 1; flex-basis: 100%; }
+  .m-sidepane__head:has(> :nth-child(3)) { flex-wrap: wrap; }
+  .m-sidepane__head:has(> :nth-child(3)) > * { order: 2; }
+  .m-sidepane__head:has(> :nth-child(3)) > :first-child, .m-sidepane__head:has(> :nth-child(3)) > .m-btn { order: 0; }
+  .m-sidepane__head:has(> :nth-child(3)) > .m-btn { margin-inline-start: auto; }
+  .m-sidepane__head:has(> :nth-child(3)) > .m-sidepane__title { order: 1; flex-basis: 100%; }
 }
 .m-sidepane__body { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; overscroll-behavior: contain; padding: var(--m-space-2) var(--m-space-6) var(--m-space-7); }
 .m-sidepane__foot { flex: none; display: flex; justify-content: flex-end; gap: var(--m-space-3); padding: var(--m-space-4) var(--m-space-6); border-top: 1px solid var(--m-border-subtle); }

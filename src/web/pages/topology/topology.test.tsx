@@ -632,7 +632,7 @@ describe('The Topology page', () => {
       .filter((request) => request.startsWith(`GET ${LOAD}?`))
       .map((request) => request.slice(`GET ${LOAD}?`.length))
   const pane = (): HTMLElement | null =>
-    document.querySelector<HTMLElement>('.m-sidepane')
+    document.querySelector<HTMLElement>('.m-sidepane--right')
   const choose = (id: string): void => void fireEvent.click(object(id))
   /** What the open details hold, a heading or a fact's name at a time. */
   const sections = (): string[] =>
@@ -998,7 +998,9 @@ describe('The Topology page', () => {
       Object.defineProperty(proto, name, {
         configurable: true,
         get(this: HTMLElement): number {
-          if (this.classList.contains('m-sidepane')) return value
+          if (this.classList.contains('m-sidepane--right')) return value
+          if (this.classList.contains('m-sidepane--left'))
+            return name === 'offsetWidth' ? 272 : 800
           return name === 'offsetWidth'
             ? 0
             : (heights[this.className as keyof typeof heights] ?? 0)
@@ -1024,11 +1026,12 @@ describe('The Topology page', () => {
   /** Banners that reach `px` down over the map. */
   const reach = (px: number): void => {
     const over = document.querySelector<HTMLElement>('.m-fill__over')!
-    const banners = over.appendChild(document.createElement('div'))
+    over.querySelector('.m-banners')?.remove()
+    const banners = document.createElement('div')
     banners.className = 'm-banners'
     banners.getBoundingClientRect = (): DOMRect =>
       new window.DOMRect(0, 0, 1200, px)
-    over.replaceChildren(banners)
+    over.append(banners)
     act(() => triggerResize(over, px))
   }
 
@@ -1175,5 +1178,548 @@ describe('The Topology page', () => {
     await wait(50)
     assert.equal(screen.queryByRole('group', { name: 'Topology map' }), null)
     assert.equal(reads(host, TOPOLOGY_PATH), 0)
+  })
+
+  /** A window this wide, and what makes it another width. */
+  const windowOf = (
+    px: number,
+  ): { resize: (px: number) => void; restore: () => void } => {
+    let now = px
+    const original = window.matchMedia
+    const listeners = new Set<() => void>()
+    window.matchMedia = (media: string): MediaQueryList =>
+      ({
+        media,
+        get matches(): boolean {
+          if (media.startsWith('(max-width: 46.49em)')) return now < 744
+          const [, most] = /^\(max-width: ([\d.]+)em\)$/.exec(media) ?? []
+          if (most != null) return now <= Number(most) * 16
+          const [, least, unit] =
+            /^\(min-width: ([\d.]+)(px|em)\)$/.exec(media) ?? []
+          return (
+            least != null && now >= Number(least) * (unit === 'em' ? 16 : 1)
+          )
+        },
+        addEventListener: (_type: string, listener: () => void) =>
+          listeners.add(listener),
+        removeEventListener: (_type: string, listener: () => void) =>
+          listeners.delete(listener),
+      }) as unknown as MediaQueryList
+    return {
+      resize: (next): void =>
+        act(() => {
+          now = next
+          for (const listener of [...listeners]) listener()
+        }),
+      restore: (): void => {
+        window.matchMedia = original
+      },
+    }
+  }
+  /** Runs at a window width, and puts the window back. */
+  const at = async (
+    px: number,
+    run: (size: ReturnType<typeof windowOf>) => Promise<void>,
+  ): Promise<void> => {
+    const size = windowOf(px)
+    try {
+      await run(size)
+    } finally {
+      cleanup()
+      size.restore()
+    }
+  }
+  const filters = (): HTMLElement | null =>
+    document.querySelector<HTMLElement>('.m-sidepane--left')
+  const opener = (): HTMLElement | null =>
+    document.querySelector<HTMLElement>('.m-topology__open')
+  const form = (): HTMLElement =>
+    document.querySelector<HTMLElement>('.m-filters')!
+  /** A group's choices, or a slider's, by its name. */
+  const group = (name: string): HTMLElement =>
+    within(form()).getByRole('group', { name })
+  const tick = (name: RegExp | string, within_ = form()): void =>
+    void fireEvent.click(within(within_).getByRole('checkbox', { name }))
+  const flip = (name: string): void =>
+    void fireEvent.click(within(form()).getByRole('switch', { name }))
+  const note = (): string | undefined =>
+    document.querySelector('.m-topology__note [role=status]')?.textContent ??
+    undefined
+  const drawn = (): string[] =>
+    objects()
+      .filter((one) => !one.inert)
+      .map((one) => one.dataset.object!)
+      .sort()
+  const USED = [
+    'account:example-cloud',
+    'browsers:fp-mac',
+    'device:web-1@mesh-mac',
+    'device:web-3@mesh-browsers',
+    'machine:21',
+    'master',
+    'node:fp-mac',
+    'pool:example-browsers',
+  ]
+
+  it('U11 opens the filters with the page where there is room, leaving the focus, and shows their button only while they are closed', async () => {
+    await at(1440, async () => {
+      open()
+      await map()
+      assert(filters() != null)
+      assert.equal(opener(), null)
+      assert(!filters()!.contains(document.activeElement))
+      within(filters()!).getByRole('heading', { name: 'Filters' })
+      tick(/^In use/)
+      tick(/^Offline/)
+      press('Hide the filters')
+      assert.equal(filters(), null)
+      assert.equal(opener()!.textContent!.includes('Filters'), true)
+      assert.equal(opener()!.getAttribute('aria-label'), 'Filters, 2 active')
+      assert.equal(opener()!.hasAttribute('aria-haspopup'), false)
+      assert(document.activeElement === opener(), 'the focus goes to it')
+      fireEvent.click(opener()!)
+      assert.equal(opener(), null)
+      assert(document.activeElement === filters()!.querySelector('h2'))
+      // What was asked for is still there.
+      assert.equal(
+        within(group('State')).getAllByRole('checkbox', { checked: true })
+          .length,
+        2,
+      )
+    })
+    await at(999, async () => {
+      open()
+      await map()
+      assert.equal(filters(), null)
+      assert.equal(opener()!.getAttribute('aria-label'), 'Filters')
+    })
+  })
+
+  it('U11 draws what matches with its parents, counts it over the map, and clears', async () => {
+    await at(1440, async () => {
+      open()
+      await map()
+      await settled()
+      const all = drawn()
+      assert.equal(note(), undefined)
+      tick(/^In use/)
+      await until(() => drawn().length === USED.length, 'the rest leave')
+      assert.deepEqual(drawn(), USED)
+      assert.equal(note(), '3 of 16')
+      press('Clear')
+      assert(document.activeElement === (await map()), 'it has the focus')
+      await until(() => drawn().length === all.length, 'all back')
+      assert.equal(note(), undefined)
+      // Nothing matching is said under the master, with a way back.
+      const find = within(form()).getByRole('searchbox', {
+        name: 'Find an object',
+      })
+      fireEvent.change(find, { target: { value: 'nothing like this' } })
+      screen.getByRole('heading', { name: 'Nothing matches' })
+      assert.equal(note(), undefined)
+      await until(() => drawn().length === 1, 'the master alone')
+      press('Clear filters')
+      assert.equal((find as HTMLInputElement).value, '')
+      assert.equal(screen.queryByText('Nothing matches'), null)
+    })
+  })
+
+  it('U11 counts nothing until the cluster is read', async () => {
+    await at(1440, async () => {
+      let answer = (): void => undefined
+      const first = new Promise<Response>((resolve) => {
+        answer = (): void => resolve(Response.json(topology()))
+      })
+      open(async () => await first)
+      await screen.findByRole('status', { name: 'Loading the topology' })
+      const counts = (): string[] =>
+        [
+          ...group('Show only').querySelectorAll(
+            '.m-count .m-arrive:not([data-ghost])',
+          ),
+        ].map((one) => one.textContent!)
+      assert.deepEqual([...new Set(counts())], [''])
+      assert.equal(form().querySelector('[data-none]'), null, 'nor is any dim')
+      answer()
+      await until(() => counts()[0] === '1', 'the nodes counted')
+      assert(form().querySelector('[data-none]') != null)
+    })
+  })
+
+  it('U11 opens a folded branch down to a match while the filter is on, and folds it again after', async () => {
+    await at(1440, async () => {
+      open()
+      await map()
+      await settled()
+      const MAC = 'node:fp-mac'
+      const PHONE = 'device:phone-1@mesh-mac'
+      const button = (): HTMLElement =>
+        document.querySelector<HTMLElement>(`[data-fold="${MAC}"]`)!
+      const expanded = (): string | null =>
+        button().getAttribute('aria-expanded')
+      const search = (value: string): void =>
+        void fireEvent.change(
+          within(form()).getByRole('searchbox', { name: 'Find an object' }),
+          { target: { value } },
+        )
+      const gone = async (): Promise<void> =>
+        await until(() => !drawn().includes(PHONE), 'folded')
+      fireEvent.click(button())
+      await gone()
+      search('example phone')
+      assert.deepEqual(
+        drawn().filter((id) => id === PHONE || id === MAC),
+        [PHONE, MAC],
+      )
+      assert.equal(expanded(), 'true')
+      assert.equal(note(), '1 of 16')
+      // Its button still folds it, until something else is asked for.
+      fireEvent.click(button())
+      assert.equal(expanded(), 'false')
+      await gone()
+      search('example phon')
+      assert(drawn().includes(PHONE))
+      press('Clear')
+      assert.equal(expanded(), 'false')
+      await gone()
+      // Kept faint, the rest of the branch shows too.
+      flip('Keep the rest, faint')
+      search('example phone')
+      assert(drawn().includes(PHONE))
+      assert.equal(expanded(), 'true')
+    })
+  })
+
+  it('U11 keeps the rest faint, and spotlights the selection’s family, moving nothing', async () => {
+    await at(1440, async () => {
+      open()
+      await map()
+      await settled()
+      const faint = (): string[] =>
+        drawn().filter((id) => object(id).hasAttribute('data-faint'))
+      const places = (): string[] => objects().map((one) => one.style.transform)
+      const all = drawn()
+      const before = places()
+      flip('Keep the rest, faint')
+      assert.deepEqual(faint(), [])
+      tick(/^In use/)
+      assert.deepEqual(
+        faint(),
+        all.filter((id) => !USED.includes(id)),
+      )
+      const tray = document.querySelector(
+        '[data-tray="tray:node:fp-mac:device"]',
+      )!
+      assert(tray.hasAttribute('data-faint'), 'a tray of faint ones too')
+      const line = document.querySelector('[data-line="line:node:fp-host"]')!
+      assert(line.hasAttribute('data-faint'), 'and a line to one')
+      await wait(MOVE_MS + 100)
+      assert.deepEqual(places(), before)
+      // A search for nothing leaves the count to say so.
+      tick(/^In use/)
+      const find = within(form()).getByRole('searchbox', {
+        name: 'Find an object',
+      })
+      fireEvent.change(find, { target: { value: 'nothing like this' } })
+      assert.equal(note(), '0 of 16')
+      assert.equal(screen.queryByText('Nothing matches'), null)
+      fireEvent.change(find, { target: { value: '' } })
+      flip('Keep the rest, faint')
+      flip('Spotlight the selection')
+      assert.deepEqual(faint(), [], 'nothing is selected')
+      choose('node:fp-mac')
+      assert.deepEqual(
+        drawn().filter((id) => !faint().includes(id)),
+        [
+          'browsers:fp-mac',
+          'device:phone-1@mesh-mac',
+          'device:web-1@mesh-mac',
+          'master',
+          'node:fp-mac',
+        ],
+      )
+      press('Close')
+      assert.deepEqual(faint(), [])
+    })
+  })
+
+  it('U11 writes under an object the lines that are on, each under the one before', async () => {
+    await at(1440, async () => {
+      open()
+      await map()
+      await settled()
+      const lines = (id = 'node:fp-mac'): Array<[string, string]> =>
+        [...object(id).querySelectorAll<HTMLElement>('.m-topology__line')].map(
+          (line): [string, string] => [line.style.transform, line.textContent!],
+        )
+      assert.deepEqual(lines(), [
+        ['translateY(0px)', 'macOS 15.1 arm64'],
+        ['translateY(16px)', 'CPU 12%'],
+      ])
+      press('Labels')
+      tick('State in words', group('Labels'))
+      tick('Address', group('Labels'))
+      assert.deepEqual(lines(), [
+        ['translateY(0px)', 'Idle'],
+        ['translateY(16px)', 'macOS 15.1 arm64'],
+        ['translateY(32px)', 'CPU 12%'],
+        ['translateY(48px)', '192.168.1.20'],
+      ])
+      tick('System, model or count', group('Labels'))
+      tick('CPU load', group('Labels'))
+      assert.deepEqual(
+        lines().map(([, text]) => text),
+        ['Idle', '192.168.1.20'],
+      )
+    })
+  })
+
+  it('U11 offers each group’s choices with their counts, a search and all or none for the long ones', async () => {
+    topologyTiming.pollMs = 40
+    await at(1440, async () => {
+      const app = open()
+      await map()
+      await settled()
+      const head = (name: string): HTMLElement =>
+        within(form()).getByRole('button', { name })
+      const opened = [
+        'Show only',
+        'State',
+        'Device type',
+        'Node',
+        'Node platform',
+        'Pools run on',
+        'Labels',
+      ].filter((name) => head(name).getAttribute('aria-expanded') === 'true')
+      assert.deepEqual(opened, ['Show only', 'State', 'Device type'])
+      press('Node')
+      const names = (name: string): string[] =>
+        within(group(name))
+          .queryAllByRole('checkbox')
+          .map((box) => box.closest('label')!.textContent!)
+      assert.deepEqual(names('Node'), [
+        'example-host 1',
+        'example-mac 4',
+        'example-master 1',
+      ])
+      const search = within(form()).getByRole('searchbox', {
+        name: 'Search node',
+      })
+      fireEvent.change(search, { target: { value: 'MAC' } })
+      await until(() => names('Node').length === 1, 'the rest collapse')
+      // All of those found, then none of any.
+      press('Select all: node')
+      await until(() => note() === '4 of 16', 'one node')
+      fireEvent.change(search, { target: { value: '' } })
+      await until(() => names('Node').length === 3, 'all offered')
+      press('Select none: node')
+      assert.equal(note(), undefined)
+      // What another group leaves none of stays, dimmed.
+      tick(/^Offline/)
+      const phones = within(group('Device type'))
+        .getByRole('checkbox', { name: /^iOS device/ })
+        .closest('.m-filters__option')!
+      assert(phones.hasAttribute('data-none'))
+      tick(/^Offline/)
+      assert(!phones.hasAttribute('data-none'))
+      // One that leaves the cluster leaves its group, and a group with none the form.
+      app.node.set(TOPOLOGY_PATH, topology({ pools: [], vms: [], nodes: [] }))
+      app.node.set(DEVICES, { devices: [] })
+      await until(
+        () =>
+          within(form()).queryByRole('button', { name: 'Node platform' }) ==
+          null,
+        'no platforms left',
+      )
+    })
+  })
+
+  it('U11 hides what is not there for good, and counts without it', async () => {
+    await at(1440, async () => {
+      open()
+      await map()
+      await settled()
+      flip('Temporary VMs and browsers')
+      await until(() => object('vm:tm-1') == null, 'gone')
+      assert(object('pool:example-build') != null)
+      tick(/^Devices/)
+      assert.match(note()!, /^2 of 9$/)
+    })
+  })
+
+  it('U11 keeps Layout and the map’s own button one setting, and turns the wheel with Scrolling', async () => {
+    await at(1440, async () => {
+      open()
+      const canvas = await map()
+      await settled()
+      const pressed = (name: string): string =>
+        within(group(name)).getByRole('button', { pressed: true }).textContent!
+      const choice = (name: string, of: string): void =>
+        void fireEvent.click(within(group(of)).getByRole('button', { name }))
+      choice('Top to bottom', 'Layout')
+      assert.equal(pressed('Layout'), 'Top to bottom')
+      assert.equal(localStorage.getItem(DIRECTION_KEY), 'down')
+      press('Turn the map left to right')
+      assert.equal(pressed('Layout'), 'Left to right')
+      assert.equal(localStorage.getItem(DIRECTION_KEY), 'across')
+      await wait(MOVE_MS + 100)
+      assert.equal(pressed('Scrolling'), 'Auto')
+      const zooms = async (): Promise<boolean> => {
+        const scale = (): string =>
+          /scale\((.+)\)/.exec(world().style.transform)![1]!
+        const was = scale()
+        fireEvent.wheel(canvas, { deltaY: -100, clientX: 600, clientY: 400 })
+        await wait(60)
+        return scale() !== was
+      }
+      assert.equal(await zooms(), true)
+      choice('Pans', 'Scrolling')
+      assert.equal(await zooms(), false)
+      choice('Zooms', 'Scrolling')
+      assert.equal(await zooms(), true)
+    })
+  })
+
+  it('U11 keeps one pane where there is no room for two, and both where there is', async () => {
+    await at(999, async () => {
+      open(topology(), undefined, { [LOAD]: hour() })
+      await map()
+      fireEvent.click(opener()!)
+      assert(filters() != null)
+      choose('node:fp-mac')
+      assert.equal(filters(), null, 'the details close the filters')
+      assert(pane() != null)
+      assert(document.activeElement === pane()!.querySelector('h2'))
+      fireEvent.click(opener()!)
+      assert(filters() != null)
+      assert.equal(pane(), null, 'and these the details')
+      assert(document.activeElement === filters()!.querySelector('h2'))
+    })
+    await at(1000, async (size) => {
+      open(topology(), undefined, { [LOAD]: hour() })
+      await map()
+      choose('node:fp-mac')
+      assert(filters() != null && pane() != null)
+      // Narrower than both need, the details stay.
+      size.resize(999)
+      assert.equal(filters(), null)
+      assert(pane() != null)
+      size.resize(1440)
+      assert.equal(filters(), null, 'they do not come back by themselves')
+    })
+  })
+
+  it('U11 fits the map beside the pane that takes the other’s place', async () => {
+    await at(999, async () => {
+      const restore = sized({ width: 368, height: 800 })
+      try {
+        open(topology(), undefined, { [LOAD]: hour() })
+        await map()
+        await settled()
+        const xs = (): number[] => drawn().map((id) => middle(id).x)
+        fireEvent.click(opener()!)
+        await wait(MOVE_MS + 100)
+        const beside = world().style.transform
+        assert(Math.min(...xs()) > 272)
+        choose('device:phone-1@mesh-mac')
+        await wait(MOVE_MS + 100)
+        assert(Math.max(...xs()) < 1200 - 368, 'all of it beside the details')
+        fireEvent.click(opener()!)
+        await wait(MOVE_MS + 100)
+        assert.equal(world().style.transform, beside)
+      } finally {
+        restore()
+      }
+    })
+  })
+
+  it('U11 never turns the pane into a sheet nobody opened', async () => {
+    await at(1440, async (size) => {
+      open()
+      await map()
+      size.resize(900)
+      assert(filters() != null, 'alone, they stay')
+      size.resize(390)
+      assert.equal(filters(), null)
+      assert.equal(screen.queryByRole('dialog'), null)
+      size.resize(1440)
+      assert.equal(filters(), null)
+    })
+  })
+
+  it('U11 is a sheet on a phone, which says how many it shows and clears', async () => {
+    await at(390, async () => {
+      open()
+      await map()
+      await settled()
+      assert.equal(opener()!.getAttribute('aria-haspopup'), 'dialog')
+      assert(!opener()!.textContent!.includes('Filters'), 'the icon alone')
+      act(() => opener()!.focus())
+      fireEvent.click(opener()!)
+      const sheet = screen.getByRole('dialog', { name: 'Filters' })
+      // No field takes the focus, which would bring the keyboard up.
+      assert(
+        document.activeElement ===
+          within(group('Layout')).getByRole('button', { pressed: true }),
+      )
+      const button = (name: string): HTMLElement =>
+        within(sheet).getByRole('button', { name })
+      button('Show 16')
+      assert.equal(
+        button('Clear filters').getAttribute('aria-disabled'),
+        'true',
+      )
+      fireEvent.click(button('Clear filters'))
+      tick(/^In use/)
+      await until(
+        () => within(sheet).queryByRole('button', { name: 'Show 3' }) != null,
+        'how many',
+      )
+      fireEvent.click(button('Clear filters'))
+      assert.equal(note(), undefined)
+      tick(/^In use/)
+      fireEvent.click(
+        await within(sheet).findByRole('button', { name: 'Show 3' }),
+      )
+      assert.equal(screen.queryByRole('dialog'), null)
+      assert(document.activeElement === opener())
+      assert.equal(note(), '3 of 16')
+    })
+  })
+
+  it('U11 fits the map beside filters that opened with it, and again under a banner that comes after', async () => {
+    await at(1440, async () => {
+      const restore = sized({ width: 368, height: 800 })
+      try {
+        open()
+        await map()
+        await settled()
+        /** The camera: where the map's corner is, and its zoom. */
+        const camera = (): number[] =>
+          (world().style.transform.match(/-?\d[\d.e-]*/g) ?? []).map(Number)
+        const leftmost = (): number =>
+          Math.min(...drawn().map((id) => middle(id).x))
+        const fitted = camera()
+        assert(leftmost() > 272, `${leftmost()} is beside the filters`)
+        reach(300)
+        await wait(MOVE_MS + 100)
+        const under = camera()
+        assert.notDeepEqual(under, fitted, 'nobody has moved it: it makes room')
+        assert(leftmost() > 272, `${leftmost()} is still beside them`)
+        assert(
+          drawn().every((id) => middle(id).y > 300),
+          'all of it is under the banner',
+        )
+        // Once the viewer has moved it, the next moves nothing.
+        press('Zoom out')
+        await wait(MOVE_MS + 100)
+        const theirs = camera()
+        reach(100)
+        await wait(MOVE_MS + 100)
+        assert.deepEqual(camera(), theirs)
+      } finally {
+        restore()
+      }
+    })
   })
 })
