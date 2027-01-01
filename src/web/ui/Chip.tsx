@@ -12,6 +12,8 @@ export interface ChipProps {
   children: ReactNode
   className?: string
   title?: string
+  /** `status` for a count that is said as it changes. */
+  role?: 'status'
 }
 
 /** A label or attribute: a platform, a role, a version. Not a status. */
@@ -22,6 +24,7 @@ export function Chip({
   children,
   className,
   title,
+  role,
 }: ChipProps): JSX.Element {
   return (
     <span
@@ -32,6 +35,7 @@ export function Chip({
           : { ['--c' as string]: `var(--m-cat-${series})` }
       }
       title={title}
+      role={role}
     >
       {icon != null && <Icon name={icon} />}
       {children}
