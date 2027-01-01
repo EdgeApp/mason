@@ -43,6 +43,8 @@ const MARGIN = { wide: 30, narrow: 16 }
 const TOOLS = 48
 /** Under the banners this much height is enough for the map, whatever they take. */
 const USABLE = 240
+/** So much of a strip is enough for an object too tall for it: the small pictures, 42 px at a zoom of one, are drawn down to that height. */
+const STRIP = 42 * FARTHER
 /** A pane has slid in or out by then, and the banners beside it have their new place. */
 const PANE_MS = 600
 /** What one frame counts of that at most: a page that stands still draws the slide's end late. */
@@ -115,6 +117,8 @@ export class Stage {
   private touched = false
   /** The viewer has panned or zoomed since it was last fitted. */
   private theirs = false
+  /** The object chosen last, until its details close or the viewer moves the map. */
+  private chosen: string | undefined
   /** For so long yet, as the page draws, the banners move with a pane the map was fitted beside. */
   private besideFor = 0
   /** When the last frame was drawn. */
@@ -122,6 +126,8 @@ export class Stage {
 
   /** How far the banners reach down over the map now, which Fit and a revealed object keep clear of. */
   bannersReach: () => number = () => 0
+  /** What the banners alone take at the top, and at each side the buttons in the row under them. */
+  besideButtons: () => Omit<Insets, 'bottom'> = () => NO_INSETS
   /** How much of the lower left corner the floating buttons take now. */
   toolsCorner: () => { w: number; h: number } = () => ({ w: 0, h: 0 })
   /** Hears which things have left, whose elements may go. */
@@ -261,13 +267,42 @@ export class Stage {
     }
   }
 
-  /** What the banners leave of a box. */
-  private clear(room: Box): Box {
+  /** What is left of a box under the banners. */
+  private under(room: Box): Box {
     const banners = Math.max(0, this.bannersReach() - room.y)
+    return { ...room, y: room.y + banners, h: room.h - banners }
+  }
+
+  /**
+   * Where an object of that size has room: under the banners and the buttons
+   * below them, else under the banners and between those buttons. One too
+   * tall for either has the taller of them, whose top it stands at, unless
+   * that is too low to show its picture: then wherever the map has.
+   */
+  private roomFor({ w, h }: Box): Box {
+    const all = this.room()
+    const { top, left, right } = this.besideButtons()
+    const x = Math.max(all.x, left)
+    const y = Math.max(all.y, top)
+    const between = {
+      x,
+      y,
+      w: Math.min(all.x + all.w, (this.canvas?.clientWidth ?? 0) - right) - x,
+      h: all.y + all.h - y,
+    }
+    const under = this.under(all)
+    return (
+      [under, between].find((room) => w <= room.w && h <= room.h) ??
+      [between, under].find((room) => w <= room.w && room.h >= STRIP) ??
+      this.clear(all)
+    )
+  }
+
+  /** What the banners leave of a box for the map. */
+  private clear(room: Box): Box {
+    const under = this.under(room)
     // All of it where they would leave no room, as on a phone on its side.
-    return banners < room.h / 2 || room.h - banners >= USABLE
-      ? { ...room, y: room.y + banners, h: room.h - banners }
-      : room
+    return under.h > room.h / 2 || under.h >= USABLE ? under : room
   }
 
   /**
@@ -277,6 +312,7 @@ export class Stage {
    * in view, and nothing else moves for a pane that opens.
    */
   cover(insets: Insets, keep?: string): void {
+    if (keep == null) this.chosen = undefined
     const was = this.insets
     if (sameInsets(insets, was)) return
     this.insets = insets
@@ -295,10 +331,12 @@ export class Stage {
   /**
    * The banners over the map came, went or changed height: until the viewer
    * has moved the map it makes room for them. From then on they move nothing,
-   * but for those that go along with a pane.
+   * but for those that go along with a pane, and those that would cover the
+   * object whose details are open.
    */
   bannersMoved(): void {
     if (!this.touched || (!this.theirs && this.besideFor > 0)) this.refit()
+    else if (this.chosen != null) this.reveal(this.chosen, { hidden: true })
   }
 
   /** The window changed size: a map that showed whole shows whole at once. */
@@ -310,7 +348,16 @@ export class Stage {
   /** Everything in view, as the viewer asks for it; `instant` for the first drawing, which nobody did. */
   fit({ instant = false }: { instant?: boolean } = {}): void {
     if (!instant) this.touched = true
+    this.chosen = undefined
     this.refit({ instant })
+  }
+
+  /**
+   * Other objects are drawn, as the viewer filters them: everything in view
+   * again. With `whole` only where everything was.
+   */
+  refill({ whole = false }: { whole?: boolean } = {}): void {
+    if (!whole || this.whole) this.refit()
   }
 
   private refit({ instant = false }: { instant?: boolean } = {}): void {
@@ -349,10 +396,16 @@ export class Stage {
     })
   }
 
-  /** Moves by so many pixels, under a hand or in a step. */
-  pan(dx: number, dy: number, { eased = false } = {}): void {
+  /** The viewer moves the map, which is theirs from now on. */
+  private moved(): void {
     this.touched = true
     this.theirs = true
+    this.chosen = undefined
+  }
+
+  /** Moves by so many pixels, under a hand or in a step. */
+  pan(dx: number, dy: number, { eased = false } = {}): void {
+    this.moved()
     if (eased) {
       this.whole = false
       this.glide.to(panned(this.glide.end, dx, dy), this.starting())
@@ -368,8 +421,7 @@ export class Stage {
       eased = false,
     }: { at?: { x: number; y: number }; eased?: boolean } = {},
   ): void {
-    this.touched = true
-    this.theirs = true
+    this.moved()
     const room = this.room()
     const corner = this.canvas?.getBoundingClientRect()
     const x = at == null ? room.x + room.w / 2 : at.x - (corner?.left ?? 0)
@@ -381,19 +433,19 @@ export class Stage {
   /** The viewer chose an object: it comes into view, and the map is theirs. */
   choose(id: string): void {
     this.touched = true
+    this.chosen = id
     this.reveal(id)
   }
 
-  /** Brings an object into view, moving no further than that. */
-  reveal(id: string): void {
+  /** Brings an object into view, moving no further than that; with `hidden` only one that is not whole in view. */
+  reveal(id: string, { hidden = false }: { hidden?: boolean } = {}): void {
     const box = this.layout?.boxes.get(id)
     if (box == null) return
     const { end } = this.glide
-    const room = this.clear(this.room())
+    const room = this.roomFor(onScreen(box, end))
     // Fitted beside what is open, the map is as it should be.
     if (
-      this.whole &&
-      sameInsets(this.insets, this.fittedIn) &&
+      (hidden || (this.whole && sameInsets(this.insets, this.fittedIn))) &&
       inView(box, end, room)
     )
       return

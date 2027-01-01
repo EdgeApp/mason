@@ -847,6 +847,21 @@ describe('Motion pieces', () => {
     }
   })
 
+  it('U11 keeps a bottom sheet’s grabber whole, however long the sheet’s content', () => {
+    for (const [surface, media] of [
+      ['.m-formsheet', NARROW_MEDIA],
+      [
+        '.m-sidepane',
+        '@media (max-width: 46.49em), (max-height: 31.24em) and (max-width: 79.99em)',
+      ],
+    ] as const)
+      assert.equal(
+        declared(`${surface}::before`, 'flex', media),
+        'none',
+        surface,
+      )
+  })
+
   it('springs a released drag back, and fades it back in at rest under Reduce Motion', () => {
     assert.equal(
       declared(
@@ -1506,6 +1521,182 @@ describe('The load graph', () => {
     assert.equal(
       columns('@container main (min-width: 46.5rem)'),
       'minmax(0, 1fr) minmax(20rem, 42%)',
+    )
+  })
+})
+
+describe('The Topology page’s styles', () => {
+  const page = parseRules(
+    readFileSync(
+      path.join(repo, 'src', 'web', 'theme', 'topology.css'),
+      'utf8',
+    ),
+  )
+  /** What a rule of that selector says of a property, in any of the page's rules of that condition. */
+  const says = (selector: string, property: string): string | undefined =>
+    page
+      .filter((rule) => rule.media === '' && rule.selectors.includes(selector))
+      .map((rule) => rule.declarations.get(property))
+      .filter((found) => found != null)
+      .at(-1)
+
+  it('U11 lets no thumb pass its end, where the shared ones do', () => {
+    for (const thumb of [
+      '.m-topology .m-seg[data-thumb]::before',
+      '.m-topology .m-toggle input',
+      '.m-topology .m-toggle input::after',
+    ]) {
+      assert.equal(
+        says(thumb, 'transition-timing-function'),
+        'var(--m-ease-stiff)',
+        thumb,
+      )
+      assert.equal(says(thumb, 'transition-duration'), 'var(--m-dur-fast)')
+    }
+    assert.match(
+      value('.m-toggle input::after', 'transition') ?? '',
+      /--m-ease-snappy/,
+    )
+    for (const rule of page)
+      for (const [property, said] of rule.declarations)
+        assert(!said.includes('--m-ease-snappy'), `${property}: ${said}`)
+  })
+
+  it('U9 keeps the picture of the old map as it was', () => {
+    for (const part of ['.m-topology__was', '.m-topology__was *'])
+      for (const property of ['animation', 'transition'])
+        assert.equal(says(part, property), 'none !important')
+  })
+
+  it('U10 never moves a banner’s action as a pane slides', () => {
+    const over = '.m-fill:has(> .m-topology) > .m-fill__over'
+    // No container of the page's own folds it; the window's width does.
+    assert.equal(says(`${over} > .m-banners`, 'container'), undefined)
+    const actions = page.filter((rule) =>
+      rule.selectors.includes(`${over} .m-banner__actions`),
+    )
+    assert.deepEqual(
+      actions.map(({ media, declarations }) => [
+        media,
+        declarations.get('width'),
+      ]),
+      [['@media (max-width: 79.99em) and (min-height: 31.25em)', '100%']],
+    )
+  })
+
+  it('U10 keeps the banners’ button and the Filters button in reach on a low window', () => {
+    // The layer ends with the content, and in it the banners alone give way.
+    for (const media of [
+      '',
+      '@media (max-width: 46.49em), (max-height: 31.24em) and (max-width: 79.99em)',
+    ])
+      assert.match(
+        rulesFor('.m-fill__over', media)
+          .at(-1)
+          ?.declarations.get('max-height') ?? '',
+        /^calc\(100% - /,
+        media,
+      )
+    assert.equal(value('.m-fill__over > *', 'flex'), 'none')
+    assert.equal(value('.m-fill__over > .m-banners', 'flex'), '0 1 auto')
+    assert.equal(value('.m-banners--overlay > .m-grow', 'flex'), 'none')
+    const list = '.m-banners--overlay > .m-banners__list'
+    assert.equal(value(list, 'overflow-y'), 'auto')
+    assert.equal(value(list, 'pointer-events'), undefined)
+    // Beside both the Filters button and the map's own, at the left edge.
+    const LOW =
+      '@media (max-height: 31.24em) and (max-width: 79.99em), (max-height: 45.99em) and (max-width: 46.49em)'
+    const low = (selector: string, property: string): string | undefined =>
+      page
+        .find((rule) => rule.media === LOW && rule.selectors.includes(selector))
+        ?.declarations.get(property)
+    assert.equal(low('.m-topology__opens', 'position'), 'absolute')
+    assert.match(
+      low('.m-fill:has(> .m-topology)', '--m-beside') ?? '',
+      /--m-target-min/,
+    )
+    // In any other window, however many they are, they end above the map's.
+    assert.match(
+      page
+        .find(
+          (rule) =>
+            rule.media ===
+            '@media (min-height: 46em), (min-width: 46.5em) and (min-height: 31.25em)',
+        )
+        ?.declarations.get('max-height') ?? '',
+      /^calc\(100% - 4 \* var\(--m-target-min\) - /,
+    )
+  })
+
+  it('U9 leaves no space for a closed banner: each holds the space under it', () => {
+    assert.equal(value('.m-banners', 'gap'), undefined)
+    assert.equal(
+      value('.m-banners', 'margin-bottom'),
+      'calc(-1 * var(--m-space-3))',
+    )
+    const pad = rules.filter((rule) =>
+      rule.selectors.some((one) =>
+        one.endsWith(
+          '.m-banners__list) > .m-grow > .m-grow__clip > .m-grow__pad',
+        ),
+      ),
+    )
+    assert.deepEqual(
+      pad.map(({ declarations }) => declarations.get('padding-bottom')),
+      ['var(--m-space-3)'],
+    )
+  })
+
+  it('U11 keeps every fade’s time under Reduce Motion, where the longer ones are none', () => {
+    const LONGER = /var\(--m-dur-(base|slow)\)/
+    for (const rule of page)
+      for (const [property, said] of rule.declarations) {
+        if (!/^(transition|animation)/.test(property)) continue
+        for (const part of said.split(/,(?![^(]*\))/))
+          if (/opacity|filter|color|background|stroke|fade/.test(part))
+            assert(
+              !LONGER.test(part),
+              `${rule.selectors.join(', ')}: ${part.trim()}`,
+            )
+      }
+    // The one move that takes longer has a time of its own there.
+    assert.match(says('.m-topology__line', 'transition') ?? '', LONGER)
+    assert.equal(
+      page
+        .filter(
+          (rule) =>
+            rule.media === REDUCED &&
+            rule.selectors.includes('.m-topology__line'),
+        )
+        .at(-1)
+        ?.declarations.get('transition-duration'),
+      'var(--m-dur-fast)',
+    )
+  })
+
+  it('U9 opens a line’s gaps, and fades a mark and a badge in and out', () => {
+    const line = '.m-topology__lines path'
+    // Dashes with no gap between them: a whole line that can open.
+    assert.equal(says(line, 'stroke-dasharray'), '5 0')
+    assert.equal(says(`${line}[data-dashed]`, 'stroke-dasharray'), '5 5')
+    assert.match(
+      says(line, 'transition') ?? '',
+      /stroke-dasharray var\(--m-dur-fast\)/,
+    )
+    for (const part of ['.m-topology__system', '.m-topology__badge'])
+      assert.match(
+        says(part, 'transition') ?? '',
+        /opacity var\(--m-dur-fast\)/,
+        part,
+      )
+  })
+
+  it('U11 gives the filters their width, and what floats beside them the same', () => {
+    const fill = '.m-fill:has(> .m-topology)'
+    assert.equal(says(fill, '--m-filters-width'), '17rem')
+    assert.match(
+      says('.m-topology > .m-sidepane--left', 'width') ?? '',
+      /--m-filters-width/,
     )
   })
 })
