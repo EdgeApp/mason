@@ -14,6 +14,7 @@ import {
 } from '../../test/topology.js'
 import { linuxNode, nodeReading, workerNode } from '../../test/nodes.js'
 import {
+  bareAddress,
   browserHolders,
   childrenOf,
   machineState,
@@ -163,7 +164,7 @@ describe('The map’s objects', () => {
     assert.equal(after.get('machine:22')!.name, 'example-browsers 22')
   })
 
-  it('U7 says a pool machine’s system in the words of its pool’s VMs, paired or not', () => {
+  it('U7 says a pool machine’s system in the words of its pool’s VMs, paired or not, and its node’s address', () => {
     const machines = (
       image: string,
       { os = 'linux', vms = [] as TopologyVm[] } = {},
@@ -173,6 +174,8 @@ describe('The map’s objects', () => {
           nodes: [
             linuxNode({
               fingerprint: 'fp-browsers',
+              host: '192.0.2.21',
+              port: 9310,
               inventory: { ...linuxNode().inventory!, os },
             }),
           ],
@@ -208,7 +211,11 @@ describe('The map’s objects', () => {
       machines('9000', { os: 'windows' }).map(({ platform }) => platform),
       ['Windows', 'Linux'],
     )
-    const [paired] = machines('ubuntu-24-04-x64')
+    const [paired, pairing] = machines('ubuntu-24-04-x64')
+    assert.deepEqual(
+      [paired!.address, pairing!.address],
+      ['192.0.2.21', undefined],
+    )
     assert.match(objectLabel(paired!, 0), /, Ubuntu Linux$/)
   })
 
@@ -440,5 +447,17 @@ describe('The map’s objects', () => {
       objectLabel(first.find(({ id }) => id === 'pool:example-build')!, 2),
       'VM pool example-build, 2 under it',
     )
+  })
+
+  it('U11 says an address bare: no scheme, port or path', () => {
+    for (const [said, bare] of [
+      ['192.0.2.7:4000', '192.0.2.7'],
+      ['https://example-master.test:8443/', 'example-master.test'],
+      ['http://[2001:db8::1]:80', '[2001:db8::1]'],
+      ['example-node', 'example-node'],
+      ['', undefined],
+      [undefined, undefined],
+    ] as const)
+      assert.equal(bareAddress(said), bare, String(said))
   })
 })
