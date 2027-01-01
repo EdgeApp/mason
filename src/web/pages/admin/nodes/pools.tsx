@@ -212,16 +212,19 @@ export const poolPrice = (pool: Pool): string | undefined =>
 /**
  * A pool's capacity: `1 of at most 3 machines · 1 stage at a time ·
  * $0.0714 an hour each`; one that serves test machines counts them too, `1 build and 2 test of at most 3
- * machines · …`. A label that changes what is counted, and a price that
- * becomes known or stops being known, cross-fade the line while its height
- * eases.
+ * machines · …`. A label that changes what is counted, a changed maximum or
+ * stages, and a price that becomes known or stops being known, cross-fade
+ * the line while its height eases.
  */
 function CapacityLine({ pool }: { pool: Pool }): JSX.Element {
   const kind = capacityKind(pool)
   const price = poolPrice(pool)
   return (
     <Resize>
-      <div className="m-swap" key={`${kind} ${price != null}`}>
+      <div
+        className="m-swap"
+        key={`${kind} ${capacityRest(pool)} ${price != null}`}
+      >
         <span className="m-list__sub">
           <Shifting value={pool.machines.length} />
           {kind !== 'build' && (
@@ -265,6 +268,34 @@ const asksBrowsers = (counts: BrowserCounts): boolean =>
 const askedSets = (counts: BrowserCounts): BrowserSet[] =>
   BROWSER_SETS.filter((set) => counts[set] > 0)
 
+const sumCounts = (a: BrowserCounts, b: BrowserCounts): BrowserCounts =>
+  Object.fromEntries(
+    BROWSER_SETS.map((set) => [set, a[set] + b[set]]),
+  ) as BrowserCounts
+
+/**
+ * What the sheet says of a pool's running machines made for the other use
+ * than the one it would save: `2 running machines keep taking builds until
+ * they retire.` Undefined when there is none.
+ */
+const keptLine = (
+  pool: Pool | undefined,
+  browserPool: boolean,
+): string | undefined => {
+  const other = browserPool ? 'builds' : 'browsers'
+  const kept = (pool?.machines ?? []).filter(
+    (machine) =>
+      machine.madeFor === other &&
+      machine.state !== 'retiring' &&
+      machine.state !== 'snapshotting',
+  ).length
+  if (kept === 0) return undefined
+  const does = browserPool ? 'taking builds' : 'offering browsers'
+  return kept === 1
+    ? `1 running machine keeps ${does} until it retires.`
+    : `${kept} running machines keep ${does} until they retire.`
+}
+
 /** `2 Generic, 1 GPU`: a browser pool's browsers per machine. */
 export const browsersPerMachine = (counts: BrowserCounts): string =>
   askedSets(counts)
@@ -288,7 +319,10 @@ export const useBrowserPools = (): Resource<Pool[]> =>
     invalidatedBy: ['status'],
     active: (pools) =>
       pools?.some(
-        (pool) => pool.browsers != null || capacityKind(pool) !== 'build',
+        (pool) =>
+          pool.browsers != null ||
+          capacityKind(pool) !== 'build' ||
+          pool.machines.some((machine) => machine.madeFor === 'browsers'),
       ) === true,
   })
 
@@ -484,6 +518,7 @@ export function PoolSheet({
     }))
   // A browser pool's machines take the browsers type and no labels.
   const browserPool = asksBrowsers(form.browsers)
+  const kept = keptLine(pool, browserPool)
   const record = pool?.browserProbe
   const total = BROWSER_SETS.reduce(
     (sum, browserSet) => sum + form.browsers[browserSet],
@@ -842,6 +877,15 @@ export function PoolSheet({
                 </Reveal>
               )
             })}
+            <Reveal open={kept != null}>
+              {kept != null && (
+                <Resize>
+                  <div className="m-swap" key={kept}>
+                    <Notice>{kept}</Notice>
+                  </div>
+                </Resize>
+              )}
+            </Reveal>
             {/* Keyed by the total: the new one cross-fades in over the old. It
                 keeps no bottom margin, which would add to the probe line's top one. */}
             <Resize>
@@ -1036,9 +1080,10 @@ export function PoolSheet({
 
 /**
  * A pool machine's lines: its id, state, address and Screen sharing, and
- * for a browser pool, once it lists browsers, a chip per set of the pool's
- * counts with its leased and offered browsers. A value that changes
- * cross-fades in place; the chip line grows in and collapses (`Reveal`).
+ * for one that lists browsers, a chip per set of its pool's counts (of its
+ * own once the pool offers none) with its leased and offered browsers. A
+ * value that changes cross-fades in place; the chip line grows in and
+ * collapses (`Reveal`).
  */
 function MachineLines({
   pool,
@@ -1054,8 +1099,12 @@ function MachineLines({
   canShare: boolean
   onShare: () => void
 }): JSX.Element {
-  const counts = pool.browsers
   const listed = machine.browsers
+  // One made for browsers keeps its chips once its pool offers none.
+  const sets =
+    listed == null
+      ? []
+      : askedSets(pool.browsers ?? sumCounts(listed.offered, listed.leased))
   const address = machine.publicAddress ?? (local ? undefined : machine.address)
   return (
     <div className="m-stack m-nodes__pool">
@@ -1087,13 +1136,13 @@ function MachineLines({
           />
         )}
       </div>
-      <Reveal open={counts != null && listed != null}>
-        {counts != null && listed != null && (
+      <Reveal open={listed != null && sets.length > 0}>
+        {listed != null && sets.length > 0 && (
           // Keyed by the sets: a re-read that changes them cross-fades the
           // line while its height eases; one that wraps it eases the height.
           <Resize>
-            <div className="m-row" key={askedSets(counts).join()}>
-              {askedSets(counts).map((browserSet) => (
+            <div className="m-row" key={sets.join()}>
+              {sets.map((browserSet) => (
                 <Chip key={browserSet} className="m-arrive">
                   <span>
                     {BROWSER_SET_LABELS[browserSet]}{' '}
