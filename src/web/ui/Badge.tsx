@@ -17,10 +17,10 @@ function Figures({
   count,
   live,
 }: {
-  count: number
+  count: number | undefined
   live: boolean
 }): JSX.Element {
-  const text = count.toLocaleString('en-US')
+  const text = count?.toLocaleString('en-US') ?? ''
   if (!live) return <>{text}</>
   return (
     <Resize axis="width">
@@ -55,12 +55,12 @@ export function Badge({
   )
 }
 
-/** A quiet count beside a label, in tabular mono figures; `live` as a badge's. */
+/** A quiet count beside a label, in tabular mono figures; `live` as a badge's. None while it is not known. */
 export function Count({
   count,
   live = false,
 }: {
-  count: number
+  count: number | undefined
   live?: boolean
 }): JSX.Element {
   return (
