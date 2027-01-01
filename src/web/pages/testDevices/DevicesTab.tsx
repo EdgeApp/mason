@@ -124,6 +124,20 @@ const PLATFORM_ICONS: Record<string, IconName> = {
   macos: 'desktop_mac',
 }
 
+/** `25 m left · until 14:30`: what a lease has to run. */
+export const timeLeft = (hold: EngineHold, now: Date): string =>
+  `${duration(Date.parse(hold.expiresAt) - now.getTime())} left · until ${clock.format(new Date(hold.expiresAt))}`
+
+/** `Today 14:30 for 45 m`: when a reservation is; empty for one with no start. */
+export const reservedFor = (hold: EngineHold, now: Date): string =>
+  hold.startsAt == null
+    ? ''
+    : `${startsAt(hold.startsAt, now)} for ${duration(Date.parse(hold.expiresAt) - Date.parse(hold.startsAt))}`
+
+/** Reservations in the order they start. */
+export const byStart = (a: EngineHold, b: EngineHold): number =>
+  Date.parse(a.startsAt ?? '') - Date.parse(b.startsAt ?? '')
+
 /**
  * How often the tab reads the devices again on its own: the engine sends
  * no event when a phone's preparation moves on, so while one is preparing
@@ -358,7 +372,7 @@ function Current({
   const lines = [
     holderOf(hold, names),
     hold.label ?? '',
-    `${duration(Date.parse(hold.expiresAt) - now.getTime())} left · until ${clock.format(new Date(hold.expiresAt))}`,
+    timeLeft(hold, now),
   ] as const
   return (
     <Swapped text={JSON.stringify(lines)}>
@@ -380,16 +394,11 @@ function Upcoming({
   names: Record<string, string>
   now: Date
 }): JSX.Element {
-  const shown = [...holds]
-    .sort((a, b) => Date.parse(a.startsAt ?? '') - Date.parse(b.startsAt ?? ''))
-    .map((hold) => ({
-      holder: holderOf(hold, names),
-      when:
-        hold.startsAt == null
-          ? ''
-          : `${startsAt(hold.startsAt, now)} for ${duration(Date.parse(hold.expiresAt) - Date.parse(hold.startsAt))}`,
-      label: hold.label ?? '',
-    }))
+  const shown = [...holds].sort(byStart).map((hold) => ({
+    holder: holderOf(hold, names),
+    when: reservedFor(hold, now),
+    label: hold.label ?? '',
+  }))
   return (
     <Swapped text={JSON.stringify(shown)}>
       {shown.length === 0 ? (
