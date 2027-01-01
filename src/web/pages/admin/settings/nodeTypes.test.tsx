@@ -50,7 +50,7 @@ describe('Settings → Node types', () => {
     )
     assert.match(
       text(rows[1]!),
-      /Android SDK licences accepted by Ada on Oct 1\./,
+      /Android SDK licences accepted by Ada on 2020-10-01\./,
     )
     assert.equal(text(types.querySelector('.m-count')), '2')
   })

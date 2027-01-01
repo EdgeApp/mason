@@ -180,7 +180,7 @@ describe('Settings → Apple ID', () => {
     )
     assert.match(
       text(rows[0]!),
-      /Signing is set up for TeamStation Inc \(V4AK4X7A2V\): App Store Connect API key Mason \(ABC123\), Apple Distribution: TeamStation Inc, expires (Jan 1|2027-01-01)\./,
+      /Signing is set up for TeamStation Inc \(V4AK4X7A2V\): App Store Connect API key Mason \(ABC123\), Apple Distribution: TeamStation Inc, expires 2099-01-01\./,
     )
     assert.match(text(rows[1]!), /Failed.*reached its limit/)
     within(rows[1]!).getByRole('button', { name: 'Set up Edge Labs' })

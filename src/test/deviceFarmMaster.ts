@@ -5,6 +5,7 @@ import { loadIdentity } from '../node/identity.js'
 import { EngineSupervisor } from '../node/engine.js'
 import { Master, type MasterOptions } from '../master/runtime.js'
 import { localOperator } from '../master/roles.js'
+import { monthStart } from '../master/machines/spend.js'
 import { fakeEngineBinary, type FakeEngineSpec } from './fakeEngine.js'
 
 /** AWS's documented example key id and secret, never a real one. */
@@ -12,6 +13,8 @@ export const DF_KEY_ID = 'AKIAIOSFODNN7EXAMPLE'
 export const DF_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
 export const DF2_KEY_ID = 'AKIAI44QH8DHBEXAMPLE'
 export const DF2_SECRET = 'je7MtGbClwBF/2Zp9Utk/h3yCo8nvbEXAMPLEKEY'
+
+const HALF_HOUR = 30 * 60_000
 
 /** A master with its own fake engine, for Device Farm's tests: no web listener, no cluster. */
 export interface DeviceFarmMaster {
@@ -30,7 +33,9 @@ export interface DeviceFarmMaster {
 /**
  * Starts a master on a fresh database with two `aws` accounts, `df` and
  * `df2`, and a DigitalOcean one, `do`, and its fake engine attached as
- * serve.ts attaches the master's own (Device Farm, then browser pools).
+ * serve.ts attaches the master's own (Device Farm, then browser pools). Its
+ * clock starts half an hour into a month at least, so a session a test dates
+ * minutes back is of the month the test reads.
  */
 export async function deviceFarmMaster(
   options: {
@@ -45,6 +50,8 @@ export async function deviceFarmMaster(
   )
   let offset = 0
   const now = (): number => Date.now() + offset
+  const gone = now() - monthStart(now())
+  if (gone < HALF_HOUR) offset += HALF_HOUR - gone
   const lines: string[] = []
   const db = new DatabaseSync(path.join(dir, 'master.sqlite'))
   const master = new Master(db, loadIdentity(dir), {

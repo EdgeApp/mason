@@ -47,9 +47,15 @@ describe('The monthly cloud budget', function () {
     )
     cloud = new FakeCloud(root)
     await pushService.start()
-    pushClock.time = Date.now()
+    // E8 moves the pop-ups' clock 2 hours on, and a warning ends with its
+    // month: in a month's last 3 hours both clocks start 3 hours before its end.
+    const started = Date.now()
+    const early = Math.max(0, started + 3 * 3_600_000 - monthEnd(started))
+    const now = (): number => Date.now() - early
+    pushClock.time = now()
     c = await cluster(path.join(root, 'cluster'), {
       masterOptions: {
+        now,
         cloud: { tickMs: 100, provider: () => cloud },
         testMachines: { fixture: machinesMade },
         push: {
