@@ -15,6 +15,7 @@ import {
 import os from 'node:os'
 import path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import type {
   ArtifactOptions,
@@ -205,6 +206,8 @@ export interface WorkerOptions {
   appleFetch?: typeof fetch
   /** How often TestFlight and notary progress is asked of the master. */
   applePollMs?: number
+  /** How long a tool's log may still take to save once its stage has ended. */
+  keepLogMs?: number
   /** Calls the privileged helper; through its socket by default. */
   helper?: (op: string, args: Record<string, unknown>) => Promise<unknown>
   /**
@@ -377,6 +380,9 @@ async function unpack(file: string, into: string): Promise<void> {
   await run('tar', ['-xzf', file, '-C', into], { env: baseEnvironment() })
 }
 
+/** How long a tool's log may take to save once its stage has ended. */
+const KEEP_LOG_MS = 10_000
+
 /**
  * The worker role: runs the setup runs and stages its master assigns,
  * journals their records, and reports them when the master's link is up,
@@ -388,13 +394,19 @@ export class WorkerRuntime {
   private readonly controllers = new Map<string, AbortController>()
   /**
    * What each stage's requests run in the worker itself (the Apple steps'
-   * `xcodebuild`, the git of `ctx.checkout`), by run key: the stage's end aborts them and waits.
+   * `xcodebuild`, the git of `ctx.checkout`), by run key: the stage's end
+   * aborts them and waits. The same signal ends its uploads and downloads of
+   * artifacts.
    */
   private readonly tools = new Map<
     string,
     {
       controller: AbortController
       running: Set<Promise<unknown>>
+      /** The archives under way, each of which keeps the log of its tool. */
+      archives: Set<Promise<unknown>>
+      /** How many logs are being saved now, or wait to be. */
+      keeping: number
       since: number
     }
   >()
@@ -2130,11 +2142,19 @@ export class WorkerRuntime {
           })
         return null
       }
-      case 'apple.archive':
-        return await archive(
+      case 'apple.archive': {
+        const { archives } = this.stageTools(assignment.key)
+        const running = archive(
           this.appleContext(assignment, dir, say),
           args[1] as never,
         )
+        archives.add(running)
+        try {
+          return await running
+        } finally {
+          archives.delete(running)
+        }
+      }
       case 'apple.resign':
         return await resign(
           this.appleContext(assignment, dir, say),
@@ -2190,23 +2210,81 @@ export class WorkerRuntime {
     }
   }
 
-  /** Keeps a log file as a run artifact when the stage can save artifacts. */
+  /**
+   * Keeps a log file as a run artifact when the stage can save artifacts:
+   * also one of a tool that the stage's end stopped, which then has
+   * `keepLogMs`. The stage's log says when it is not saved.
+   */
   private keeper(
     assignment: StageAssignment,
     dir: string,
     say: (text: string) => void,
   ): ((name: string, file: string) => Promise<void>) | undefined {
     if (assignment.uploads == null) return undefined
+    const tools = this.stageTools(assignment.key)
+    const ended = tools.controller.signal
     return async (name, file): Promise<void> => {
       const copy = path.join(dir, '.mason-logs', path.basename(file))
       mkdirSync(path.dirname(copy), { recursive: true })
       copyFileSync(file, copy)
-      await save(
-        this.artifactContext(assignment, dir, say),
-        name,
-        path.relative(dir, copy),
-        { kind: 'file' },
-      )
+      tools.keeping++
+      try {
+        await save(
+          this.artifactContext(assignment, dir, say, this.keepSignal(ended)),
+          name,
+          path.relative(dir, copy),
+          { kind: 'file' },
+        )
+      } catch (error) {
+        say(`The log ${name} was not saved: ${(error as Error).message}\n`)
+        throw error
+      } finally {
+        tools.keeping--
+      }
+    }
+  }
+
+  /**
+   * Aborts `keepLogMs` after the stage has ended, as `endTools` waits, and at
+   * once when the worker stops: its link to the master is gone by then, and
+   * the system gives it little time.
+   */
+  private keepSignal(ended: AbortSignal): AbortSignal {
+    const end = new AbortController()
+    const last = (): void => {
+      setTimeout(
+        () => end.abort(ended.reason),
+        this.options.keepLogMs ?? KEEP_LOG_MS,
+      ).unref()
+    }
+    if (ended.aborted) last()
+    else ended.addEventListener('abort', last, { once: true })
+    return AbortSignal.any([end.signal, this.scanAbort.signal])
+  }
+
+  /**
+   * Waits for what a request needs while a log it has is not kept yet. The
+   * stage's end ends that wait, and then waits for the log (`endTools`).
+   */
+  private unkept(key: string): <T>(work: Promise<T>) => Promise<T> {
+    const tools = this.stageTools(key)
+    const { signal } = tools.controller
+    return async (work) => {
+      let end = (): void => undefined
+      tools.keeping++
+      try {
+        return await Promise.race([
+          work,
+          new Promise<never>((_resolve, reject) => {
+            end = (): void => reject(signal.reason as Error)
+            if (signal.aborted) end()
+            else signal.addEventListener('abort', end, { once: true })
+          }),
+        ])
+      } finally {
+        signal.removeEventListener('abort', end)
+        tools.keeping--
+      }
     }
   }
 
@@ -2229,6 +2307,8 @@ export class WorkerRuntime {
       exportOptions: prepared.exportOptions,
       exec: this.appleExec(assignment),
       log: say,
+      unkept: this.unkept(assignment.key),
+      ended: this.stageTools(assignment.key).controller.signal,
       entitlements: async (values, options) =>
         await this.request('apple.entitlements', {
           key: assignment.key,
@@ -2274,10 +2354,17 @@ export class WorkerRuntime {
     }
   }
 
+  /** Aborts when the stage is cancelled or the worker stops. */
+  private cancelSignal(key: string): AbortSignal {
+    return this.controllers.get(key)?.signal ?? new AbortController().signal
+  }
+
   /** What a stage's requests run in the worker itself, which its end stops. */
   private stageTools(key: string): {
     controller: AbortController
     running: Set<Promise<unknown>>
+    archives: Set<Promise<unknown>>
+    keeping: number
     since: number
   } {
     let tools = this.tools.get(key)
@@ -2285,6 +2372,8 @@ export class WorkerRuntime {
       tools = {
         controller: new AbortController(),
         running: new Set(),
+        archives: new Set(),
+        keeping: 0,
         since: Date.now(),
       }
       this.tools.set(key, tools)
@@ -2294,14 +2383,29 @@ export class WorkerRuntime {
 
   /**
    * Stops the tools a stage's requests started and waits until they are
-   * gone. The aborted entry stays until `releaseStage`, so a request still
-   * finishing cannot start another.
+   * gone, and until an archive one of them stopped has saved its log, or has
+   * said in the stage's log that it did not. The aborted entry stays until
+   * `releaseStage`, so a request still finishing cannot start another.
    */
   private async endTools(key: string): Promise<void> {
     const tools = this.tools.get(key)
     if (tools == null) return
+    // Read before the abort ends them.
+    const unkept = tools.running.size > 0 || tools.keeping > 0
     tools.controller.abort(new Error('The stage has ended'))
     await Promise.allSettled([...tools.running])
+    // An archive with no tool and no log under way has nothing to save.
+    if (tools.archives.size === 0 || !unkept) return
+    // A second more than the log has, for its last line.
+    const waited = new AbortController()
+    await Promise.race([
+      Promise.allSettled([...tools.archives]),
+      sleep((this.options.keepLogMs ?? KEEP_LOG_MS) + 1000, undefined, {
+        signal: waited.signal,
+      }).catch(() => undefined),
+    ])
+    waited.abort()
+    tools.archives.clear()
   }
 
   /**
@@ -2366,10 +2470,16 @@ export class WorkerRuntime {
     assignment: StageAssignment,
     dir: string,
     say: (text: string) => void,
+    // A stage that passed its timeout has ended, and is not cancelled.
+    signal = AbortSignal.any([
+      this.cancelSignal(assignment.key),
+      this.stageTools(assignment.key).controller.signal,
+    ]),
   ): ArtifactContext {
     return {
       assignment,
       dir,
+      signal,
       scratch: this.path('tmp', 'artifacts'),
       request: async <T>(method: string, params: unknown): Promise<T> =>
         await this.request<T>(method, params, 5 * 60_000),
@@ -2379,10 +2489,7 @@ export class WorkerRuntime {
           throw new LinkError('The master is not connected', 'closed')
         return link.openStream(method, params)
       },
-      connected: async (): Promise<void> => {
-        const controller = this.controllers.get(assignment.key)
-        await this.connected(controller?.signal ?? new AbortController().signal)
-      },
+      connected: async (): Promise<void> => await this.connected(signal),
       journal: (kind, data): void => {
         this.journal.append(assignment.key, kind, data)
       },

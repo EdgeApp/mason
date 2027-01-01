@@ -28,6 +28,9 @@ import { nodeMain } from '../node/main.js'
 import { platformOs, osVersion } from '../worker/baseInventory.js'
 import { checkoutEnvironment } from '../worker/checkout.js'
 import { Journal } from '../worker/journal.js'
+import { Link } from '../link/link.js'
+import { memoryPair } from '../link/wire.js'
+import type { ArtifactContext } from '../worker/artifacts.js'
 import { WorkerRuntime } from '../worker/stage.js'
 import { cronMatches, parseCron } from './triggers.js'
 import { localOperator } from './roles.js'
@@ -5480,6 +5483,205 @@ describe('Worker journal and cron schedules', () => {
     await worker.releaseStage(key)
     await runtime.stop()
     db.close()
+  })
+
+  describe('a tool’s log when the stage’s end stops the tool', () => {
+    /** Runs an archive until its stage ends, with a host that refuses the first `away` tries. */
+    const archived = async (
+      away: number,
+      keepLogMs: number,
+      during: 'archive' | 'entitlements' | 'refusal' | 'stop' = 'archive',
+    ): Promise<{ saves: string[]; said: string; own: boolean }> => {
+      const dir = root()
+      const db = new DatabaseSync(path.join(dir, 'worker.sqlite'))
+      const saves: string[] = []
+      let started!: () => void
+      const archiving = new Promise<void>((resolve) => (started = resolve))
+      const [a, b] = memoryPair()
+      new Link(a, {
+        localRole: 'master',
+        peerRole: 'worker',
+        dialer: true,
+        methods: {
+          requests: {
+            // The master's answer about a capability never comes.
+            'apple.entitlements': async (): Promise<never> => {
+              if (during === 'refusal') throw new Error('No Apple account')
+              started()
+              return await new Promise<never>(() => undefined)
+            },
+          },
+          streams: {
+            'artifacts.save': (stream, params): void => {
+              saves.push((params as { name: string }).name)
+              const status = saves.length <= away ? 503 : 201
+              stream.on('data', () => undefined)
+              stream.once('end', () => {
+                void stream
+                  .write(Buffer.from(`{"status":${status}}\n{}`))
+                  .then(() => stream.end())
+              })
+            },
+          },
+        },
+      })
+      const link = new Link(b, {
+        localRole: 'worker',
+        peerRole: 'master',
+        dialer: false,
+        methods: {},
+      })
+      const runtime = new WorkerRuntime({
+        dir,
+        db,
+        version: '1.0.0',
+        link: (): Link => link,
+        assignment: (): undefined => undefined,
+        keepLogMs,
+        appleExec: async (
+          _file,
+          args,
+          options,
+        ): Promise<{ code: number; output: string }> => {
+          if (!args.includes('archive')) return { code: 1, output: '' }
+          if (during === 'entitlements' || during === 'refusal')
+            return {
+              code: 65,
+              output:
+                'Provisioning profile "P" doesn\'t include the com.apple.developer.nfc entitlement.',
+            }
+          options.onLine?.('the archive hangs')
+          await new Promise<void>((resolve) => {
+            options.signal!.addEventListener('abort', () => resolve())
+            started()
+          })
+          return { code: 143, output: '' }
+        },
+      })
+      const worker = runtime as unknown as {
+        prepared: Map<string, unknown>
+        service(
+          assignment: unknown,
+          dir: string,
+          say: (text: string) => void,
+          method: string,
+          args: unknown[],
+        ): Promise<unknown>
+        releaseStage(key: string): Promise<void>
+        artifactContext(
+          assignment: unknown,
+          dir: string,
+          say: () => void,
+        ): ArtifactContext
+      }
+      const key = 'run/build/ios/archive/1'
+      const assignment = { key, token: 't', env: {}, uploads: { token: 'u' } }
+      worker.prepared.set(key, {
+        apple: {
+          signing: {
+            bundleIds: ['app.example.signed'],
+            identity: { name: 'Apple Distribution: Example' },
+            profiles: [],
+          },
+          keychain: 'keychain',
+          exportOptions: 'ExportOptions.plist',
+          profiles: [],
+        },
+      })
+      const checkout = path.join(dir, 'checkout')
+      mkdirSync(checkout)
+      const said: string[] = []
+      try {
+        const own = worker.artifactContext(assignment, checkout, () => {})
+        const step = worker.service(
+          assignment,
+          checkout,
+          (text) => said.push(text),
+          'apple.archive',
+          [null, { project: 'App.xcodeproj', scheme: 'App' }],
+        )
+        const failed = assert.rejects(
+          step,
+          during === 'entitlements'
+            ? /The stage has ended/
+            : during === 'refusal'
+              ? /No Apple account/
+              : /xcodebuild archive failed/,
+        )
+        await Promise.race([archiving, failed])
+        if (during === 'stop') await runtime.stop()
+        await worker.releaseStage(key)
+        // What the stage's log and its artifacts hold once it has ended.
+        const result = {
+          saves: [...saves],
+          said: said.join(''),
+          own: own.signal.aborted,
+        }
+        await failed
+        return result
+      } finally {
+        link.close()
+        await runtime.stop()
+        db.close()
+      }
+    }
+
+    it('U7.39 is saved before the stage has ended, also when the host is away at first; the stage’s own saves are over', async () => {
+      const { saves, said, own } = await archived(1, 8000)
+      assert.deepEqual(saves, ['xcodebuild-archive', 'xcodebuild-archive'])
+      assert.match(said, /Saved artifact xcodebuild-archive/)
+      assert.equal(own, true)
+    })
+
+    it('U7.39 is given up after its time while the host stays away, and the stage’s log says so', async () => {
+      const { saves, said } = await archived(Infinity, 200)
+      assert.deepEqual(saves, ['xcodebuild-archive'])
+      assert.match(
+        said,
+        /The log xcodebuild-archive was not saved: The stage has ended/,
+      )
+    })
+
+    it('U7.39 is saved too when the stage ends while the archive asks for a capability it failed for', async () => {
+      const { saves, said } = await archived(1, 8000, 'entitlements')
+      assert.deepEqual(saves, ['xcodebuild-archive', 'xcodebuild-archive'])
+      assert.match(said, /Saved artifact xcodebuild-archive/)
+    })
+
+    it('U7.39 does not hold up the error when asking for a capability fails while the stage runs', async () => {
+      const { saves } = await archived(Infinity, 8000, 'refusal')
+      assert.deepEqual(saves, [])
+    })
+
+    it('U7.39 is not waited for when the worker stops, whose link is gone', async () => {
+      const { said } = await archived(Infinity, 8000, 'stop')
+      assert.match(
+        said,
+        /The log xcodebuild-archive was not saved: The worker is stopping/,
+      )
+    })
+
+    it('U7.39 is not waited for when the archive runs no tool and saves no log', async () => {
+      const dir = root()
+      const db = new DatabaseSync(path.join(dir, 'worker.sqlite'))
+      const runtime = new WorkerRuntime({
+        dir,
+        db,
+        version: '1.0.0',
+        link: (): undefined => undefined,
+        assignment: (): undefined => undefined,
+        keepLogMs: 60_000,
+      })
+      const worker = runtime as unknown as {
+        stageTools(key: string): { archives: Set<Promise<unknown>> }
+        releaseStage(key: string): Promise<void>
+      }
+      // An archive that waits for the master's answer about entitlements.
+      worker.stageTools('key').archives.add(new Promise(() => undefined))
+      await worker.releaseStage('key')
+      await runtime.stop()
+      db.close()
+    })
   })
 
   it('U7.32 a private directory that will not go is logged, not thrown', async function () {

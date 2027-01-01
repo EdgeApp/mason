@@ -71,6 +71,13 @@ export interface ArchiveContext {
   reinstall: (profiles: StageSigning['profiles']) => void
   /** Keeps a full log as a run artifact, when the stage can save artifacts. */
   keep?: (name: string, file: string) => Promise<void>
+  /**
+   * Waits for `work` while a log is not kept yet: the stage's end ends the
+   * wait, and then waits for the log.
+   */
+  unkept?: <T>(work: Promise<T>) => Promise<T>
+  /** Aborted once the stage has ended. */
+  ended?: AbortSignal
 }
 
 /**
@@ -620,8 +627,20 @@ export async function archive(
     const result = await xcodebuild(context, args, archiveLog, env)
     if (result.code === 0) break
     if (attempt === 1 && capabilityFailure(result.output)) {
-      const values = await buildEntitlements(context, derivedData)
-      const answer = await context.entitlements(values, { failed: true })
+      let answer: Awaited<ReturnType<ArchiveContext['entitlements']>>
+      try {
+        const values = await buildEntitlements(context, derivedData)
+        const asked = context.entitlements(values, { failed: true })
+        answer = await (context.unkept?.(asked) ?? asked)
+      } catch (error) {
+        // The stage's end waits for the log. While the stage runs, its
+        // function hears of the error at once, as the master may be away.
+        if (context.ended?.aborted === true)
+          await context
+            .keep?.('xcodebuild-archive', archiveLog)
+            .catch(() => undefined)
+        throw error
+      }
       if (answer.changed && answer.profiles != null) {
         context.log(
           'The master added the capabilities these entitlements need and made new profiles; archiving again\n',
