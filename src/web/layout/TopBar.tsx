@@ -37,14 +37,16 @@ function useScrolledPast(
 
 /**
  * The top bar: on narrow the back chevron (named by the parent crumb) and
- * the page's title once it scrolls away; the search capsule (⌘K / Ctrl K);
+ * the page's title once it scrolls away, or at once on a page that fills
+ * the window; the search capsule (⌘K / Ctrl K);
  * the cluster chips on the master; notifications; the account menu.
  */
 export function TopBar({ meta }: { meta: PageMeta }): JSX.Element {
   const { status, nav, openPalette } = useShell()
   const profile = useProfile()
   const bar = useRef<HTMLElement>(null)
-  const scrolled = useScrolledPast(bar, meta.title)
+  const past = useScrolledPast(bar, meta.title)
+  const scrolled = past || meta.fill === true
   const shortcut = paletteShortcut()
   const cluster = status?.cluster
   return (
