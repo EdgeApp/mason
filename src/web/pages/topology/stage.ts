@@ -41,6 +41,12 @@ const LETTER = 0.58
 const MARGIN = { wide: 30, narrow: 16 }
 /** The floating buttons' share of a window with room for them. */
 const TOOLS = 48
+/** Under the banners this much height is enough for the map, whatever they take. */
+const USABLE = 240
+/** A pane has slid in or out by then, and the banners beside it have their new place. */
+const PANE_MS = 600
+/** What one frame counts of that at most: a page that stands still draws the slide's end late. */
+const FRAME_MS = 50
 
 /** What covers the map's edges, which Fit and focus keep clear of. */
 export interface Insets {
@@ -50,6 +56,14 @@ export interface Insets {
   left: number
 }
 const NO_INSETS: Insets = { top: 0, right: 0, bottom: 0, left: 0 }
+const sameInsets = (a: Insets, b: Insets): boolean =>
+  a.top === b.top &&
+  a.right === b.right &&
+  a.bottom === b.bottom &&
+  a.left === b.left
+
+const sameCamera = (a: Camera, b: Camera): boolean =>
+  a.x === b.x && a.y === b.y && a.k === b.k
 
 /** Whether the viewer asked for less motion. */
 const calm = (): boolean =>
@@ -95,9 +109,21 @@ export class Stage {
   private limit: Limit
   /** Everything was in view and nobody has moved the map since. */
   private whole = true
+  /** What covered the edges when it was last fitted. */
+  private fittedIn = NO_INSETS
+  /** The viewer has moved the map, by hand or by a button, a key or a choice. */
+  private touched = false
+  /** The viewer has panned or zoomed since it was last fitted. */
+  private theirs = false
+  /** For so long yet, as the page draws, the banners move with a pane the map was fitted beside. */
+  private besideFor = 0
+  /** When the last frame was drawn. */
+  private stepped = 0
 
-  /** How far the banners reach down over the map now, which Fit keeps clear of; one that comes or goes moves nothing. */
+  /** How far the banners reach down over the map now, which Fit and a revealed object keep clear of. */
   bannersReach: () => number = () => 0
+  /** How much of the lower left corner the floating buttons take now. */
+  toolsCorner: () => { w: number; h: number } = () => ({ w: 0, h: 0 })
   /** Hears which things have left, whose elements may go. */
   onGone: (ids: string[]) => void = () => undefined
   /** Hears when the zoom reaches one of its ends, and leaves it. */
@@ -189,6 +215,7 @@ export class Stage {
     )
     if (held != null && next != null) {
       const { camera } = this.glide
+      this.touched = true
       this.whole = false
       this.glide.to(
         panned(
@@ -205,7 +232,7 @@ export class Stage {
       before.direction === layout.direction &&
       !inView(layout.bounds, this.glide.end, this.room())
     )
-      this.fit()
+      this.refit()
     if (atOnce) {
       this.writeAll()
       if (leaving.length > 0) this.forget(leaving)
@@ -234,24 +261,59 @@ export class Stage {
     }
   }
 
-  /** What covers the map's edges now; a map that showed whole shows whole beside it. */
-  cover(insets: Insets): void {
-    const same = (Object.keys(insets) as Array<keyof Insets>).every(
-      (side) => insets[side] === this.insets[side],
-    )
-    if (same) return
+  /** What the banners leave of a box. */
+  private clear(room: Box): Box {
+    const banners = Math.max(0, this.bannersReach() - room.y)
+    // All of it where they would leave no room, as on a phone on its side.
+    return banners < room.h / 2 || room.h - banners >= USABLE
+      ? { ...room, y: room.y + banners, h: room.h - banners }
+      : room
+  }
+
+  /**
+   * What covers the map's edges now. A pane that closes, or gives way to the
+   * other, leaves the map whole beside what is open, unless the viewer has
+   * panned or zoomed since it was last fitted. With `keep` that object stays
+   * in view, and nothing else moves for a pane that opens.
+   */
+  cover(insets: Insets, keep?: string): void {
+    const was = this.insets
+    if (sameInsets(insets, was)) return
     this.insets = insets
-    if (this.whole && this.layout != null) this.fit()
+    const closed =
+      (was.left > 0 && insets.left === 0) ||
+      (was.right > 0 && insets.right === 0)
+    const fits =
+      keep == null ? !this.whole || !sameInsets(insets, this.fittedIn) : closed
+    if (fits && !this.theirs) {
+      this.refit()
+      this.besideFor = PANE_MS
+      this.run()
+    } else if (keep != null) this.reveal(keep)
+  }
+
+  /**
+   * The banners over the map came, went or changed height: until the viewer
+   * has moved the map it makes room for them. From then on they move nothing,
+   * but for those that go along with a pane.
+   */
+  bannersMoved(): void {
+    if (!this.touched || (!this.theirs && this.besideFor > 0)) this.refit()
   }
 
   /** The window changed size: a map that showed whole shows whole at once. */
   resized(): void {
-    if (this.whole && this.layout != null) this.fit({ instant: true })
+    if (this.whole && this.layout != null) this.refit({ instant: true })
     else this.run()
   }
 
-  /** Everything in view. */
+  /** Everything in view, as the viewer asks for it; `instant` for the first drawing, which nobody did. */
   fit({ instant = false }: { instant?: boolean } = {}): void {
+    if (!instant) this.touched = true
+    this.refit({ instant })
+  }
+
+  private refit({ instant = false }: { instant?: boolean } = {}): void {
     if (this.layout == null) return
     const room = this.room()
     const wide = room.w > 480
@@ -259,21 +321,38 @@ export class Stage {
       room.x += TOOLS
       room.w -= TOOLS
     }
-    const banners = Math.max(0, this.bannersReach() - room.y)
-    // Not where that would leave the map no room, as on a phone on its side.
-    if (banners < room.h / 2) {
-      room.y += banners
-      room.h -= banners
-    }
-    this.go(
-      fitted(this.layout.bounds, room, wide ? MARGIN.wide : MARGIN.narrow),
-      { instant },
-    )
+    const { bounds } = this.layout
+    const clear = this.clear(room)
+    const margin = wide ? MARGIN.wide : MARGIN.narrow
+    let camera = fitted(bounds, clear, margin)
+    // A narrow window gives them their share only where something would lie under them.
+    if (!wide && this.underTools(camera, room))
+      camera = fitted(
+        bounds,
+        { ...clear, x: clear.x + TOOLS, w: clear.w - TOOLS },
+        margin,
+      )
+    // One that is there, or on its way, is left alone.
+    if (instant || !sameCamera(camera, this.glide.end))
+      this.go(camera, { instant })
     this.whole = true
+    this.theirs = false
+    this.fittedIn = this.insets
+  }
+
+  /** Whether anything would lie under the floating buttons. */
+  private underTools(camera: Camera, room: Box): boolean {
+    const { w, h } = this.toolsCorner()
+    return [...(this.layout?.boxes.values() ?? [])].some((one) => {
+      const box = onScreen(one, camera)
+      return box.x < room.x + w && box.y + box.h > room.y + room.h - h
+    })
   }
 
   /** Moves by so many pixels, under a hand or in a step. */
   pan(dx: number, dy: number, { eased = false } = {}): void {
+    this.touched = true
+    this.theirs = true
     if (eased) {
       this.whole = false
       this.glide.to(panned(this.glide.end, dx, dy), this.starting())
@@ -289,6 +368,8 @@ export class Stage {
       eased = false,
     }: { at?: { x: number; y: number }; eased?: boolean } = {},
   ): void {
+    this.touched = true
+    this.theirs = true
     const room = this.room()
     const corner = this.canvas?.getBoundingClientRect()
     const x = at == null ? room.x + room.w / 2 : at.x - (corner?.left ?? 0)
@@ -297,13 +378,29 @@ export class Stage {
     else this.put(zoomed(this.camera, factor, x, y))
   }
 
+  /** The viewer chose an object: it comes into view, and the map is theirs. */
+  choose(id: string): void {
+    this.touched = true
+    this.reveal(id)
+  }
+
   /** Brings an object into view, moving no further than that. */
   reveal(id: string): void {
     const box = this.layout?.boxes.get(id)
     if (box == null) return
     const { end } = this.glide
-    const camera = revealing(box, end, this.room())
-    if (camera !== end) this.go(camera)
+    const room = this.clear(this.room())
+    // Fitted beside what is open, the map is as it should be.
+    if (
+      this.whole &&
+      sameInsets(this.insets, this.fittedIn) &&
+      inView(box, end, room)
+    )
+      return
+    const camera = revealing(box, end, room)
+    if (camera === end) return
+    this.touched = true
+    this.go(camera)
   }
 
   /** A hand is on the map: the camera stays where it is. */
@@ -384,6 +481,8 @@ export class Stage {
     this.moment = undefined
     this.pictured = false
     const now = performance.now()
+    this.besideFor -= Math.min(FRAME_MS, this.besideFor, now - this.stepped)
+    this.stepped = now
     const { moved, gone } = this.movement.step(now)
     this.glide.step(now)
     if (moved.length > 0) this.writeMoved(moved, now)
@@ -393,6 +492,7 @@ export class Stage {
       this.movement.moving ||
       this.glide.moving ||
       this.turning != null ||
+      this.besideFor > 0 ||
       now < this.roomsUntil
     )
       this.run()
