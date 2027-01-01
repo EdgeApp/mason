@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { afterEach, beforeEach } from 'mocha'
 import { matchMedia } from '../../test/render.js'
 import { buildPool, devices, topology } from '../../test/topology.js'
+import { onScreen } from './camera.js'
 import { layOut, type Direction } from './layout.js'
 import { mapObjects, type MapObject } from './model.js'
 import { MOVE_MS } from './move.js'
@@ -47,8 +48,11 @@ describe('The map’s stage', () => {
     restore = []
   })
 
-  /** A stage in a window of 1200 by 800, showing those objects. */
-  function staged(first: MapObject[]): {
+  /** A stage in a window of 1200 by 800, or another size, showing those objects. */
+  function staged(
+    first: MapObject[],
+    [width, height]: [number, number] = [1200, 800],
+  ): {
     stage: Stage
     world: HTMLElement
     show: (next: MapObject[], direction?: Direction) => void
@@ -56,8 +60,8 @@ describe('The map’s stage', () => {
   } {
     const canvas = document.createElement('div')
     for (const [name, size] of [
-      ['clientWidth', 1200],
-      ['clientHeight', 800],
+      ['clientWidth', width],
+      ['clientHeight', height],
     ] as const)
       Object.defineProperty(canvas, name, { value: size })
     const world = document.createElement('div')
@@ -186,6 +190,123 @@ describe('The map’s stage', () => {
       assert(size >= sizes[n]!)
       assert(size - sizes[n]! < 0.15, `${sizes[n]} to ${size}`)
     }
+  })
+
+  /** What the map's objects take of the window, once it is at rest. */
+  const extent = (
+    stage: Stage,
+    shown: MapObject[],
+    direction: Direction = 'down',
+  ): { left: number; top: number; right: number; bottom: number } => {
+    frame(now + 1)
+    frame(now + 2 * MOVE_MS)
+    const { bounds } = layOut(shown, new Set(), direction)
+    const { x, y, w, h } = onScreen(bounds, stage.camera)
+    return { left: x, top: y, right: x + w, bottom: y + h }
+  }
+
+  it('U10 fits the map under the banners while they leave it a usable height, and behind them when not', () => {
+    const shown = objects()
+    const phone = staged(shown, [390, 720])
+    phone.stage.bannersReach = (): number => 400
+    phone.stage.fit()
+    assert(extent(phone.stage, shown).top >= 400, 'more than half, and room')
+    phone.stage.bannersReach = (): number => 500
+    phone.stage.fit()
+    assert(extent(phone.stage, shown).top < 400, 'no room under them')
+    const sideways = staged(shown, [800, 280])
+    sideways.stage.bannersReach = (): number => 130
+    sideways.stage.fit()
+    assert(extent(sideways.stage, shown).top >= 130)
+    sideways.stage.bannersReach = (): number => 150
+    sideways.stage.fit()
+    assert(extent(sideways.stage, shown).top < 130)
+  })
+
+  it('U9 stands a narrow map beside the floating buttons only where it would lie under them', () => {
+    const shown = objects()
+    const { stage } = staged(shown, [390, 720])
+    stage.toolsCorner = (): { w: number; h: number } => ({ w: 56, h: 0 })
+    stage.fit()
+    const free = extent(stage, shown)
+    assert(free.left < 56)
+    stage.toolsCorner = (): { w: number; h: number } => ({ w: 56, h: 700 })
+    stage.fit()
+    const beside = extent(stage, shown)
+    assert(beside.left >= 56, `${beside.left}`)
+    assert(beside.right <= 390)
+  })
+
+  it('U10 fits the map beside what is open as a pane closes or gives way, until the viewer pans or zooms', () => {
+    const shown = objects()
+    const filters = { top: 0, right: 0, bottom: 0, left: 272 }
+    const details = { top: 0, right: 368, bottom: 0, left: 0 }
+    const neither = { top: 0, right: 0, bottom: 0, left: 0 }
+    const { stage } = staged(shown, [768, 900])
+    const whole = (insets: typeof filters, what: string): void => {
+      const { left, top, right, bottom } = extent(stage, shown)
+      assert(left >= insets.left && right <= 768 - insets.right, what)
+      assert(top >= 0 && bottom <= 900, what)
+    }
+    const id = 'vm:tm-1'
+    stage.cover(filters)
+    whole(filters, 'the filters open')
+    stage.cover(details, id)
+    stage.choose(id)
+    whole(details, 'the details in their place')
+    stage.cover(filters)
+    whole(filters, 'the filters in theirs')
+    stage.cover(neither)
+    whole(neither, 'neither')
+    // Opened alone, the details move the map no further than the object needs.
+    const { k } = stage.camera
+    stage.cover(details, id)
+    stage.choose(id)
+    extent(stage, shown)
+    assert.equal(stage.camera.k, k)
+    stage.cover(neither)
+    whole(neither, 'and closed')
+    // The viewer's own view stays, until the map is fitted again.
+    for (const move of [
+      (): void => stage.pan(-40, 10),
+      (): void => stage.zoom(1.3),
+    ]) {
+      move()
+      extent(stage, shown)
+      const at = { ...stage.camera }
+      stage.cover(filters)
+      extent(stage, shown)
+      stage.cover(neither)
+      extent(stage, shown)
+      assert.deepEqual(stage.camera, at)
+      stage.fit()
+      stage.cover(filters)
+      whole(filters, 'fitted again')
+      stage.cover(neither)
+    }
+  })
+
+  it('U10 follows the banners that go along with a pane, and no others once an object was chosen', () => {
+    const shown = objects()
+    const { stage } = staged(shown, [768, 900])
+    stage.cover({ top: 0, right: 0, bottom: 0, left: 272 })
+    stage.cover({ top: 0, right: 368, bottom: 0, left: 0 }, 'master')
+    stage.choose('master')
+    stage.bannersReach = (): number => 500
+    frame(now + 50)
+    stage.bannersMoved()
+    assert(extent(stage, shown).top >= 500)
+    // A page that stood still draws the end of their way late.
+    frame(now + 2000)
+    stage.bannersReach = (): number => 600
+    stage.bannersMoved()
+    assert(extent(stage, shown).top >= 600)
+    for (let n = 0; n < 60; n++) frame(now + 16)
+    const at = { ...stage.camera }
+    stage.bannersReach = (): number => 300
+    stage.bannersMoved()
+    extent(stage, shown)
+    assert.deepEqual(stage.camera, at)
   })
 
   it('U9 cross-fades a turn for less motion, and a picture of the old map is all that fades out', () => {
