@@ -7,7 +7,7 @@
 // Motion is judged by the page's own clock, slowed to a tenth from here, so
 // that a machine that draws few frames still shows each move's way.
 import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync } from 'node:fs'
+import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
@@ -36,6 +36,7 @@ import {
   collectFrames,
   fill,
   holds,
+  joinRecordings,
   keepRecording,
   masterSignIn,
   pause,
@@ -65,6 +66,8 @@ const named = (name: string): (() => void) => {
 }
 
 const PASSWORD = 'Correct-Horse-9'
+/** The first administrator, whose browsers the pictures show. */
+const ADMIN = 'ada'
 const MAP = "document.querySelector('.m-topology__canvas')"
 const HOUR = 3_600_000
 
@@ -144,21 +147,27 @@ function travels(frames: Json[], id: string, axis: 0 | 1 | 2): void {
   }
 }
 
-/** Everything on the map is whole in the window, and nothing lies over anything else. */
+/** Everything on the map is whole in what the panes, the banners and the note leave of the window, and nothing lies over anything else, nor on a phone under the map's buttons. */
 const tidy = async (b: Browser, what: string): Promise<void> => {
   const wrong = JSON.parse(
     await value(
       b,
       `(() => {
         const map = ${MAP}.getBoundingClientRect()
-        const top = document.querySelector('.m-banners')?.getBoundingClientRect().bottom ?? map.top
+        const edge = (css, side, none) => document.querySelector(css)?.getBoundingClientRect()[side] ?? none
+        const top = Math.max(edge('.m-banners', 'bottom', map.top), edge('.m-topology__reaches:not([inert])', 'bottom', map.top))
+        const left = edge('.m-sidepane--left[data-open]', 'right', map.left)
+        const right = edge('.m-sidepane--right[data-open]', 'left', map.right)
         const all = [...document.querySelectorAll('[data-object]')].map((e) => [e.dataset.object, e.getBoundingClientRect()])
         const wrong = []
         for (const [id, r] of all) {
-          if (r.left < map.left || r.top < top || r.right > map.right || r.bottom > map.bottom) wrong.push(id + ' is out of view')
+          if (r.left < left || r.top < top || r.right > right || r.bottom > map.bottom) wrong.push(id + ' is out of view')
           for (const [other, o] of all)
             if (id < other && r.left < o.right - 0.5 && o.left < r.right - 0.5 && r.top < o.bottom - 0.5 && o.top < r.bottom - 0.5) wrong.push(id + ' lies over ' + other)
         }
+        const tools = document.querySelector('.m-topology__tools').getBoundingClientRect()
+        for (const [id, r] of innerWidth < 744 ? all : [])
+          if (r.left < tools.right && r.bottom > tools.top) wrong.push(id + ' lies under the buttons')
         if (all.length < 1) wrong.push('nothing is drawn')
         if (document.documentElement.scrollWidth > innerWidth) wrong.push('the page scrolls sideways')
         return JSON.stringify(wrong)
@@ -218,7 +227,7 @@ describe('The Topology page in a real browser', function () {
     name: string,
     node: RunningNode,
     size: string,
-    username = 'paul',
+    username = ADMIN,
   ): Promise<Browser> => {
     const b = await openBrowser({ daemon, wrapper }, name, node, size)
     open.push(b.close)
@@ -270,6 +279,7 @@ describe('The Topology page in a real browser', function () {
     const dir = path.join(root, name)
     const cloud = new TestCloud(dir)
     const c = await cluster(path.join(dir, 'cluster'), {
+      admin: ADMIN,
       engine: { binary: fakeEngineBinary(path.join(root, `${name}-bin`)) },
       // What this computer is doing is not the test's: see the readings below.
       master: { monitor: { platform: 'win32' } },
@@ -815,8 +825,89 @@ describe('The Topology page in a real browser', function () {
     assert.equal(await value(b, 'window.masonSamePage'), 'true', 'no reload')
   })
 
+  /** What the open details say. */
+  const PANE = "document.querySelector('.m-sidepane--right[data-open]')"
+  /** The title of the open details, once the one before has faded. */
+  const titled = async (b: Browser, name: string): Promise<void> =>
+    await holds(
+      b,
+      `${PANE}?.querySelector('h2').textContent === ${JSON.stringify(name)}`,
+      `the details of ${name}`,
+    )
+  /** Where the pane stands and how much of it shows; the page's own slides are ten times as long while it is read. */
+  const PANE_AT =
+    "const r = document.querySelector('.m-sidepane--right')?.getBoundingClientRect(); return { x: r?.x, y: r?.y }"
+  const slides = async (
+    b: Browser,
+    act: () => Promise<void>,
+    ms: number,
+    read = PANE_AT,
+    /** The durations that are drawn out. */
+    names = ['sheet-in', 'sheet-out'],
+  ): Promise<Json[]> => {
+    const list = JSON.stringify(names)
+    const last = async (seconds: string): Promise<void> =>
+      void (await b.script(
+        `for (const name of ${list}) document.documentElement.style.setProperty('--m-dur-' + name, '${seconds}')`,
+      ))
+    await last('2s')
+    await startFrames(b, read, ms)
+    await act()
+    const frames = await collectFrames(b)
+    await b.script(
+      `for (const name of ${list}) document.documentElement.style.removeProperty('--m-dur-' + name)`,
+    )
+    return frames
+  }
+  /** It went from one place to the other, through places between, and never past either. */
+  const slid = (
+    frames: Json[],
+    axis: 'x' | 'y',
+    [from, to]: [number, number],
+    what: string,
+  ): void => {
+    const at = frames
+      .map((frame) => frame[axis] as number | undefined)
+      .filter((one): one is number => one != null)
+    const way = at.map((one) => (one - from) / (to - from))
+    assert(
+      way.every((part) => part > -0.01 && part < 1.01),
+      `${what} never goes past: ${at.join(' ')}`,
+    )
+    assert(
+      way.some((part) => part > 0.05 && part < 0.95),
+      `${what} is seen on its way: ${at.join(' ')}`,
+    )
+    for (const [n, part] of way.entries())
+      assert(n === 0 || part >= way[n - 1]! - 0.001, `${what} goes on`)
+  }
+
+  /** Presses a filter's or a switch's label, by what it starts with. */
+  const tick = async (b: Browser, words: string): Promise<void> =>
+    void (await b.script(
+      `const label = [...document.querySelectorAll('.m-filters label')].find((e) => e.textContent.startsWith(${JSON.stringify(words)})); if (label == null) throw new Error('No ' + ${JSON.stringify(words)}); label.scrollIntoView({ block: 'nearest' }); label.querySelector('input').click()`,
+    ))
+  /** What the note over the map says; nothing while there is none. */
+  const noted = async (b: Browser, text: string | undefined): Promise<void> =>
+    await holds(
+      b,
+      `(document.querySelector('.m-topology__noted:not([inert]) .m-chip')?.textContent ?? 'none') === '${text ?? 'none'}'`,
+      `the note: ${text}`,
+    )
+  const NOTE_AT =
+    "const r = document.querySelector('.m-topology__note')?.getBoundingClientRect(); return { x: r?.x, y: r?.y }"
+  /** The ids of the objects on the map, in order of name. */
+  const ids = async (b: Browser): Promise<string[]> =>
+    JSON.parse(
+      await value(
+        b,
+        "JSON.stringify([...document.querySelectorAll('[data-object]:not([inert])')].map((e) => e.dataset.object).sort())",
+      ),
+    ) as string[]
+
   it('T3 only a master: its empty state, and a node paired from it; an engine that stops and a read that fails say so over the map, which stays', async () => {
     const c = await cluster(path.join(root, 't3', 'cluster'), {
+      admin: ADMIN,
       engine: { binary: fakeEngineBinary(path.join(root, 't3-bin')) },
     })
     open.push(async () => await c.close())
@@ -892,6 +983,10 @@ describe('The Topology page in a real browser', function () {
     const ENGINE = 'Test devices could not be read.'
     const READ = 'The topology could not be read again.'
     const box = `JSON.stringify(${object('master')}.getBoundingClientRect())`
+    // The note of a filter stands under the banners, and travels by one's height.
+    await tick(b, 'Free or idle')
+    await noted(b, '1 of 1')
+    await pause()
     const before = await value(b, box)
     let still = ''
     const engine = c.master.engine!
@@ -899,6 +994,7 @@ describe('The Topology page in a real browser', function () {
     const readings = monitors.own.bind(monitors)
     await record(b, 'topology-banner.mp4', async () => {
       await pause(500)
+      await startFrames(b, NOTE_AT, 6_000)
       await engine.stop()
       sendFakeFrontEvent(path.join(c.root, 'master-daemon'), {
         type: 'device.updated',
@@ -906,6 +1002,14 @@ describe('The Topology page in a real browser', function () {
       })
       await holds(b, `(${TITLES}).includes('${ENGINE}')`, 'the engine’s banner')
       await pause(900)
+      const along = await collectFrames(b)
+      slid(
+        along,
+        'y',
+        [along[0].y, along.at(-1).y],
+        'the note, as the banner comes',
+      )
+      assert(along.at(-1).y > along[0].y + 20, 'it stands under the banner')
       // Nobody has moved the map yet, so it has made room for the banner.
       assert.notEqual(await value(b, box), before)
       await tidy(b, 'under the banner')
@@ -935,60 +1039,89 @@ describe('The Topology page in a real browser', function () {
       await pause(900)
     })
     assert.equal(await value(b, box), still)
-  })
 
-  /** What the open details say. */
-  const PANE = "document.querySelector('.m-sidepane[data-open]')"
-  /** The title of the open details, once the one before has faded. */
-  const titled = async (b: Browser, name: string): Promise<void> =>
+    // On a phone three of them leave the lower part, which the map is fitted to.
+    const narrow = await signedIn('topology-t3-narrow', c.master, '390x844')
+    await narrow.open('/topology')
+    await drawn(narrow)
+    await engine.stop()
+    sendFakeFrontEvent(path.join(c.root, 'master-daemon'), {
+      type: 'device.updated',
+      device: 'any',
+    })
+    await holds(narrow, `(${TITLES}).includes('${ENGINE}')`, 'the engine’s')
+    monitors.own = (): never => {
+      throw new Error('Example failure')
+    }
     await holds(
-      b,
-      `${PANE}?.querySelector('h2').textContent === ${JSON.stringify(name)}`,
-      `the details of ${name}`,
+      narrow,
+      "document.querySelector('.m-banners__more')?.textContent === '+1 more notice'",
+      'the third is behind a button',
     )
-  /** Where the pane stands and how much of it shows; the page's own slides are ten times as long while it is read. */
-  const PANE_AT =
-    "const r = document.querySelector('.m-sidepane')?.getBoundingClientRect(); return { x: r?.x, y: r?.y }"
-  const slides = async (
-    b: Browser,
-    act: () => Promise<void>,
-    ms: number,
-  ): Promise<Json[]> => {
-    const last = async (seconds: string): Promise<void> =>
-      void (await b.script(
-        `for (const name of ['in', 'out']) document.documentElement.style.setProperty('--m-dur-sheet-' + name, '${seconds}')`,
-      ))
-    await last('2s')
-    await startFrames(b, PANE_AT, ms)
-    await act()
-    const frames = await collectFrames(b)
-    await b.script(
-      "for (const name of ['in', 'out']) document.documentElement.style.removeProperty('--m-dur-sheet-' + name)",
-    )
-    return frames
-  }
-  /** It went from one place to the other, through places between, and never past either. */
-  const slid = (
-    frames: Json[],
-    axis: 'x' | 'y',
-    [from, to]: [number, number],
-    what: string,
-  ): void => {
-    const at = frames
-      .map((frame) => frame[axis] as number | undefined)
-      .filter((one): one is number => one != null)
-    const way = at.map((one) => (one - from) / (to - from))
-    assert(
-      way.every((part) => part > -0.01 && part < 1.01),
-      `${what} never goes past: ${at.join(' ')}`,
-    )
-    assert(
-      way.some((part) => part > 0.05 && part < 0.95),
-      `${what} is seen on its way: ${at.join(' ')}`,
-    )
-    for (const [n, part] of way.entries())
-      assert(n === 0 || part >= way[n - 1]! - 0.001, `${what} goes on`)
-  }
+    await pause(900)
+    await tidy(narrow, 'under two banners')
+    // The button's words change as its width eases, with its banner's height.
+    const MORE =
+      "return { x: document.querySelector('.m-banners__more').getBoundingClientRect().width }"
+    for (const expanded of [true, false]) {
+      const frames = await slides(
+        narrow,
+        async () => await narrow.tap('.m-banners__more'),
+        3_000,
+        MORE,
+        ['base', 'fast'],
+      )
+      slid(frames, 'x', [frames[0].x, frames.at(-1).x], 'the button')
+      await pause(900)
+      assert.equal(
+        await value(narrow, `(${TITLES}).split('|').length`),
+        expanded ? '3' : '2',
+      )
+      await tidy(narrow, expanded ? 'under all three' : 'under two again')
+      if (expanded) await narrow.shot('topology-banners-narrow.png')
+    }
+
+    // On its side, and lower still, the same three leave every button in reach.
+    for (const size of ['844x390', '844x320']) {
+      const low = await signedIn(`topology-t3-${size}`, c.master, size)
+      monitors.own = readings
+      await low.open('/topology')
+      await drawn(low)
+      monitors.own = (): never => {
+        throw new Error('Example failure')
+      }
+      await holds(low, `(${TITLES}).includes('${READ}')`, 'its banners')
+      for (const expanded of [false, true]) {
+        if (expanded) await low.tap('.m-banners__more')
+        await pause(900)
+        assert.equal(
+          await value(
+            low,
+            `JSON.stringify([...document.querySelectorAll('.m-banners__more, .m-topology__open, .m-topology__tools > button')].map((e) => { const r = e.getBoundingClientRect(); return r.bottom <= ${MAP}.getBoundingClientRect().bottom && e.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) }))`,
+          ),
+          '[true,true,true,true,true,true]',
+          `${size} ${expanded ? 'expanded' : 'collapsed'}`,
+        )
+      }
+      // What does not fit scrolls.
+      const LAST =
+        "document.querySelector('.m-banners__list > .m-grow:last-child .m-banner')"
+      await low.script(
+        "document.querySelector('.m-banners__list').scrollTop = 999",
+      )
+      assert.equal(
+        await value(
+          low,
+          `${LAST}.getBoundingClientRect().bottom <= document.querySelector('.m-banners__more').getBoundingClientRect().top`,
+        ),
+        'true',
+        `${size} the last banner`,
+      )
+      await low.shot(`topology-banners-${size}.png`)
+      await low.tap('.m-banners__more')
+      await holds(low, `(${TITLES}).split('|').length === 2`, 'collapsed')
+    }
+  })
 
   it('T4 an object’s details: every kind and its link, its hour of load, one that goes, another person’s VM, and a sheet on a phone', async () => {
     const { c, master, devices, list, vm, boot, mesh } = await wholeCluster(
@@ -1074,13 +1207,17 @@ describe('The Topology page in a real browser', function () {
     const went = await slides(
       b,
       async () => {
-        await b.tap('.m-sidepane [aria-label="Close"]')
+        await b.tap('.m-sidepane--right [aria-label="Close"]')
         await holds(b, `${PANE} == null`, 'closed')
       },
       3_000,
     )
     slid(went, 'x', [stands, width], 'the pane, going')
-    await holds(b, "document.querySelector('.m-sidepane') == null", 'gone')
+    await holds(
+      b,
+      "document.querySelector('.m-sidepane--right') == null",
+      'gone',
+    )
     assert.equal(
       await value(b, `document.activeElement === ${object('master')}`),
       'true',
@@ -1143,7 +1280,7 @@ describe('The Topology page in a real browser', function () {
       await pause(1_500)
       await choose(b, 'account:example-cloud')
       await pause(1_500)
-      await b.tap('.m-sidepane [aria-label="Close"]')
+      await b.tap('.m-sidepane--right [aria-label="Close"]')
       await pause(1_200)
     })
 
@@ -1211,7 +1348,7 @@ describe('The Topology page in a real browser', function () {
     })
     await holds(
       narrow,
-      "document.querySelector('.m-sidepane') == null",
+      "document.querySelector('.m-sidepane--right') == null",
       'the sheet gone',
     )
     // Text twice the size: nothing scrolls sideways.
@@ -1304,5 +1441,550 @@ describe('The Topology page in a real browser', function () {
       ),
       'false',
     )
+
+    // On a phone it leaves a second banner: what is chosen stands clear of
+    // both, in the strip over the sheet.
+    await narrow.script("document.documentElement.style.fontSize = ''")
+    await narrow.open('/topology')
+    await drawn(narrow)
+    for (let n = 0; n < 2; n++) await narrow.tap('[aria-label="Zoom out"]')
+    await pause(900)
+    for (const id of [`device:phone@${mac}`, `device:robot@${mac}`, node]) {
+      await choose(narrow, id)
+      await pause(1200)
+      const [from, least, most, to] = JSON.parse(
+        await value(
+          narrow,
+          `JSON.stringify((() => { const all = [...document.querySelectorAll('.m-banners .m-banner')].map((e) => e.getBoundingClientRect().bottom), r = ${object(id)}.getBoundingClientRect(); return [Math.max(...all), r.top, r.bottom, ${PANE}.getBoundingClientRect().top] })())`,
+        ),
+      ) as [number, number, number, number]
+      assert(most - least <= to - from, `${id} fits: ${most - least}`)
+      assert(
+        least >= from && most <= to,
+        `${id} at ${least} to ${most}, between ${from} and ${to}`,
+      )
+      if (id === node) await narrow.shot('topology-details-two-banners.png')
+      await narrow.tap('.m-sidepane--right [aria-label="Close"]')
+      await holds(narrow, `${PANE} == null`, 'closed')
+    }
+  })
+
+  it('T5 the filters: what matches with its parents and how many, none, faint, spotlight, labels, the layout and scrolling; the pane, its button and the sheet on a phone', async () => {
+    const { c, devices, list, vm, mesh } = await wholeCluster('t5')
+    trust(wrapper, [c.master])
+    const [mac, linux] = [mesh('example-mac'), mesh('example-linux')]
+    devices.push(
+      phone('phone', mac),
+      phone('tablet', mac, { platform: 'ipados', lease: lease() }),
+      phone('robot', linux, { platform: 'android' }),
+      web('browser-1', mac, { lease: lease() }),
+      web('browser-2', mac),
+    )
+    list()
+    await vm('example tests')
+    const node = `node:${c.fingerprint('example-mac')}`
+    const robot = `device:robot@${linux}`
+    const tablet = `device:tablet@${mac}`
+    const used = [
+      `browsers:${c.fingerprint('example-mac')}`,
+      `device:browser-1@${mac}`,
+      tablet,
+      'master',
+      node,
+    ].sort()
+    const b = await signedIn('topology-t5', c.master, '1440x900')
+    await b.open('/topology')
+    await drawn(b)
+    await holds(b, `${object(robot)} != null`, 'the devices')
+    await pause()
+    const FILTERS = "document.querySelector('.m-sidepane--left[data-open]')"
+    const BUTTON =
+      "document.querySelector('.m-topology__opens:not([inert]) .m-topology__open')"
+    const all = await ids(b)
+    const total = all.length - 1
+    // Open from the start, it leaves the focus to the page, and the map the room beside it.
+    assert.equal(
+      await value(
+        b,
+        `${FILTERS} != null && ${BUTTON} == null && !${FILTERS}.contains(document.activeElement)`,
+      ),
+      'true',
+    )
+    await tidy(b, 'beside the filters')
+    await b.shot('topology-filters.png')
+
+    // In use: the rest travel into their parents, which stay, and the note counts.
+    const left = await slowed(b, async () => await tick(b, 'In use'))
+    travels(left, robot, 2)
+    assert.deepEqual(await ids(b), used)
+    await noted(b, `2 of ${total}`)
+    await tidy(b, 'only what is in use')
+    await press(b, 'Clear', '.m-topology__note')
+    await noted(b, undefined)
+    await pause()
+    assert.deepEqual(await ids(b), all)
+
+    // A search that finds nothing says so, under the master.
+    const find = '.m-filters input[aria-label="Find an object"]'
+    await fill(b, find, 'nothing like this')
+    await b.visible('Nothing matches')
+    await pause()
+    assert.deepEqual(await ids(b), ['master'])
+    await press(b, 'Clear filters', '.m-topology__empty:not([inert])')
+    await b.gone('Nothing matches')
+    assert.equal(await value(b, `document.querySelector('${find}').value`), '')
+    await fill(b, find, 'example robot')
+    await noted(b, `1 of ${total}`)
+    // A VM's system is a Linux by any name.
+    await fill(b, find, 'ubuntu linux')
+    await noted(b, `1 of ${total}`)
+    await fill(b, find, '')
+    await noted(b, undefined)
+    await pause()
+
+    // A match inside a folded branch is drawn, and the fold comes back with the rest.
+    const FOLD = `document.querySelector('[data-fold=${JSON.stringify(node)}]')`
+    await b.script(`${FOLD}.click()`)
+    await pause()
+    assert(!(await ids(b)).includes(tablet), 'folded')
+    await fill(b, find, 'example tablet')
+    await noted(b, `1 of ${total}`)
+    await pause()
+    assert.deepEqual(await ids(b), [tablet, 'master', node].sort())
+    assert.equal(await value(b, `${FOLD}.ariaExpanded`), 'true')
+    await tidy(b, 'opened down to the match')
+    const folds = await slowed(
+      b,
+      async () => await press(b, 'Clear', '.m-topology__note'),
+    )
+    travels(folds, tablet, 2)
+    assert.equal(await value(b, `${FOLD}.ariaExpanded`), 'false')
+    assert(!(await ids(b)).includes(tablet), 'folded again')
+    await b.script(`${FOLD}.click()`)
+    await pause()
+    await b.tap('[aria-label="Fit the whole map"]')
+    await pause()
+
+    // Kept faint, nothing moves: the rest fades where it stands, and back.
+    const FADES = `const e = ${object(robot)}; const at = /opacity\\(([\\d.]+)\\)/.exec(getComputedStyle(e).filter); return { faint: at == null ? 1 : Number(at[1]), x: e.style.transform }`
+    const faded = async (
+      act: () => Promise<void>,
+      way: [number, number],
+      what: string,
+    ): Promise<void> => {
+      const frames = await slides(b, act, 2_600, FADES, ['fast'])
+      slid(
+        frames.map(({ faint }) => ({ x: faint })),
+        'x',
+        way,
+        what,
+      )
+      assert.equal(new Set(frames.map(({ x }) => x)).size, 1, 'nothing moves')
+    }
+    await tick(b, 'Keep the rest, faint')
+    await faded(async () => await tick(b, 'In use'), [1, 0.28], 'faint')
+    assert.deepEqual(await ids(b), all)
+    assert.equal(
+      await value(
+        b,
+        "[...document.querySelectorAll('[data-object]:not([data-faint])')].map((e) => e.dataset.object).sort().join()",
+      ),
+      used.join(),
+    )
+    await faded(async () => await tick(b, 'In use'), [0.28, 1], 'and back')
+    await tick(b, 'Keep the rest, faint')
+
+    // The spotlight dims all but the selection's family.
+    await tick(b, 'Spotlight the selection')
+    await b.script(`${object(node)}.click()`)
+    await holds(
+      b,
+      `${object(robot)}.matches('[data-faint]') && ![${JSON.stringify(node)}, ${JSON.stringify(tablet)}, 'master'].some((id) => document.querySelector('[data-object=' + JSON.stringify(id) + ']').matches('[data-faint]'))`,
+      'the spotlight',
+    )
+    await b.command('pressKey', { key: 'Escape' })
+    await holds(b, "document.querySelector('[data-faint]') == null", 'off')
+    await tick(b, 'Spotlight the selection')
+    await pause()
+
+    // A group grows open; a label's line comes as everything travels to its new place.
+    const GROUP = `return { y: [...document.querySelectorAll('.m-expander')].at(-1).getBoundingClientRect().height }`
+    const grown = await slides(
+      b,
+      async () => await press(b, 'Labels', '.m-filters'),
+      2_600,
+      GROUP,
+      ['base'],
+    )
+    slid(grown, 'y', [grown[0].y, grown.at(-1).y], 'the group')
+    const placed = await slowed(b, async () => await tick(b, 'State in words'))
+    travels(placed, node, 1)
+    await holds(b, `${object(tablet)}.textContent.includes('Taken')`, 'words')
+    await tidy(b, 'with a line more')
+    await tick(b, 'Address')
+    await pause()
+    await tidy(b, 'with every line')
+    await tick(b, 'Address')
+    await tick(b, 'State in words')
+    await pause()
+
+    // The layout is one setting with the button that turns the map.
+    const pressed = async (label: string): Promise<string> =>
+      await value(
+        b,
+        `document.querySelector('.m-filters [aria-label="${label}"] [aria-pressed=true]').textContent`,
+      )
+    for (const [words, other] of [
+      ['Top to bottom', 'Turn the map left to right'],
+      ['Left to right', 'Turn the map top to bottom'],
+    ] as const) {
+      await press(b, words, '.m-filters')
+      await holds(
+        b,
+        `document.querySelector('[aria-label="${other}"]') != null`,
+        words,
+      )
+      assert.equal(await pressed('Layout'), words)
+    }
+    await pause()
+    await tidy(b, 'turned')
+
+    // Scrolling does as it is told.
+    const camera = async (): Promise<string[]> =>
+      (
+        await value(
+          b,
+          "/translate\\((.+)\\) scale\\((.+)\\)/.exec(document.querySelector('.m-topology__world').style.transform).slice(1).join('|')",
+        )
+      ).split('|')
+    for (const [words, zooms] of [
+      ['Pans', false],
+      ['Zooms', true],
+      ['Auto', true],
+    ] as const) {
+      await press(b, words, '.m-filters')
+      assert.equal(await pressed('Scrolling'), words)
+      const [, was] = await camera()
+      const at = await middle(b, 'master')
+      await b.script(
+        `${MAP}.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: ${at.x}, clientY: ${at.y}, deltaY: -100 }))`,
+      )
+      await pause(200)
+      assert.equal((await camera())[1] !== was, zooms, words)
+    }
+    await b.tap('[aria-label="Fit the whole map"]')
+    await pause()
+
+    // The pane slides away and the map's buttons with it, as its own button fades in with the count.
+    await tick(b, 'In use')
+    await noted(b, `2 of ${total}`)
+    const EDGES = `const at = (css) => document.querySelector(css)?.getBoundingClientRect().x; return { x: at('.m-sidepane--left'), y: at('.m-topology__tools') }`
+    const edge = Number(await value(b, `${FILTERS}.getBoundingClientRect().x`))
+    const tools = Number(
+      await value(
+        b,
+        "document.querySelector('.m-topology__tools').getBoundingClientRect().x",
+      ),
+    )
+    const wide = 17 * 16
+    const away = await slides(
+      b,
+      async () => await b.tap('[aria-label="Hide the filters"]'),
+      3_000,
+      EDGES,
+    )
+    slid(away, 'x', [edge, edge - wide], 'the filters, going')
+    slid(away, 'y', [tools, tools - wide], 'the buttons beside them')
+    await holds(
+      b,
+      `${BUTTON}?.ariaLabel === 'Filters, 1 active' && document.activeElement === ${BUTTON}`,
+      'the button, its count and the focus',
+    )
+    await pause()
+    await tidy(b, 'the filters closed')
+    await b.shot('topology-filters-closed.png')
+    const back = await slides(
+      b,
+      async () => await b.tap('.m-topology__open'),
+      3_000,
+      EDGES,
+    )
+    slid(back, 'x', [edge - wide, edge], 'the filters, coming')
+    await holds(b, `${BUTTON} == null`, 'no button beside an open pane')
+    await press(b, 'Clear', '.m-topology__note')
+    await pause()
+
+    // At its own speed.
+    await b.command('startRecording', 'topology-filters-wide')
+    await pause(700)
+    await tick(b, 'In use')
+    await pause(1_500)
+    await press(b, 'Clear', '.m-topology__note')
+    await pause(1_200)
+    await tick(b, 'Keep the rest, faint')
+    await tick(b, 'In use')
+    await pause(1_300)
+    await press(b, 'Clear', '.m-topology__note')
+    await tick(b, 'Keep the rest, faint')
+    await pause(900)
+    await tick(b, 'Spotlight the selection')
+    await b.script(`${object(node)}.click()`)
+    await pause(1_500)
+    await b.tap('.m-sidepane--right [aria-label="Close"]')
+    await tick(b, 'Spotlight the selection')
+    await pause(900)
+    await tick(b, 'State in words')
+    await pause(1_200)
+    await press(b, 'Node platform', '.m-filters')
+    await pause(900)
+    await b.tap('[aria-label="Hide the filters"]')
+    await pause(1_300)
+    await b.command('stopRecording')
+
+    // Without room for both, one pane closes as the other opens.
+    const medium = await signedIn('topology-t5-medium', c.master, '768x900')
+    await medium.open('/topology')
+    await drawn(medium)
+    assert.equal(
+      await value(medium, `${FILTERS} == null && ${BUTTON} != null`),
+      'true',
+      'closed at first',
+    )
+    await medium.command('startRecording', 'topology-filters-medium')
+    await pause(600)
+    await medium.tap('.m-topology__open')
+    await holds(medium, `${FILTERS} != null`, 'the filters')
+    await pause(900)
+    await medium.script(`${object(robot)}.click()`)
+    await holds(medium, `${FILTERS} == null && ${PANE} != null`, 'one of them')
+    await pause(1_000)
+    await tidy(medium, 'beside the details, which took the filters’ place')
+    const spot = await middle(medium, robot)
+    const limit = Number(
+      await value(medium, `${PANE}.getBoundingClientRect().left`),
+    )
+    assert(spot.x < limit, `${spot.x} is in view, left of ${limit}`)
+    // The banner keeps its words: under the button, and not a column of letters.
+    const [buttonEnds, top, height] = JSON.parse(
+      await value(
+        medium,
+        `JSON.stringify((() => { const at = document.querySelector('.m-banners').getBoundingClientRect(); return [${BUTTON}.getBoundingClientRect().bottom, at.top, at.height] })())`,
+      ),
+    ) as [number, number, number]
+    assert(top >= buttonEnds, `${top} is under the button, ${buttonEnds}`)
+    assert(height < 130, `the banner is ${height} px high`)
+    await medium.tap('.m-topology__open')
+    await holds(medium, `${FILTERS} != null && ${PANE} == null`, 'the other')
+    await pause(1_000)
+    await tidy(medium, 'beside the filters, which took the details’ place')
+    await medium.command('stopRecording')
+
+    // A phone: the icon alone, and the app's sheet.
+    const narrow = await signedIn('topology-t5-narrow', c.master, '390x844')
+    await narrow.open('/topology')
+    await drawn(narrow)
+    assert.equal(
+      await value(
+        narrow,
+        `${BUTTON}.querySelector('.m-icon').nextSibling.nodeType === 1 && ${BUTTON}.getBoundingClientRect().top >= document.querySelector('.m-banners').getBoundingClientRect().bottom`,
+      ),
+      'true',
+      'no word, and under the banners',
+    )
+    await narrow.command('startRecording', 'topology-filters-narrow')
+    await pause(600)
+    await narrow.tap('.m-topology__open')
+    await holds(
+      narrow,
+      "document.querySelector('dialog[open] .m-filters') != null",
+      'the sheet',
+    )
+    await pause(900)
+    assert.equal(
+      await value(
+        narrow,
+        "getComputedStyle(document.querySelector('dialog[open] .m-formsheet'), '::before').height",
+      ),
+      '5px',
+      'its grabber is whole',
+    )
+    await tick(narrow, 'In use')
+    const shows = (words: string): string =>
+      `[...document.querySelectorAll('dialog[open] .m-formsheet__foot .m-btn--primary .m-arrive')].at(0)?.textContent === '${words}'`
+    await holds(narrow, shows('Show 2'), 'how many')
+    await pause(700)
+    await narrow.shot('topology-filters-narrow.png')
+    await narrow.tap('dialog[open] .m-formsheet__foot .m-btn--primary')
+    await holds(
+      narrow,
+      `document.querySelector('dialog') == null && document.activeElement === ${BUTTON}`,
+      'closed, the focus back on the button',
+    )
+    await noted(narrow, `2 of ${total}`)
+    await pause(1_000)
+    await narrow.command('stopRecording')
+    await tidy(narrow, 'on a phone')
+    for (const [name, page] of [
+      ['a phone', narrow],
+      ['a small window', medium],
+    ] as const) {
+      if (page === narrow) await page.tap('.m-topology__open')
+      await page.script("document.documentElement.style.fontSize = '200%'")
+      await pause()
+      assert.equal(
+        await value(
+          page,
+          "(() => { const body = document.querySelector('dialog[open] .m-formsheet__body, .m-sidepane--left .m-sidepane__body'); return document.documentElement.scrollWidth <= innerWidth && body.scrollWidth <= body.clientWidth })()",
+        ),
+        'true',
+        `text at 200% on ${name}`,
+      )
+    }
+    joinRecordings(
+      [
+        'topology-filters-wide',
+        'topology-filters-medium',
+        'topology-filters-narrow',
+      ],
+      'topology-filters-motion.mp4',
+      { w: 1440, h: 900 },
+    )
+  })
+
+  it('T6 a cluster of 300 objects stays as smooth, next to one of 50', async () => {
+    const { c, devices, list, mesh } = await wholeCluster('t6')
+    trust(wrapper, [c.master])
+    const nodes = [mesh('example-mac'), mesh('example-linux')]
+    const b = await signedIn('topology-t6', c.master, '1440x900')
+    /** What each scripted move costs: every frame's length and the script run in it. */
+    const MOVES: Record<string, { frames: number; act: string }> = {
+      pan: {
+        frames: 90,
+        act: `if (n === 0) send(map, 'pointerdown', 0); else if (n === 89) send(window, 'pointerup', 0); else send(window, 'pointermove', 90 * Math.sin(n / 14))`,
+      },
+      zoom: {
+        frames: 90,
+        act: `map.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, clientX: middle, clientY: 500, deltaY: n % 30 < 15 ? -3 : 3 }))`,
+      },
+      fold: {
+        frames: 60,
+        act: `if (n % 30 === 0) document.querySelector('[data-fold^="node:"]').click()`,
+      },
+      filter: {
+        frames: 60,
+        act: `if (n % 30 === 0) [...document.querySelectorAll('.m-filters label')].find((e) => e.textContent.startsWith('In use')).querySelector('input').click()`,
+      },
+    }
+    const median = (list: number[]): number =>
+      [...list].sort((x, y) => x - y)[Math.floor(list.length / 2)]!
+    const mean = (list: number[]): number =>
+      list.reduce((x, y) => x + y, 0) / list.length
+    type Cost = Record<string, { frame: number[]; script: number[] }>
+    const cost: Record<number, Cost> = { 50: {}, 300: {} }
+    const views: Record<number, number> = {}
+    for (const size of [50, 300, 50, 300, 50, 300]) {
+      // What the cluster has without them is the same for both.
+      devices.length = 0
+      list()
+      await b.open('/topology')
+      await drawn(b)
+      const own = (await ids(b)).length
+      for (let n = own; n < size; n++)
+        devices.push(
+          phone(
+            `phone-${n}`,
+            nodes[n % 2]!,
+            n % 5 === 0 ? { lease: lease() } : {},
+          ),
+        )
+      list()
+      await b.open('/topology')
+      await drawn(b)
+      await holds(
+        b,
+        `document.querySelectorAll('[data-object]').length === ${size}`,
+        `${size} objects`,
+      )
+      await b.script(`
+        window.masonFrame = requestAnimationFrame.bind(window)
+        window.masonSpent = 0
+        window.requestAnimationFrame = (draw) => window.masonFrame((at) => { const from = performance.now(); draw(at); window.masonSpent += performance.now() - from })`)
+      await pause(1_000)
+      views[size] = Number(
+        await value(
+          b,
+          `[...document.querySelectorAll('[data-object]')].filter((e) => { const r = e.getBoundingClientRect(); return r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight }).length`,
+        ),
+      )
+      for (const [name, { frames, act }] of Object.entries(MOVES)) {
+        await b.script(`
+          const map = ${MAP}
+          const middle = 900
+          const send = (on, type, by) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'mouse', button: 0, clientX: middle + by, clientY: 850 }))
+          const state = { done: false, frame: [], script: [] }
+          window.masonCost = state
+          let n = 0
+          let last
+          const step = (at) => {
+            if (last != null) { state.frame.push(at - last); state.script.push(window.masonSpent) }
+            last = at
+            window.masonSpent = 0
+            if (n >= ${frames}) { state.done = true; return }
+            const from = performance.now()
+            ${act}
+            window.masonSpent += performance.now() - from
+            n += 1
+            window.masonFrame(step)
+          }
+          window.masonFrame(step)`)
+        await holds(b, 'window.masonCost.done', `${name} at ${size}`)
+        const taken = JSON.parse(
+          await value(b, 'JSON.stringify(window.masonCost)'),
+        ) as { frame: number[]; script: number[] }
+        const sum = (cost[size]![name] ??= { frame: [], script: [] })
+        sum.frame.push(...taken.frame)
+        sum.script.push(...taken.script)
+        await pause(600)
+      }
+    }
+    const grows = views[300]! / views[50]!
+    const rows = Object.keys(MOVES).map((name) => {
+      const [few, many] = [cost[50]![name]!, cost[300]![name]!]
+      return {
+        name,
+        few: median(few.frame),
+        many: median(many.frame),
+        frame: median(many.frame) / median(few.frame),
+        fewScript: mean(few.script),
+        manyScript: mean(many.script),
+        script: mean(many.script) / mean(few.script),
+      }
+    })
+    writeFileSync(
+      path.join(artifacts!, 'topology-scale.log'),
+      [
+        '# The Topology page at 50 and at 300 objects, on one machine in one run, three times each in turn',
+        `# In view: ${views[50]} and ${views[300]} objects, ${grows.toFixed(2)} times as many`,
+        '# The ratios decide: the frame at most 1.5 for pan and zoom, the script at most as the objects in view',
+        'move\tframe_50_ms\tframe_300_ms\tframe_ratio\tscript_50_ms\tscript_300_ms\tscript_ratio',
+        ...rows.map((row) =>
+          [
+            row.name,
+            row.few.toFixed(1),
+            row.many.toFixed(1),
+            row.frame.toFixed(2),
+            row.fewScript.toFixed(2),
+            row.manyScript.toFixed(2),
+            row.script.toFixed(2),
+          ].join('\t'),
+        ),
+        '',
+      ].join('\n'),
+    )
+    for (const row of rows) {
+      if (row.name !== 'pan' && row.name !== 'zoom') continue
+      assert(row.frame <= 1.5, `${row.name}: a frame is ${row.frame} times`)
+      assert(row.script <= grows, `${row.name}: the script ${row.script} times`)
+    }
   })
 })

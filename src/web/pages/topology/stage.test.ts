@@ -271,6 +271,78 @@ describe('The map’s stage', () => {
     assert.deepEqual(stage.camera, at)
   })
 
+  it('U10 puts a chosen object in the strip between the banners and the sheet, when it fits, and keeps it there', () => {
+    const shown = objects()
+    const boxes = layOut(shown, new Set(), 'down').boxes
+    const SHEET = 400
+    const id = 'vm:tm-1'
+    /** Where the object stands on a phone whose banners reach so far down, its sheet open. */
+    const at = (stage: Stage): { top: number; bottom: number } => {
+      extent(stage, shown)
+      const { y, h } = onScreen(boxes.get(id)!, stage.camera)
+      return { top: y, bottom: y + h }
+    }
+    const opened = (reach: number): Stage => {
+      const { stage } = staged(shown, [390, 720])
+      stage.bannersReach = (): number => reach
+      stage.fit()
+      stage.cover({ top: 0, right: 0, bottom: SHEET, left: 0 }, id)
+      stage.choose(id)
+      return stage
+    }
+    const { h } = onScreen(boxes.get(id)!, opened(0).camera)
+    // Two pixels to spare, where the map itself has the banners' share too.
+    const strip = 720 - SHEET - h - 2
+    const snug = at(opened(strip))
+    assert(snug.top >= strip, `${snug.top} is under ${strip}`)
+    assert(snug.bottom <= 720 - SHEET, `${snug.bottom}`)
+    // One that does not fit there is in view above the sheet, behind them.
+    const large = at(opened(strip + 4))
+    assert(large.top < strip + 4 && large.bottom <= 720 - SHEET)
+
+    // The buttons under the banners leave it the place between them.
+    const { w } = onScreen(boxes.get(id)!, opened(0).camera)
+    const { stage: beside } = staged(shown, [390, 720])
+    beside.bannersReach = (): number => strip + 44
+    const between = { top: strip, left: 56, right: 390 - 56 - w - 2 }
+    beside.besideButtons = (): typeof between => between
+    beside.fit()
+    beside.cover({ top: 0, right: 0, bottom: SHEET, left: 0 }, id)
+    beside.choose(id)
+    const put = at(beside)
+    assert(put.top >= strip && put.bottom <= 720 - SHEET)
+    const { x } = onScreen(boxes.get(id)!, beside.camera)
+    assert(x >= 56 && x + w <= 390 - between.right, `${x}`)
+
+    // Banners that come while it is open move it only as far as that takes.
+    const stage = opened(0)
+    at(stage)
+    stage.bannersReach = (): number => strip
+    stage.bannersMoved()
+    const kept = at(stage)
+    assert(kept.top >= strip && kept.bottom <= 720 - SHEET)
+    stage.bannersReach = (): number => 0
+    const held = { ...stage.camera }
+    stage.bannersMoved()
+    at(stage)
+    assert.deepEqual(stage.camera, held, 'and none that go')
+    // Nor any once the viewer has moved the map, or closed the details.
+    for (const leave of [
+      (): void => stage.pan(0, -5),
+      (): void => stage.cover({ top: 0, right: 0, bottom: SHEET + 1, left: 0 }),
+    ]) {
+      stage.choose(id)
+      leave()
+      at(stage)
+      const left = { ...stage.camera }
+      stage.bannersReach = (): number => strip
+      stage.bannersMoved()
+      at(stage)
+      assert.deepEqual(stage.camera, left)
+      stage.bannersReach = (): number => 0
+    }
+  })
+
   it('U9 cross-fades a turn for less motion, and a picture of the old map is all that fades out', () => {
     const faded = calmed()
     const { stage, world, show, element } = staged(objects({ vms: [] }))
