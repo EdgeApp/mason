@@ -206,7 +206,11 @@ export const PAGE_ROUTES: readonly PageRoute[] = [
   // signed-in viewer's own.
   { path: '/search', permission: 'builds.read' },
   { path: '/account' },
-  { path: '/nodes', permission: 'nodes.read', masterOnly: true },
+  {
+    path: ['/nodes', '/topology'],
+    permission: 'nodes.read',
+    masterOnly: true,
+  },
   {
     path: ['/cloud', '/settings', '/backups'],
     permission: 'settings.read',

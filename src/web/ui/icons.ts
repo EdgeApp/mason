@@ -7,6 +7,10 @@
 // 10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7, by fontTools.subset with this
 // table's code points and flavor='woff2', layout_features=[], name_IDs=['*'],
 // notdef_outline=True. The same version keeps every earlier glyph as it is.
+// `graph_2_turned` is not one of its symbols: it is `graph_2` with its outline
+// and its variations' deltas turned a quarter anticlockwise about its middle,
+// added before the cut at a code point no symbol uses (HVAR dropped, as every
+// glyph is one em wide).
 export const icons = {
   search: 0xe8b6,
   notifications: 0xe7f4,
@@ -94,6 +98,11 @@ export const icons = {
   extension: 0xe87b,
   label: 0xe892,
   tune: 0xe429,
+  graph_2: 0xf39f,
+  graph_2_turned: 0xf8fc,
+  remove: 0xe15b,
+  rotate_90_degrees_ccw: 0xe418,
+  left_panel_close: 0xf717,
 } as const
 
 export type IconName = keyof typeof icons
