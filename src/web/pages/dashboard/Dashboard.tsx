@@ -1093,9 +1093,12 @@ export function DashboardPage({
                     Retry
                   </Button>
                 }
-              >
-                {read.error.message}
-              </EmptyState>
+                detail={
+                  <SwapText text={read.error.message}>
+                    <p>{read.error.message}</p>
+                  </SwapText>
+                }
+              />
             </section>
           ) : (
             <Loading />

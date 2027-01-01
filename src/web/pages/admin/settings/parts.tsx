@@ -17,6 +17,7 @@ import { FormError } from '../../../ui/Field.js'
 import { Icon } from '../../../ui/Icon.js'
 import type { IconName } from '../../../ui/icons.js'
 import { SkeletonText } from '../../../ui/Skeleton.js'
+import { SwapText } from '../nodes/parts.js'
 
 /** A day without its clock: `Today`, `Nov 1`, or `2025-11-01` in another year. */
 export const day = (at: number, now = Date.now()): string =>
@@ -71,7 +72,8 @@ export function SettingsCard({
 
 /**
  * A card's read: a skeleton while it loads, the error with Retry when it
- * failed, else its content.
+ * failed, else its content. Failing again for another reason, the new one
+ * fades in over the old while the height eases; Retry stays, and keeps focus.
  */
 export function Read<T>({
   read,
@@ -87,9 +89,11 @@ export function Read<T>({
   if (read.error != null)
     return (
       <div className="m-card__body m-stack m-settings__failed">
-        <FormError>
-          {what} could not be read: {read.error.message}
-        </FormError>
+        <SwapText text={read.error.message}>
+          <FormError>
+            {what} could not be read: {read.error.message}
+          </FormError>
+        </SwapText>
         <Button
           variant="secondary"
           size="sm"

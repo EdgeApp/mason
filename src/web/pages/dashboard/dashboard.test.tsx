@@ -21,6 +21,7 @@ import {
   where,
   type Reply,
 } from '../../test/render.js'
+import { swaps } from '../../test/nodes.js'
 import { gaugeTone } from '../../ui/StatTile.js'
 import {
   dashboardPath,
@@ -892,9 +893,20 @@ describe('Projects & apps', () => {
     await screen.findByRole('heading', {
       name: 'Projects & apps could not be read',
     })
-    screen.getByText('The database is locked')
+    const reason = screen.getByText('The database is locked')
+    const retry = screen.getByRole('button', { name: 'Retry' })
+    retry.focus()
+    // Failing again for another reason, only the reason swaps.
+    failing.node.set('/api/v2/dashboard', {
+      status: 500,
+      body: { error: 'The disk is full' },
+    })
+    await act(async () => retry.click())
+    assert(swaps(await screen.findByText('The disk is full')))
+    assert(!reason.isConnected)
+    assert(document.activeElement === retry, 'Retry stays, and keeps focus')
     failing.node.set('/api/v2/dashboard', answer())
-    await act(async () => screen.getByRole('button', { name: 'Retry' }).click())
+    await act(async () => retry.click())
     await screen.findByRole('region', { name: 'Summary' })
     void app
   })
