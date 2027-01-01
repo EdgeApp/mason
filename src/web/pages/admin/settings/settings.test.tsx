@@ -1146,7 +1146,12 @@ describe('Settings → API keys', () => {
       fireEvent.click(box)
     assert.ok(groups().every(([, , checked]) => checked.every((on) => !on)))
     fireEvent.click(within(sheet).getByRole('button', { name: 'Create key' }))
-    within(sheet).getByText('Pick at least one permission')
+    // It grows in under the list, rather than appearing at once.
+    assert(
+      within(sheet)
+        .getByText('Pick at least one permission')
+        .closest('.m-settings__perms > .m-grow[data-open]') != null,
+    )
     assert.equal(create.bodies.length, 0)
     // Changing the role resets the checks to that role's set.
     fireEvent.change(within(sheet).getByLabelText('Role'), {
@@ -1209,7 +1214,11 @@ describe('Settings → API keys', () => {
     fireEvent.click(
       within(sheet).getByRole('switch', { name: 'Limit permissions' }),
     )
-    await within(sheet).findByRole('group', { name: 'Test devices' })
+    const group = await within(sheet).findByRole('group', {
+      name: 'Test devices',
+    })
+    // The list grows in under the switch, and one list fades into the next.
+    assert(group.closest('.m-resize > .m-swap')?.closest('.m-grow') != null)
     const storage = (): string[] | null => {
       const group = within(sheet).queryByRole('group', {
         name: 'Test storage',

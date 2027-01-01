@@ -196,6 +196,8 @@ export async function cluster(
   options: {
     workers?: WorkerSpec[]
     coWorker?: boolean
+    /** The first administrator's username, for a test whose pictures show it. */
+    admin?: string
     master?: Partial<NodeOptions>
     masterOptions?: NodeOptions['masterOptions']
     /** The master node's printer, which its own lines go through; quiet by default. */
@@ -287,7 +289,7 @@ export async function cluster(
     master.master!.database,
     master.master!.keys,
     {
-      username: 'paul',
+      username: options.admin ?? 'paul',
       clientHash: await clientPasswordHash('Correct-Horse-9', parameters),
       clientParameters: parameters,
       apiKey: true,
