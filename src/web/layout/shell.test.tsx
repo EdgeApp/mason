@@ -66,6 +66,7 @@ describe('The app shell’s navigation per node and role', () => {
         'Artifacts',
         'Install apps',
         'Devices',
+        'Topology',
         'Cloud',
         'Nodes',
         'Test devices',
@@ -78,7 +79,7 @@ describe('The app shell’s navigation per node and role', () => {
     )
     const current = sidebar().querySelector('[aria-current="page"]')!
     assert.equal(current.textContent!.slice(1), 'Nodes')
-    assert.equal(rail().querySelectorAll('.m-rail__item').length, 12)
+    assert.equal(rail().querySelectorAll('.m-rail__item').length, 13)
     assert.equal(
       rail().querySelector('[aria-current="page"]')!.textContent!.slice(1),
       'Nodes',
@@ -103,6 +104,7 @@ describe('The app shell’s navigation per node and role', () => {
     assert.deepEqual(texts(sheet.querySelectorAll('.m-list__title')), [
       'Artifacts',
       'Devices',
+      'Topology',
       'Cloud',
       'Nodes',
       'Test devices',
