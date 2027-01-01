@@ -610,7 +610,7 @@ func TestStart_ReadinessRetryWaitsForItsOwnMarker(t *testing.T) {
 	t.Setenv("WDA_FAKE_MARKER_DELAY", "1500ms")
 	var r *Runner
 	markers := func() int {
-		data, _ := os.ReadFile(filepath.Join(r.buildDir, "logs", "runner.log"))
+		data, _ := os.ReadFile(r.runnerLog())
 		return strings.Count(string(data), "ServerURLHere->")
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -681,7 +681,7 @@ func TestRunnerRestart_KeepsTheLog(t *testing.T) {
 	if err := r.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	logPath := filepath.Join(r.buildDir, "logs", "runner.log")
+	logPath := r.runnerLog()
 	if _, err := r.logFile.WriteString("Test crashed with signal kill\n"); err != nil {
 		t.Fatal(err)
 	}

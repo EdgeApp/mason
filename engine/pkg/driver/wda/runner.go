@@ -108,7 +108,7 @@ type Runner struct {
 	restartRun  *restartRun
 	lastRestart *restartRun
 	// logStart is where the current start attempt's output begins in
-	// runner.log: earlier attempts and starts append before it, and their
+	// runnerLog: earlier attempts and starts append before it, and their
 	// ready marker and address are not this attempt's.
 	logStart int64
 }
@@ -292,8 +292,16 @@ func (r *Runner) Start(ctx context.Context) error {
 	return r.start(ctx, false)
 }
 
+// runnerLog is the file this phone's WDA writes to, and a start reads to see
+// how it went. Each phone has its own: phones of one team and iOS version share
+// the build directory, and a start that read another phone's output would take
+// that phone's failure for its own.
+func (r *Runner) runnerLog() string {
+	return filepath.Join(r.buildDir, "logs", "runner-"+r.deviceUDID+".log")
+}
+
 // start is Start under ctx, the context WDA's xcodebuild runs under. A
-// restart appends to runner.log, which holds why the WDA before it went;
+// restart appends to the phone's log (runnerLog), which holds why the WDA before it went;
 // otherwise the first attempt starts the log afresh.
 //
 // A restart reuses what the first start found, none of which changes
@@ -317,7 +325,7 @@ func (r *Runner) start(ctx context.Context, restart bool) error {
 		r.prepareRun()
 	}
 
-	logPath := filepath.Join(r.buildDir, "logs", "runner.log")
+	logPath := r.runnerLog()
 
 	if restart {
 		if f, ferr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); ferr == nil {
@@ -576,7 +584,7 @@ func waitWDAReady(ctx context.Context, baseURL, startID string) error {
 // for stallDetectWindow) it stops the xcodebuild subprocess and returns
 // an error tagged for retry. Caller (Start) owns the retry decision.
 //
-// truncate starts runner.log afresh; otherwise the attempt appends to it.
+// truncate starts the log afresh; otherwise the attempt appends to it.
 // Either way only what this attempt writes is read for its startup.
 func (r *Runner) startOnce(ctx context.Context, xctestrun, logPath string, attempt int, truncate bool) error {
 	// Write this runner's copy of the xctestrun each attempt: each attempt
@@ -819,11 +827,12 @@ func (r *Runner) stopProcess() {
 // prepareRun readies the build directory for a run: it removes the result
 // bundles and xctestrun copies of earlier runs that died without Stop, the
 // DerivedData/Logs/Test of runs that predate -resultBundlePath (neither is
-// read again), stamps the build as in use, and prunes sibling builds
-// unused for DefaultMaxAge.
+// read again) and the logs of phones that have not run for a week, stamps the
+// build as in use, and prunes sibling builds unused for DefaultMaxAge.
 func (r *Runner) prepareRun() {
 	xcodecache.RemoveOrphanResults(r.buildDir)
 	xcodecache.RemoveOrphanRunXctestruns(filepath.Join(r.derivedDataPath(), "Build", "Products"))
+	removeOldLogs(filepath.Join(r.buildDir, "logs"))
 	// Another runner on this build (a second device of the same iOS
 	// version) may be running xcodebuild, which keeps a log store in
 	// Logs/Test; only an unheld build's is left over.
@@ -834,6 +843,20 @@ func (r *Runner) prepareRun() {
 		r.releaseUse = xcodecache.StampUse(r.buildDir, r.seq)
 	}
 	xcodecache.PruneBuildCache(filepath.Dir(r.buildDir), r.buildDir, xcodecache.DefaultMaxAge, false)
+}
+
+// runnerLogMaxAge is how long a phone's log is kept after its last line.
+const runnerLogMaxAge = 7 * 24 * time.Hour
+
+// removeOldLogs removes the WDA logs in dir last written over runnerLogMaxAge
+// ago. Each simulator has a log too, and most are made for one run.
+func removeOldLogs(dir string) {
+	logs, _ := filepath.Glob(filepath.Join(dir, "runner*.log"))
+	for _, log := range logs {
+		if info, err := os.Stat(log); err == nil && time.Since(info.ModTime()) > runnerLogMaxAge {
+			_ = os.Remove(log)
+		}
+	}
 }
 
 // wdaTestArgs is the xcodebuild test-without-building command line that
