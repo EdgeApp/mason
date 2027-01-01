@@ -97,3 +97,39 @@
 @media (max-width: 46.49em), (max-height: 31.24em) and (max-width: 79.99em) {
   .m-topology__tools { left: var(--m-space-4); bottom: var(--m-space-4); }
 }
+
+/* An object's details (SidePane). What floats over the map goes along with
+   the pane's edge, in the pane's own time: the banners beside it, and the
+   map's buttons above it where it is a sheet. */
+.m-fill:has(> .m-topology) > .m-fill__over { transition: right var(--m-dur-sheet-out) var(--m-ease-exit); }
+.m-topology__tools { transition: transform var(--m-dur-sheet-out) var(--m-ease-exit), opacity var(--m-dur-fast) var(--m-ease-stiff), visibility 0s; }
+@media (min-width: 46.5em) and (min-height: 31.25em), (min-width: 80em) {
+  .m-fill:has(> .m-topology > .m-sidepane--right[data-open]) > .m-fill__over { right: calc(var(--m-sidepane-width) + var(--m-space-5)); transition: right var(--m-dur-sheet-in) var(--m-ease-gentle); }
+}
+@media (max-width: 46.49em), (max-height: 31.24em) and (max-width: 79.99em) {
+  .m-topology:has(> .m-sidepane[data-open]) .m-topology__tools { transform: translateY(calc(-1 * var(--m-details-sheet, 0px))); transition: transform var(--m-dur-sheet-in) var(--m-ease-gentle), opacity var(--m-dur-fast) var(--m-ease-stiff), visibility 0s; }
+}
+/* Between the banners and the sheet there may be no room for them. */
+.m-topology[data-tight]:has(> .m-sidepane[data-open]) .m-topology__tools { transform: none; opacity: 0; visibility: hidden; transition: opacity var(--m-dur-instant) var(--m-ease-exit), visibility 0s var(--m-dur-instant); }
+/* With less motion they fade in where they now stand. */
+@media (prefers-reduced-motion: reduce) {
+  .m-fill:has(> .m-topology) > .m-fill__over { transition: none; }
+  .m-fill:has(> .m-topology > .m-sidepane[data-open]) > .m-fill__over { animation: m-fade-in var(--m-dur-fast) ease-out; }
+  .m-topology:has(> .m-sidepane) .m-topology__tools { transition: none; animation: m-fade-in var(--m-dur-fast) ease-out; }
+  .m-topology:not([data-tight]):has(> .m-sidepane[data-open]) .m-topology__tools { transition: none; animation: m-fade-back var(--m-dur-fast) ease-out; }
+}
+.m-details { --m-gap: var(--m-space-6); }
+.m-details__part { display: flex; flex-direction: column; gap: var(--m-space-3); min-width: 0; }
+.m-details__part > h3 { margin: 0; font-weight: 600; color: var(--m-text-secondary); }
+.m-details__part > p { margin: 0; }
+.m-details__plate { position: relative; display: grid; place-items: center; flex: none; border-radius: 28%; background: var(--m-fill); color: var(--m-text-secondary); }
+.m-details__said { flex: 1; min-width: 0; }
+.m-details__link { padding: 0; border: 0; background: none; font: inherit; color: var(--m-text-link); text-align: start; overflow-wrap: anywhere; }
+.m-details__link:hover { color: var(--m-text-link-hover); text-decoration: underline; text-underline-offset: 2px; }
+.m-details__figures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--m-space-4); margin: 0; font-size: 0.875rem; font-variant-numeric: tabular-nums; }
+.m-details__figures dt { font-size: 0.8125rem; color: var(--m-text-secondary); }
+.m-details__figures dd { margin: 0; }
+.m-details__bar { display: flex; flex-direction: column; gap: var(--m-space-2); }
+.m-details__under { margin: 0 calc(-1 * var(--m-space-3)); }
+.m-details__under .m-list__row { min-height: var(--m-target-min); gap: var(--m-space-3); padding: var(--m-space-2) var(--m-space-3); border-top: 0; border-radius: var(--m-radius-md); flex-wrap: nowrap; }
+.m-details__under .m-list__end { width: auto; max-width: 55%; }

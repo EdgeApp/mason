@@ -6,6 +6,7 @@ import {
   CLOUD_BUDGET_PATH,
   TOPOLOGY_PATH,
   type Topology,
+  type TopologyLoad,
 } from '../../../shared/api/index.js'
 import {
   PRINCIPALS_PATH,
@@ -24,7 +25,8 @@ import {
   type Harness,
   type Reply,
 } from '../../test/render.js'
-import { workerNode } from '../../test/nodes.js'
+import { nodeHour, nodeReading, workerNode } from '../../test/nodes.js'
+import { triggerResize } from '../../test/setup.js'
 import {
   browser,
   devices,
@@ -697,6 +699,541 @@ describe('The Topology page', () => {
       wide()
     }
   })
+
+  const LOAD = `${TOPOLOGY_PATH}/load`
+  const hour = (): TopologyLoad => ({
+    monitor: nodeReading(),
+    history: nodeHour(),
+  })
+  const loads = (app: Harness): string[] =>
+    app.node.requests
+      .filter((request) => request.startsWith(`GET ${LOAD}?`))
+      .map((request) => request.slice(`GET ${LOAD}?`.length))
+  const pane = (): HTMLElement | null =>
+    document.querySelector<HTMLElement>('.m-sidepane')
+  const choose = (id: string): void => void fireEvent.click(object(id))
+  /** What the open details hold, a heading or a fact's name at a time. */
+  const sections = (): string[] =>
+    [
+      ...pane()!.querySelectorAll(
+        '.m-sidepane__body :is(.m-callout, h3, .m-load, a.m-btn)',
+      ),
+    ].map((one) =>
+      one.classList.contains('m-load')
+        ? 'graph'
+        : one.classList.contains('m-callout')
+          ? 'warning'
+          : one.textContent!,
+    )
+  const title = (): string => pane()!.querySelector('h2')!.textContent!
+
+  it('U10 opens a node’s details: its sections in order, its load and its link', async () => {
+    const app = open(topology(), undefined, { [LOAD]: hour() })
+    await map()
+    await settled()
+    choose('node:fp-mac')
+    const region = screen.getByRole('region', { name: 'example-mac' })
+    assert(document.activeElement === region.querySelector('h2'))
+    within(region.querySelector<HTMLElement>('header')!).getByText('Node')
+    within(region.querySelector<HTMLElement>('header')!).getByText('Idle')
+    // Until the hour is read, its skeleton, and a dash for each figure.
+    within(region).getByRole('status', { name: 'Loading the last hour' })
+    assert.equal(within(region).getAllByText('—').length, 3)
+    await within(region).findByRole('img', { name: /^CPU 12%/ })
+    await until(() => sections().includes('graph'), 'the graph')
+    within(region).getByRole('group', { name: 'Show in the graph' })
+    within(region).getByText('Still to do: Accept the Android SDK licences')
+    assert.deepEqual(sections(), [
+      'warning',
+      'graph',
+      'Details',
+      'Devices (1)',
+      'Browser pools (1)',
+      'Open in Nodes',
+    ])
+    assert.equal(
+      within(region)
+        .getByRole('link', { name: 'Open in Nodes' })
+        .getAttribute('href'),
+      '/nodes#node-1',
+    )
+    assert.deepEqual(loads(app), ['node=fp-mac'])
+  })
+
+  it('U10 closes by Escape, Close and a press on the map, and gives the object the focus', async () => {
+    open(topology(), undefined, { [LOAD]: hour() })
+    const canvas = await map()
+    const id = 'node:fp-mac'
+    const closings: Array<[string, () => void]> = [
+      [
+        'Escape in the details',
+        (): void =>
+          void fireEvent.keyDown(document.activeElement!, { key: 'Escape' }),
+      ],
+      [
+        'Escape on the map',
+        (): void => {
+          act(() => canvas.focus())
+          fireEvent.keyDown(canvas, { key: 'Escape' })
+        },
+      ],
+      ['Close', (): void => press('Close')],
+      ['a press on the map', (): void => void fireEvent.click(canvas)],
+    ]
+    for (const [what, close] of closings) {
+      choose(id)
+      assert(pane() != null, what)
+      close()
+      assert.equal(pane(), null, what)
+      assert.equal(object(id).getAttribute('aria-pressed'), 'false', what)
+      assert(document.activeElement === object(id), what)
+    }
+    // From one of the map's buttons too, which keeps its focus.
+    choose(id)
+    const fit = screen.getByRole('button', { name: 'Fit the whole map' })
+    act(() => fit.focus())
+    fireEvent.keyDown(fit, { key: 'Escape' })
+    assert.equal(pane(), null)
+    assert(document.activeElement === fit)
+  })
+
+  it('U10 ends the reading of a point with the first Escape, and closes with the next', async () => {
+    open(topology(), undefined, { [LOAD]: hour() })
+    await map()
+    choose('node:fp-mac')
+    const plot = await until(
+      () => pane()!.querySelector('.m-load__plot') != null,
+      'the graph',
+    ).then(() => pane()!.querySelector<HTMLElement>('.m-load__plot')!)
+    act(() => plot.focus())
+    fireEvent.keyDown(plot, { key: 'ArrowLeft' })
+    assert(pane()!.querySelector('.m-load__box') != null, 'a point is read')
+    fireEvent.keyDown(plot, { key: 'Escape' })
+    assert(pane() != null, 'the details stay')
+    fireEvent.keyDown(plot, { key: 'Escape' })
+    assert.equal(pane(), null)
+  })
+
+  it('U10 reads a load only of what has one, every half minute while it shows', async () => {
+    topologyTiming.loadMs = 40
+    const app = open(topology(), undefined, { [LOAD]: hour() })
+    await map()
+    for (const id of [
+      'account:example-cloud',
+      'pool:example-build',
+      'browsers:fp-mac',
+      'device:phone-1@mesh-mac',
+      'machine:22',
+    ])
+      choose(id)
+    within(pane()!).getByText('No load figures: the machine is not up yet.')
+    await wait(60)
+    assert.deepEqual(loads(app), [])
+    choose('master')
+    await until(() => loads(app).length > 2, 'read again')
+    assert.deepEqual([...new Set(loads(app))], ['master=1'])
+    hide(true)
+    await wait(60)
+    const before = loads(app).length
+    await wait(100)
+    assert.equal(loads(app).length, before, 'none while hidden')
+    hide(false)
+    await until(() => loads(app).length > before, 'and again once shown')
+    press('Close')
+    await wait(60)
+    const last = loads(app).length
+    await wait(100)
+    assert.equal(loads(app).length, last, 'none once closed')
+  })
+
+  it('U10 shows no figures of a node that goes offline, before its load is read again', async () => {
+    const app = open(topology(), undefined, { [LOAD]: hour() })
+    await map()
+    choose('node:fp-mac')
+    await within(pane()!).findByRole('img', { name: /^CPU 12%/ })
+    const offline = workerNode({
+      fingerprint: 'fp-mac',
+      name: 'example-mac',
+      meshName: 'mesh-mac',
+      status: 'offline',
+    })
+    app.node.set(TOPOLOGY_PATH, topology({ nodes: [offline] }))
+    act(() => app.invalidations.invalidate('status'))
+    const figures = pane()!.querySelector<HTMLElement>('.m-details__figures')!
+    await until(
+      () => within(figures).queryAllByText('—').length === 3,
+      'a dash for each',
+      4000,
+    )
+    within(pane()!).getByText('No readings while the node is offline.')
+    assert.deepEqual(loads(app), ['node=fp-mac'], 'not read again')
+  })
+
+  it('U10 says a load that could not be read, and reads it again on Retry', async () => {
+    const app = open(topology(), undefined, {
+      [LOAD]: { status: 500, body: { error: 'Locked' } },
+    })
+    await map()
+    choose('vm:tm-1')
+    const alert = await within(pane()!).findByRole('alert')
+    assert.match(alert.textContent!, /Locked/)
+    assert.equal(within(pane()!).getAllByText('—').length, 3)
+    app.node.set(LOAD, hour())
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+    await within(pane()!).findByRole('img', { name: /^CPU 12%/ })
+    assert.deepEqual(loads(app), ['vm=tm-1', 'vm=tm-1'])
+  })
+
+  it('U10 shows a lease and the next reservation by their holders’ names, or why not', async () => {
+    topologyTiming.loadMs = 40
+    const start = new Date()
+    start.setHours(start.getHours() + 2)
+    const held = phone({
+      lease: { ...lease('sub-x'), label: 'example flow' },
+      reservations: [
+        {
+          holder: 'sub-nobody',
+          startsAt: start.toISOString(),
+          expiresAt: new Date(start.getTime() + 45 * 60_000).toISOString(),
+        },
+      ],
+    })
+    let answer = (): void => undefined
+    let refused = true
+    const app = open(
+      topology(),
+      { devices: [held] },
+      {
+        [PRINCIPALS_PATH]: () =>
+          new Promise<Response>((resolve) => {
+            answer = (): void =>
+              resolve(
+                refused
+                  ? Response.json({ error: 'Locked' }, { status: 500 })
+                  : Response.json({ 'sub-x': 'Example Holder' }),
+              )
+          }),
+      },
+    )
+    await map()
+    choose('device:phone-1@mesh-mac')
+    const body = within(pane()!)
+    assert.equal(
+      (
+        await body.findAllByRole('status', {
+          name: 'Loading the holder’s name',
+        })
+      ).length,
+      2,
+    )
+    body.getByText('example flow')
+    body.getByText(/ left · until \d\d:\d\d$/)
+    body.getByText(/ for 45 m$/)
+    assert.deepEqual(sections(), [
+      'Current lease',
+      'Details',
+      'Upcoming reservation',
+      'Open in Test devices',
+    ])
+    answer()
+    await until(
+      () => body.queryAllByText('Could not be read').length === 2,
+      'both unread',
+    )
+    // It is asked for again by itself; one with no name is called what it is.
+    refused = false
+    await until(() => reads(app, PRINCIPALS_PATH) > 1, 'asked again')
+    answer()
+    await body.findByText('Example Holder')
+    body.getByText('sub-nobody')
+  })
+
+  it('U10 shows an account’s own spend over everyone’s, once it is read', async () => {
+    let answer = (_reply: Response): void => undefined
+    open(topology(), undefined, {
+      [CLOUD_BUDGET_PATH]: () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve
+        }),
+    })
+    await map()
+    choose('account:example-cloud')
+    const body = within(pane()!)
+    body.getByRole('status', { name: 'Loading the month’s spend' })
+    await act(async () =>
+      answer(
+        Response.json({
+          monthly: 200,
+          spent: 80,
+          byAccount: {
+            'example-cloud': { total: 61.8, categories: {} },
+          },
+        }),
+      ),
+    )
+    await body.findByText('$61.80 spent here this month')
+    body.getByRole('img', { name: '40% of the monthly budget spent' })
+    assert.deepEqual(sections(), [
+      'Budget',
+      'Details',
+      'Browser pools (1)',
+      'VM pools (1)',
+      'Open in Cloud',
+    ])
+    cleanup()
+    // An older master's has neither; one that could not be read says so.
+    open(topology(), undefined, { [CLOUD_BUDGET_PATH]: { monthly: 200 } })
+    await map()
+    choose('account:example-cloud')
+    await within(pane()!).findByText('$200 a month for all accounts')
+    assert.equal(pane()!.querySelector('.m-progress'), null)
+    cleanup()
+    open()
+    await map()
+    choose('account:example-cloud')
+    await within(pane()!).findByText('Could not be read')
+  })
+
+  it('U10 goes from object to object by its rows and its parent, and opens what is folded over one', async () => {
+    open(topology(), undefined, { [LOAD]: hour() })
+    await map()
+    await settled()
+    choose('browsers:fp-mac')
+    assert.equal(title(), 'Browsers on example-mac')
+    press('Hide what is under example-mac')
+    await until(() => object('browsers:fp-mac') == null, 'folded')
+    assert.equal(title(), 'Browsers on example-mac', 'its details stay')
+    fireEvent.click(
+      within(pane()!).getByRole('button', { name: 'example-mac' }),
+    )
+    assert.equal(title(), 'example-mac')
+    assert.equal(object('node:fp-mac').getAttribute('aria-pressed'), 'true')
+    // Focus was on the row, which went: it is on the title.
+    fireEvent.click(
+      within(pane()!).getByRole('button', { name: /^Example phone/ }),
+    )
+    assert.equal(title(), 'Example phone')
+    const id = 'device:phone-1@mesh-mac'
+    assert(object(id) != null, 'unfolded')
+    assert.equal(object(id).getAttribute('aria-pressed'), 'true')
+    press('Close')
+    assert(document.activeElement === object(id))
+  })
+
+  it('U10 says an object that goes while its details are open, which stay', async () => {
+    topologyTiming.pollMs = 40
+    const app = open(topology(), undefined, { [LOAD]: hour() })
+    await map()
+    choose('vm:tm-1')
+    await within(pane()!).findByRole('img', { name: /^CPU 12%/ })
+    app.node.set(TOPOLOGY_PATH, topology({ vms: [] }))
+    await within(pane()!).findByText('This is no longer in the cluster.')
+    assert.equal(title(), 'example tests')
+    within(pane()!).getByText('tm-1')
+    assert.deepEqual(sections(), ['warning', 'Details'])
+    // Its state's place stays in the head, empty, for the pill to fade out over.
+    const state = pane()!.querySelector(
+      '.m-sidepane__head > .m-resize--width:not(:first-child)',
+    )
+    assert.equal(state?.querySelector('.m-arrive')?.textContent, '')
+    const seen = loads(app).length
+    await wait(100)
+    assert.equal(loads(app).length, seen)
+    assert(pane() != null)
+    press('Close')
+    assert.equal(pane(), null)
+    assert(document.activeElement === (await map()))
+  })
+
+  it('U10 gives a manager no link to another person’s VM, and no word of what it is for', async () => {
+    const other = topologyVm({ id: 'tm-2', mine: false, purpose: undefined })
+    open(
+      topology({ vms: [topologyVm(), other] }),
+      undefined,
+      { [LOAD]: hour() },
+      'manager',
+    )
+    await map()
+    choose('vm:tm-2')
+    assert.equal(title(), 'VM')
+    await within(pane()!).findByRole('img', { name: /^CPU 12%/ })
+    assert.equal(pane()!.querySelector('a'), null)
+    choose('vm:tm-1')
+    assert.equal(title(), 'example tests')
+    within(pane()!).getByRole('link', { name: 'Open in VMs' })
+  })
+
+  /** Gives the details that size, on a map 800 px high with buttons 150 px high. */
+  const sized = (size: { width: number; height: number }): (() => void) => {
+    const heights = { 'm-topology': 800, 'm-topology__tools': 150 }
+    const proto = window.HTMLElement.prototype
+    const was = ['offsetWidth', 'offsetHeight'].map(
+      (name) => [name, Object.getOwnPropertyDescriptor(proto, name)] as const,
+    )
+    for (const [name, value] of [
+      ['offsetWidth', size.width],
+      ['offsetHeight', size.height],
+    ] as const)
+      Object.defineProperty(proto, name, {
+        configurable: true,
+        get(this: HTMLElement): number {
+          if (this.classList.contains('m-sidepane')) return value
+          return name === 'offsetWidth'
+            ? 0
+            : (heights[this.className as keyof typeof heights] ?? 0)
+        },
+      })
+    return (): void => {
+      // Another suite may have left the page without them.
+      for (const [name, old] of was)
+        if (old == null) Reflect.deleteProperty(proto, name)
+        else Object.defineProperty(proto, name, old)
+    }
+  }
+  /** Where an object's middle is drawn, by the camera and its own place. */
+  const middle = (id: string): { x: number; y: number } => {
+    const numbers = (element: HTMLElement): number[] =>
+      (element.style.transform.match(/-?\d[\d.e-]*/g) ?? []).map(Number)
+    const [x = NaN, y = NaN, k = NaN] = numbers(world())
+    // jsdom writes a second length of 0 by leaving it out.
+    const [left = NaN, top = 0] = numbers(object(id))
+    return { x: x + left * k, y: y + top * k }
+  }
+
+  /** Banners that reach `px` down over the map. */
+  const reach = (px: number): void => {
+    const over = document.querySelector<HTMLElement>('.m-fill__over')!
+    const banners = over.appendChild(document.createElement('div'))
+    banners.className = 'm-banners'
+    banners.getBoundingClientRect = (): DOMRect =>
+      new window.DOMRect(0, 0, 1200, px)
+    over.replaceChildren(banners)
+    act(() => triggerResize(over, px))
+  }
+
+  it('U10 keeps the object in view beside the details, and over them on a phone', async () => {
+    const restore = sized({ width: 900, height: 600 })
+    try {
+      open(topology(), undefined, { [LOAD]: hour() })
+      await map()
+      await settled()
+      const far = objects()
+        .map((one) => one.dataset.object!)
+        .reduce((a, b) => (middle(a).x > middle(b).x ? a : b))
+      assert(middle(far).x > 300)
+      press('Fit the whole map')
+      await wait(MOVE_MS + 100)
+      const whole = world().style.transform
+      choose(far)
+      await wait(MOVE_MS + 100)
+      assert(middle(far).x < 300, String(middle(far).x))
+      // Nobody has panned or zoomed: closing them shows all of it again.
+      press('Close')
+      await wait(MOVE_MS + 100)
+      assert.equal(world().style.transform, whole)
+      // A view of the viewer's own stays.
+      choose(far)
+      press('Zoom out')
+      await wait(MOVE_MS + 100)
+      const at = world().style.transform
+      press('Close')
+      await wait(MOVE_MS + 100)
+      assert.equal(world().style.transform, at)
+      cleanup()
+      const media = matchMedia(narrow)
+      try {
+        open(topology(), undefined, { [LOAD]: hour() })
+        await map()
+        await settled()
+        const low = objects()
+          .map((one) => one.dataset.object!)
+          .reduce((a, b) => (middle(a).y > middle(b).y ? a : b))
+        assert(middle(low).y > 200)
+        choose(low)
+        const room = document.querySelector<HTMLElement>('.m-topology')!
+        // The map's buttons stand over the sheet.
+        assert.equal(room.style.getPropertyValue('--m-details-sheet'), '600px')
+        await wait(MOVE_MS + 100)
+        assert(middle(low).y < 200, String(middle(low).y))
+        assert(!room.hasAttribute('data-tight'))
+        // Nor is there room for them under a banner, which the next object keeps clear of.
+        reach(80)
+        assert(room.hasAttribute('data-tight'))
+        choose('master')
+        await wait(MOVE_MS + 100)
+        const { y } = middle('master')
+        assert(
+          y > 80 && y < 200,
+          `${y}: ${object('master').style.transform} in ${world().style.transform}`,
+        )
+        press('Close')
+        assert.equal(room.style.getPropertyValue('--m-details-sheet'), '0px')
+      } finally {
+        media()
+      }
+    } finally {
+      restore()
+    }
+  })
+
+  it('U10 makes room for a banner that comes after the map, until the viewer has moved it', async () => {
+    open(topology(), { devices: [] })
+    await map()
+    await wait(MOVE_MS + 100)
+    const fitted = world().style.transform
+    reach(120)
+    // It eases there.
+    assert.equal(world().style.transform, fitted)
+    await wait(MOVE_MS + 100)
+    const beside = world().style.transform
+    assert.notEqual(beside, fitted)
+    reach(0)
+    await wait(MOVE_MS + 100)
+    assert.equal(world().style.transform, fitted)
+  })
+
+  it('U10 leaves a map the viewer has moved where it is when a banner comes', async () => {
+    const moves: Array<[string, () => void]> = [
+      ['zoom', (): void => press('Zoom in')],
+      ['Fit', (): void => press('Fit the whole map')],
+      [
+        'turn',
+        (): void =>
+          press(
+            screen.queryByRole('button', {
+              name: 'Turn the map left to right',
+            }) == null
+              ? 'Turn the map top to bottom'
+              : 'Turn the map left to right',
+          ),
+      ],
+      ['fold', (): void => press('Hide what is under example-mac')],
+      ['a choice', (): void => choose('master')],
+      [
+        'pan',
+        (): void =>
+          void fireEvent.keyDown(
+            document.querySelector('.m-topology__canvas')!,
+            {
+              key: 'ArrowLeft',
+            },
+          ),
+      ],
+    ]
+    for (const [what, move] of moves) {
+      open(topology(), undefined, { [LOAD]: hour() })
+      await map()
+      await settled()
+      move()
+      await wait(MOVE_MS + 100)
+      const at = world().style.transform
+      reach(120)
+      await wait(MOVE_MS + 100)
+      assert.equal(world().style.transform, at, what)
+      cleanup()
+      localStorage.clear()
+    }
+  }).timeout(20_000)
 
   it('U9 opens for managers, and for nobody else', async () => {
     open(topology(), { devices: [] }, {}, 'manager')
