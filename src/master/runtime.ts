@@ -944,6 +944,7 @@ export class Master {
             .pools()
             .filter((pool) => pool.account === id)
             .map((pool) => `pool ${pool.name}`),
+          ...this.pools.usedBy(id),
           ...this.cloudHosts.usedBy(id),
           ...this.testStorage.usedBy(id),
           ...this.testMachines.usedBy(id),

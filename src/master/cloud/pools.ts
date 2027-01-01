@@ -45,6 +45,7 @@ import {
   takeBrowsers,
 } from '../nodeBrowsers.js'
 import { imageById, imageMinimums } from '../../vmhost/images.js'
+import { madeBy, readMade, type MadeWith } from './madeWith.js'
 import { poolCap } from './poolCap.js'
 import { PoolRoom, type PoolCount } from './poolRoom.js'
 import type { TesterPool } from '../machines/providers.js'
@@ -768,14 +769,17 @@ export class PoolMachineMissing extends Error {}
  * Whether test machines are made in a pool: it is labelled `tester`, and its
  * machines are neither for browsers nor NoMac's, where the label does nothing.
  */
-const servesTests = (pool: PoolSetting): boolean =>
+const servesTests = (
+  pool: Pick<PoolSetting, 'labels' | 'browsers' | 'provider'>,
+): boolean =>
   pool.labels.includes(TESTER_LABEL) &&
   !isBrowserPool(pool) &&
   pool.provider !== 'nomac'
 
 /** Whether a pool makes test machines and runs no builds; its `setup` label still counts. */
-const testsOnly = (pool: PoolSetting): boolean =>
-  servesTests(pool) && !pool.labels.includes(BUILDER_LABEL)
+const testsOnly = (
+  pool: Pick<PoolSetting, 'labels' | 'browsers' | 'provider'>,
+): boolean => servesTests(pool) && !pool.labels.includes(BUILDER_LABEL)
 
 /** A pool machine as a public address's lease names it: by its `cloud_machines` id. */
 const poolHolder = (id: number): LeaseHolder => ({
@@ -930,6 +934,8 @@ interface MachineRow {
   release_via: 'create-failed' | null
   /** 1 when it was made for a browser pool: it takes no stage, and offers its pool's browsers. */
   browsers: 0 | 1
+  /** What it was made with (`MadeWith`, JSON); none for a machine from before. */
+  made_with: string | null
 }
 
 /** A pool machine, as `GET /api/v2/cloud/pools` lists it. */
@@ -1759,6 +1765,73 @@ export class Pools {
   }
 
   /**
+   * What a machine was made with: its row's record, else, for one from
+   * before the record, what its pool makes now.
+   */
+  private madeWith(row: MachineRow, pool: PoolSetting): MadeWith {
+    return readMade(row.made_with) ?? madeBy(pool)
+  }
+
+  /**
+   * Keeps the live machines' records (`made_with`) current, at the start
+   * and after each `cloud` save: a browser machine follows its pool's
+   * counts while the pool offers browsers, and keeps the last ones once it
+   * does not; a machine from before the record gets its pool's setting. A
+   * machine whose pool is gone, or now makes the other role, is left as it is.
+   */
+  keepMade(): void {
+    const pools = new Map(this.pools().map((pool) => [pool.name, pool]))
+    for (const row of this.machines()) {
+      const pool = pools.get(row.pool)
+      if (pool == null || isBrowserPool(pool) !== (row.browsers === 1)) continue
+      const made = readMade(row.made_with)
+      const kept: MadeWith =
+        made == null
+          ? madeBy(pool)
+          : pool.browsers == null
+            ? made
+            : { ...made, browsers: pool.browsers }
+      const text = JSON.stringify(kept)
+      if (text !== row.made_with)
+        this.db
+          .prepare('UPDATE cloud_machines SET made_with=? WHERE id=?')
+          .run(text, row.id)
+    }
+  }
+
+  /**
+   * The browsers a live browser machine's node offers, by its fingerprint:
+   * its pool's counts while the pool offers browsers, those it had when the
+   * pool stopped, and none once the pool is removed.
+   */
+  countsFor(fingerprint: string): BrowserCounts | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed' AND browsers=1",
+      )
+      .get(fingerprint) as MachineRow | undefined
+    const pool = row == null ? undefined : this.pool(row.pool)
+    return row == null || pool == null
+      ? undefined
+      : (pool.browsers ?? readMade(row.made_with)?.browsers)
+  }
+
+  /**
+   * What still needs a cloud account beside the pools set to use it: the
+   * live machines made on it by a pool that is gone or has moved. Without
+   * the account they could not be destroyed.
+   */
+  usedBy(account: string): string[] {
+    return this.machines()
+      .filter(
+        (row) =>
+          this.accountOf(row) === account &&
+          this.pool(row.pool)?.account !== account,
+      )
+      .map((row) => `${row.pool} machine ${row.id}`)
+  }
+
+  /**
    * The pool of the live browser pool machine whose node this is, whether
    * or not the pool is still there; undefined for any other node.
    */
@@ -1780,6 +1853,19 @@ export class Pools {
         )
         .all() as Array<{ fingerprint: string }>
     ).map((row) => row.fingerprint)
+  }
+
+  /**
+   * Whether a ready browser machine still offers browsers though its pool
+   * offers none now. One whose pool is removed offers none.
+   */
+  keepsBrowsers(): boolean {
+    return this.machines().some(
+      (row) =>
+        row.browsers === 1 &&
+        row.state === 'ready' &&
+        this.pool(row.pool) != null,
+    )
   }
 
   /** The node and pool of every live browser pool machine that has a node yet, in one read of the state index. */
@@ -1809,11 +1895,12 @@ export class Pools {
 
   /**
    * A browser pool machine's end of life and its length in hours:
-   * `ready_at` (`created_at` before it is ready) plus its pool's
-   * `maxHoursPerNode`. A NoMac session is given its `maxSeconds` when it
-   * is made, and its boot, install and pairing come out of it, so its end
-   * is `created_at` plus those. Undefined for a build machine, or one whose
-   * pool is gone. `pool` is its pool's setting, when the caller has read it.
+   * `ready_at` (`created_at` before it is ready) plus the
+   * `maxHoursPerNode` it was made with, so no save ends its leases. A NoMac
+   * session is given its `maxSeconds` when it is made, and its boot, install
+   * and pairing come out of it, so its end is `created_at` plus those.
+   * Undefined for a build machine, or one whose pool is gone. `pool` is its
+   * pool's setting, when the caller has read it.
    */
   private lifeOf(
     row: MachineRow,
@@ -1821,16 +1908,20 @@ export class Pools {
   ): { end: number; hours: number } | undefined {
     if (row.browsers !== 1) return undefined
     if (pool == null) return undefined
-    if (pool.provider === 'nomac') {
-      const { maxSeconds } = nomacLimits(pool)
+    const { provider, hours } = this.madeWith(row, pool)
+    if (provider === 'nomac') {
+      const { maxSeconds } = nomacLimits({
+        maxHoursPerNode: hours,
+        ttlMinutes: pool.ttlMinutes,
+      })
       return {
         end: row.created_at + maxSeconds * 1000,
         hours: maxSeconds / 3600,
       }
     }
     return {
-      end: (row.ready_at ?? row.created_at) + pool.maxHoursPerNode * 3_600_000,
-      hours: pool.maxHoursPerNode,
+      end: (row.ready_at ?? row.created_at) + hours * 3_600_000,
+      hours,
     }
   }
 
@@ -1973,13 +2064,14 @@ export class Pools {
   }
 
   /**
-   * The pools with a machine creating or pairing, in one read of the state
-   * index; with an owner, only machines started for that stage.
+   * The pools with a build machine creating or pairing (a browser machine
+   * takes no stage), in one read of the state index; with an owner, only
+   * machines started for that stage.
    */
   private startingPools(owner?: string): Set<string> {
     const rows = this.db
       .prepare(
-        "SELECT id,pool FROM cloud_machines WHERE state IN ('creating','pairing')",
+        "SELECT id,pool FROM cloud_machines WHERE state IN ('creating','pairing') AND browsers=0",
       )
       .all() as Array<{ id: number; pool: string }>
     // A machine made (or gone) is no longer started for a stage.
@@ -2035,15 +2127,19 @@ export class Pools {
     )
   }
 
-  /** Whether a node is a machine of a pool that makes test machines and runs no builds. */
+  /**
+   * Whether a node is a machine made by a pool that made test machines and
+   * ran no builds, as the pool was set then.
+   */
   testsOnly(fingerprint: string): boolean {
     const row = this.db
       .prepare(
-        "SELECT pool FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
+        "SELECT pool,made_with FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
       )
-      .get(fingerprint) as { pool: string } | undefined
-    const pool = row == null ? undefined : this.pool(row.pool)
-    return pool != null && testsOnly(pool)
+      .get(fingerprint) as Pick<MachineRow, 'pool' | 'made_with'> | undefined
+    if (row == null) return false
+    const made = readMade(row.made_with) ?? this.pool(row.pool)
+    return made != null && testsOnly(made)
   }
 
   /** Whether a node is one of this master's pool machines. */
@@ -2109,6 +2205,7 @@ export class Pools {
   }
 
   start(): void {
+    this.keepMade()
     // Not after the reconciliation, which can wait minutes for Macs to stop.
     void this.options.macLimits?.read()
     void this.reconcile()
@@ -3084,7 +3181,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
         const id = Number(
           this.db
             .prepare(
-              "INSERT INTO cloud_machines(pool,account,state,size,image,created_at,browsers) VALUES(?,?,'creating',?,?,?,?)",
+              "INSERT INTO cloud_machines(pool,account,state,size,image,created_at,browsers,made_with) VALUES(?,?,'creating',?,?,?,?,?)",
             )
             .run(
               pool.name,
@@ -3093,6 +3190,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
               pool.image,
               now,
               isBrowserPool(pool) ? 1 : 0,
+              JSON.stringify(madeBy(pool)),
             ).lastInsertRowid,
         )
         return pool.publicIp === true
@@ -3674,13 +3772,15 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       // waiting on this pool is placed on it and stops listening.
       const took = Math.round((this.now() - row.created_at) / 1000)
       this.emit(row.pool, row.id, `paired as ${machine.name} in ${took} s`)
-      // A browser pool machine takes no stage: the scheduler places none
-      // on a node with no slots.
+      // What it was made with: its pool may have been saved since. A
+      // browser pool machine takes no stage: the scheduler places none on
+      // a node with no slots.
+      const made = this.madeWith(row, pool)
       await this.options.registry.assign(node.fingerprint, {
         name: machine.name,
-        type: pool.type,
-        labels: pool.labels,
-        slots: row.browsers === 1 ? 0 : pool.slots,
+        type: made.type,
+        labels: made.labels,
+        slots: row.browsers === 1 ? 0 : made.slots,
       })
       this.db
         .prepare(
@@ -4313,7 +4413,9 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
   ): string | undefined {
     const pool = this.pool(row.pool)
     if (pool == null) return 'Its pool is gone'
-    if (overBudget && !onVmHost(pool)) return 'The monthly budget is spent'
+    // Its own account: its pool may have moved to a VM host since.
+    if (overBudget && hostOf(this.accountOf(row)) == null)
+      return 'The monthly budget is spent'
     // A stage that needs the master's release gets a machine that has it.
     const outdated = this.outdated(row)
     if (outdated?.replaceable === true) return outdated.reason
@@ -4324,8 +4426,11 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
     const limit = this.atLimit(row)
     if (limit != null) return `Up for ${limit} hours`
     const age = this.now() - (row.ready_at ?? row.created_at)
-    if (age >= pool.maxHoursPerNode * 3_600_000)
-      return `Up for ${pool.maxHoursPerNode} hours`
+    // A NoMac session's length was set when it was made; any other idle
+    // build machine goes by its pool's hours now.
+    const made = this.madeWith(row, pool)
+    const hours = made.provider === 'nomac' ? made.hours : pool.maxHoursPerNode
+    if (age >= hours * 3_600_000) return `Up for ${hours} hours`
     return undefined
   }
 

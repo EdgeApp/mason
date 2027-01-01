@@ -1,3 +1,4 @@
+import type { BrowserCounts } from '../shared/api/testDevices.js'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
@@ -82,6 +83,9 @@ interface Stub {
   answer: Partial<Record<BrowserSet, BrowserDemandAnswer>>
   pushes: string[]
   prunes: number
+  keeps: number
+  /** Counts a node keeps that are not its pool's now. */
+  counts: Record<string, BrowserCounts>
   /** The probe records' reasons, by `<pool>/<set>`. */
   ruled: Record<string, string>
   throwOn?: 'demand' | 'prune' | 'nodes' | 'ruled'
@@ -161,6 +165,8 @@ async function rig(
     answer: {},
     pushes: [],
     prunes: 0,
+    keeps: 0,
+    counts: {},
     ruled: {},
     owner: Object.fromEntries(Object.keys(HUBS).map((fp) => [fp, 'web'])),
     ends: {},
@@ -250,6 +256,14 @@ async function rig(
       ownerOf: (fingerprint) => stub.owner[fingerprint],
       pool: (name) => stub.list.find((pool) => pool.name === name),
       endOf: (fingerprint) => stub.ends[fingerprint],
+      keepMade: () => {
+        stub.keeps++
+      },
+      countsFor: (fingerprint) =>
+        stub.counts[fingerprint] ??
+        stub.list.find((pool) => pool.name === stub.owner[fingerprint])
+          ?.browsers,
+      keepsBrowsers: () => stub.list.length > 0 && stub.ready.length > 0,
     },
     registry: {
       get: (fingerprint: string) =>
@@ -533,6 +547,9 @@ describe('Browser pools: the mesh view', function () {
         ownerOf: (): undefined => undefined,
         pool: (): undefined => undefined,
         endOf: (): undefined => undefined,
+        keepMade: (): void => {},
+        countsFor: (): undefined => undefined,
+        keepsBrowsers: (): boolean => false,
       },
       registry: {
         get: (): undefined => undefined,
@@ -635,6 +652,34 @@ describe('Browser pools: bounded reads', function () {
     ])
     await sleep(300)
     assert.equal(r.reads('/v1/devices?platform=web').length, 1)
+  })
+
+  it('keeps the stream for a browser machine whose pool offers browsers no more, pairing at the save or ready, until the last one goes', async () => {
+    const r = await rig({ ready: ['fp-web-1'] })
+    await r.refreshed(1)
+    r.stub.counts['fp-web-1'] = { ...ALL_ZERO, generic: 2 }
+    r.stub.list = [{ ...WEB, browsers: undefined } as PoolSetting]
+    r.bp.cloudChanged()
+    assert.equal(r.stub.keeps, 1)
+    await sleep(200)
+    const closed = (): number =>
+      fakeClosedEventStreams(r.home).filter(
+        (entry) => entry.url === '/v1/events',
+      ).length
+    assert.equal(closed(), 0)
+    assert.equal(r.bp.poolBrowsers('fp-web-1')?.counts.generic, 2)
+    // It retires: the next look of the ready timer closes the stream.
+    r.stub.ready = []
+    r.clock.advance(READY_REFRESH_MS)
+    await until(() => closed() === 1, 5000, 'the stream’s close')
+    // One that was pairing at the save turns ready: it opens again.
+    r.stub.ready = ['fp-web-2']
+    r.bp.paired()
+    await until(
+      () => r.reads('/v1/events').length === 2,
+      5000,
+      'the stream again',
+    )
   })
 
   it('a master started with a browser pool stored opens the stream at attach, with no save, and makes one refresh', async () => {

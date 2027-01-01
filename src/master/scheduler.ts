@@ -2558,9 +2558,8 @@ export class Scheduler {
   }
 
   /**
-   * Whether a worker is a machine of a tester pool that runs no builds. The
-   * pool says so, not the node's labels: those are set as the machine pairs,
-   * and the pool's may have changed since. Read once a pass for each worker.
+   * Whether a worker is a machine of a tester pool that runs no builds, as
+   * the pool was when it made the machine. Read once a pass for each worker.
    */
   private testsOnly(node: NodeRecord): boolean {
     const ask = (): boolean =>

@@ -2132,6 +2132,30 @@ describe('Master database, setup and import', function () {
       db.close()
     })
 
+  it('migration 65 adds what each pool machine was made with to a schema 64 database, empty for those it has, and runs again as a no-op', () => {
+    const file = path.join(root, 'migration-65.sqlite')
+    const made = new MasterDatabase(new DatabaseSync(file))
+    made.db.exec(`
+      ALTER TABLE cloud_machines DROP COLUMN made_with;
+      INSERT INTO cloud_machines(pool,state,size,created_at) VALUES('linux','ready','s-1vcpu-1gb',0);
+      UPDATE meta SET value='64' WHERE key='master_schema';`)
+    made.db.close()
+    const db = new DatabaseSync(file)
+    db.exec('PRAGMA foreign_keys=ON')
+    for (const text of [null, '{"slots":1}']) {
+      migrateMaster(db)
+      assert(MASTER_SCHEMA >= 65)
+      assert.equal(
+        (db.prepare('SELECT made_with FROM cloud_machines').get() as Json)
+          .made_with,
+        text,
+      )
+      db.exec(`UPDATE cloud_machines SET made_with='{"slots":1}';
+        UPDATE meta SET value='64' WHERE key='master_schema'`)
+    }
+    db.close()
+  })
+
   it('U5.8 migration 48 adds test_snapshot_transfers to a schema 47 database, keeps its snapshots, and runs again as a no-op', () => {
     const file = path.join(root, 'migration-48.sqlite')
     const made = new MasterDatabase(new DatabaseSync(file))

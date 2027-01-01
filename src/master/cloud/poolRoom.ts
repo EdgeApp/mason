@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 /** A pool's live machines: the ones it made for builds and browsers, and the test machines made in it. */
 export interface PoolCount {
   machines: number
-  /** Of `machines`, those being made or pairing. */
+  /** Of `machines`, the build machines being made or pairing: those a waiting stage may get. */
   starting: number
   tests: number
 }
@@ -44,7 +44,7 @@ export class PoolRoom {
     // one whose destroy failed keeps its place.
     for (const row of db
       .prepare(
-        "SELECT pool,COUNT(*) AS n,SUM(state IN ('creating','pairing')) AS starting FROM cloud_machines WHERE state IN ('creating','pairing','ready','retiring') AND NOT (state='retiring' AND id IN (SELECT value FROM json_each(?))) GROUP BY pool",
+        "SELECT pool,COUNT(*) AS n,SUM(state IN ('creating','pairing') AND browsers=0) AS starting FROM cloud_machines WHERE state IN ('creating','pairing','ready','retiring') AND NOT (state='retiring' AND id IN (SELECT value FROM json_each(?))) GROUP BY pool",
       )
       .all(JSON.stringify([...this.options.leaving()])))
       Object.assign(of(String(row.pool)), {
