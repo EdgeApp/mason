@@ -29,6 +29,7 @@ import {
 import { nodeOf, typeOf } from './device.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
 import { glyph } from '../../ui/icons.js'
+import { swaps } from '../../test/nodes.js'
 import { held } from '../../test/settings.js'
 import { captureState, settling } from './NodesTab.js'
 import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
@@ -599,12 +600,27 @@ describe('Test devices', () => {
     })
 
     it('says why the VMs did not load', async () => {
-      openVms('admin', ALL, {
-        status: 503,
-        body: { error: 'The master is starting' },
+      let error = 'The master is starting'
+      let reads = 0
+      openVms('admin', ALL, async () => {
+        reads++
+        return await Promise.resolve(
+          new Response(JSON.stringify({ error }), { status: 503 }),
+        )
       })
-      await screen.findByRole('heading', { name: 'The VMs did not load' })
-      screen.getByText('The master is starting')
+      const title = await screen.findByRole('heading', {
+        name: 'The VMs did not load',
+      })
+      const reason = screen.getByText(error)
+      const failed = reads
+      await until(() => reads > failed + 1, 'failed the same way, twice')
+      assert(reason.isConnected, 'the same reason is not drawn again')
+      error = 'The database is locked'
+      const next = await screen.findByText(error)
+      assert(!reason.isConnected, 'another reason is drawn anew')
+      assert(swaps(next), 'to cross-fade while the height eases')
+      assert.equal(next.parentElement!.closest('p'), null, 'one paragraph')
+      assert(title.isConnected, 'the title stays')
     })
 
     it('keeps the list when a later read fails, says why, and Retry reads again', async () => {

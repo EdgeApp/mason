@@ -13,6 +13,8 @@ export interface EmptyStateProps {
   /** Gives an `h1` title the page heading's id, so route changes focus it. */
   titleId?: string
   children?: ReactNode
+  /** In place of the sentence, as given: text that may change while it shows. */
+  detail?: ReactNode
   actions?: ReactNode
 }
 
@@ -24,6 +26,7 @@ export function EmptyState({
   titleAs = 'h2',
   titleId,
   children,
+  detail,
   actions,
 }: EmptyStateProps): JSX.Element {
   const Title = titleAs
@@ -47,6 +50,7 @@ export function EmptyState({
         </Title>
       )}
       {children != null && <p>{children}</p>}
+      {detail}
       {actions != null && (
         <div className="m-row" style={{ justifyContent: 'center' }}>
           {actions}

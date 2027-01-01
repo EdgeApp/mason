@@ -7,7 +7,8 @@
 // them again every few seconds. A row grows in and collapses inside its
 // cells (`useLeaving`, `RevealRow`); a state, a figure, a time, the count and
 // the sum fade in place, and a line under one grows in and collapses; the
-// list and the empty state cross-fade. A read that fails later
+// list and the empty state cross-fade, and so does another reason why the
+// first read failed. A read that fails later
 // keeps the list, with why and a Retry growing in above it.
 import { memo, type JSX } from 'react'
 import {
@@ -32,7 +33,7 @@ import {
   Second,
   type Figures,
 } from '../admin/nodes/monitor.js'
-import { CardError, Shifting } from '../admin/nodes/parts.js'
+import { CardError, Shifting, SwapText } from '../admin/nodes/parts.js'
 import { dollars } from '../admin/nodes/poolProviders.js'
 import { duration } from './DevicesTab.js'
 
@@ -355,9 +356,16 @@ export function VmsTab(): JSX.Element {
             />
           )}
           {kind === 'failed' && (
-            <EmptyState icon="error" tone="danger" title="The VMs did not load">
-              {read.error?.message}
-            </EmptyState>
+            <EmptyState
+              icon="error"
+              tone="danger"
+              title="The VMs did not load"
+              detail={
+                <SwapText text={read.error?.message ?? ''}>
+                  <p>{read.error?.message}</p>
+                </SwapText>
+              }
+            />
           )}
           {kind === 'loading' && (
             <p className="m-card__body m-secondary">Loading VMs…</p>
