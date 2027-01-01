@@ -336,3 +336,63 @@ func TestStartPipeBrowser_FailedStartCarriesItsOutput(t *testing.T) {
 		}
 	}
 }
+
+// The error of a pipe browser that ends before it answers tells how it ended:
+// one that a signal ends prints nothing itself (noCrashTrace). A browser that
+// only did not answer in time is killed, and its error does not say so.
+func TestStartPipeBrowser_FailedStartTellsHowItEnded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake browser is a shell script")
+	}
+	for name, c := range map[string]struct {
+		script, want string
+		limit        time.Duration
+	}{
+		"a signal": {"kill -SEGV $$", "the browser ended with signal: segmentation fault", 10 * time.Second},
+		"a signal, and a helper holds its output": {"sleep 4 3<&- 4>&- &\nkill -SEGV $$", "the browser ended with signal: segmentation fault", 10 * time.Second},
+		"a status":  {"exit 3", "the browser ended with exit status 3", 10 * time.Second},
+		"no answer": {"exec sleep 30", "", 300 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "fake-chromium")
+			if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+c.script+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), c.limit)
+			defer cancel()
+			_, err := startPipeBrowser(ctx, launcher.New().Bin(bin).UserDataDir(filepath.Join(dir, "profile")), false)
+			if err == nil {
+				t.Fatal("a browser that never answered started")
+			}
+			if c.want == "" && strings.Contains(err.Error(), "ended with") || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+}
+
+// A pipe browser that cannot be started, and one gone before the first
+// message to it, are errors too. The second is what now and then failed
+// TestStartPipeBrowser_FailedStartCarriesItsOutput, whose browser exits at once.
+func TestStartPipeBrowser_NoBrowserToAnswer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing")
+	_, err := startPipeBrowser(ctx, launcher.New().Bin(missing).UserDataDir(filepath.Join(dir, "profile")), false)
+	if err == nil || !strings.Contains(err.Error(), missing) {
+		t.Errorf("err = %v, want one that names %s", err, missing)
+	}
+
+	chromeIn, ourIn, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ourIn.Close()
+	_ = chromeIn.Close()
+	err = (&pipeBrowser{in: ourIn}).ready(ctx)
+	if err == nil || !strings.Contains(err.Error(), "exited before it answered") {
+		t.Errorf("err = %v, want one that says the browser exited before it answered", err)
+	}
+}

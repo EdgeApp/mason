@@ -57,6 +57,20 @@ func TestBaseLauncherMakesNoCodeSignClone(t *testing.T) {
 	}
 }
 
+// Every launch, the probe's too, has the flag that lets a process that crashes
+// end at once; TestCrashedPageWritesNoSignalTrace sees it work.
+func TestBaseLauncherWritesNoCrashTrace(t *testing.T) {
+	for name, l := range map[string]*launcher.Launcher{
+		"headless":  baseLauncher(true),
+		"headed":    baseLauncher(false),
+		"the probe": probeLauncher("/bin/chrome", nil, t.TempDir()),
+	} {
+		if !l.Has(noCrashTrace) {
+			t.Errorf("%s: launcher lacks --%s", name, noCrashTrace)
+		}
+	}
+}
+
 // U5: the GPU modes' flags. GPUDefault adds none, so every attach that
 // names no mode launches as before.
 func TestBrowserLauncherGPUFlags(t *testing.T) {
