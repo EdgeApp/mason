@@ -1,11 +1,7 @@
 import {
   useId,
-  useLayoutEffect,
-  useRef,
   useState,
-  type CSSProperties,
   type JSX,
-  type PointerEvent,
   type ReactNode,
   type RefObject,
 } from 'react'
@@ -14,9 +10,9 @@ import { Alert } from './Alert.js'
 import { Button } from './Button.js'
 import { cx } from './cx.js'
 import { Dialog } from './Dialog.js'
+import { useSheetDrag } from '../hooks/useSheetDrag.js'
 
-/** How far a bottom sheet must be dragged down to close. */
-export const DRAG_TO_CLOSE = 80
+export { DRAG_TO_CLOSE } from '../hooks/useSheetDrag.js'
 
 export interface SheetProps {
   open: boolean
@@ -61,52 +57,16 @@ export function Sheet({
   const titleId = useId()
   const narrow = useMedia(NARROW)
   const [confirming, setConfirming] = useState(false)
-  const [drag, setDrag] = useState(0)
-  const [dragging, setDragging] = useState(false)
-  const [returned, setReturned] = useState(false)
-  const start = useRef<number | null>(null)
-  // A sheet opens where it rests, whatever its last close left.
-  useLayoutEffect(() => {
-    if (!open) return
-    setDrag(0)
-    setReturned(false)
-  }, [open])
   const requestClose = (): void => {
     if (dirty) setConfirming(true)
     else onClose()
   }
-  const onPointerDown = (event: PointerEvent<HTMLElement>): void => {
-    if (!narrow) return
-    start.current = event.clientY
-    setDragging(true)
-    setReturned(false)
-  }
-  const onPointerMove = (event: PointerEvent<HTMLElement>): void => {
-    if (start.current == null) return
-    setDrag(Math.max(0, event.clientY - start.current))
-  }
-  const onPointerUp = (): void => {
-    if (start.current == null) return
-    start.current = null
-    setDragging(false)
-    if (drag > DRAG_TO_CLOSE && !dirty) {
-      // It leaves from where the drag left it.
-      onClose()
-      return
-    }
-    if (drag > 0) {
-      setDrag(0)
-      setReturned(true)
-    }
-    if (drag > DRAG_TO_CLOSE) setConfirming(true)
-  }
-  const dragStyle =
-    drag > 0
-      ? ({
-          transform: `translateY(${drag}px)`,
-          '--m-drag': `${drag}px`,
-        } as CSSProperties)
-      : undefined
+  const { surface, handle } = useSheetDrag({
+    enabled: narrow,
+    open,
+    onClose,
+    onKept: dirty ? (): void => setConfirming(true) : undefined,
+  })
   return (
     <>
       <Dialog
@@ -118,17 +78,9 @@ export function Sheet({
       >
         <div
           className={cx(size === 'large' ? 'm-largesheet' : 'm-formsheet')}
-          style={dragStyle}
-          data-dragging={dragging ? '' : undefined}
-          data-returned={returned ? '' : undefined}
+          {...surface}
         >
-          <header
-            className="m-formsheet__head"
-            onPointerDown={onPointerDown}
-            onPointerMove={onPointerMove}
-            onPointerUp={onPointerUp}
-            onPointerCancel={onPointerUp}
-          >
+          <header className="m-formsheet__head" {...handle}>
             <h2
               className="m-t-title3"
               id={titleId}

@@ -31,6 +31,7 @@ import { FormError, SelectInput, TextInput } from '../../../ui/Field.js'
 import { cx } from '../../../ui/cx.js'
 import { durationMs, Resize, Reveal, SteadyGroup } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
+import type { IconName } from '../../../ui/icons.js'
 import { SkeletonText } from '../../../ui/Skeleton.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
 import { ToggleGroup } from '../../../ui/ToggleGroup.js'
@@ -114,6 +115,7 @@ export function StatePill({
   /** The status table's key; none shows no pill. */
   status: string | undefined
   label?: string
+  icon?: IconName
   quiet?: boolean
 }): JSX.Element {
   return (
