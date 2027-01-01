@@ -67,7 +67,7 @@ const OS_NAMES: Record<string, string> = {
 }
 
 /** Its operating system as people write it: `macOS`, `Linux`, `plan9`. */
-const osName = (os: string): string => OS_NAMES[os] ?? os
+export const osName = (os: string): string => OS_NAMES[os] ?? os
 
 /** `macOS arm64`, `Linux x64`: the platform it reported; empty before it reports. */
 export const nodePlatform = (node: Node): string =>
