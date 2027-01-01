@@ -14,6 +14,7 @@ import { NARROW, useMedia } from '../hooks/useMedia.js'
 import { Button } from './Button.js'
 import { cx } from './cx.js'
 import { durationMs } from './Grow.js'
+import type { IconName } from './icons.js'
 import { useSheetDrag } from '../hooks/useSheetDrag.js'
 
 export interface SidePaneProps {
@@ -31,6 +32,8 @@ export interface SidePaneProps {
   /** What scrolls. */
   children: ReactNode
   footer?: ReactNode
+  /** The button that closes it, when it is not the usual cross called Close. */
+  closer?: { icon: IconName; label: string }
   /** What takes focus as it closes, when not what had it as it opened. */
   returnTo?: () => HTMLElement | null | undefined
   /** The pane's element while it is drawn, for a page that makes room for it. */
@@ -54,7 +57,8 @@ const moves = (element: HTMLElement): boolean =>
  * there, which stays usable: no scrim, no focus trap. On narrow it is a sheet
  * over the lower part, which a drag down closes. It slides in from its edge
  * and back, and turns round when it is opened again on the way. Focus moves
- * to its title as it opens and back as it closes; `Escape` in it closes it.
+ * to its title as it opens and back as it closes, but not to one a page opens
+ * with; `Escape` in it closes it.
  */
 export function SidePane({
   open,
@@ -66,6 +70,7 @@ export function SidePane({
   aside,
   children,
   footer,
+  closer = { icon: 'close', label: 'Close' },
   returnTo,
   surface,
 }: SidePaneProps): JSX.Element | null {
@@ -75,6 +80,8 @@ export function SidePane({
   const pane = surface ?? own
   const heading = useRef<HTMLHeadingElement>(null)
   const opener = useRef<Element | null>(null)
+  /** Whether it has been drawn: open from the start, it leaves the focus to the page. */
+  const begun = useRef(false)
   const drag = useSheetDrag({ enabled: narrow, open, onClose })
   /** Drawn: open, or not yet gone. */
   const [held, setHeld] = useState(open)
@@ -86,8 +93,11 @@ export function SidePane({
   const back = useRef(returnTo)
   back.current = returnTo
   useLayoutEffect(() => {
+    const first = !begun.current
+    begun.current = true
     if (open) {
       setHeld(true)
+      if (first) return
       opener.current = document.activeElement
       heading.current?.focus({ preventScroll: true })
       return
@@ -161,8 +171,8 @@ export function SidePane({
         <Button
           variant="plain"
           iconOnly
-          icon="close"
-          label="Close"
+          icon={closer.icon}
+          label={closer.label}
           onClick={onClose}
         />
       </header>
