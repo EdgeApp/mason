@@ -5343,6 +5343,10 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
       )
       await wide.command('startRecording', 'n17-pool-count')
       await new Promise((resolve) => setTimeout(resolve, 700))
+      // A busy machine draws too few frames to show a 150 ms fade part way.
+      await wide.script(
+        `${row('linux-cloud')}.style.setProperty('--m-dur-fast', '1s')`,
+      )
       await wide.script(n14SampleScript(reads, 4000))
       await press(wide, 'Save', '.m-largesheet')
       await holds(
@@ -5363,6 +5367,9 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         frames.slice(at).filter((f) => f.opacity! > 0 && f.opacity! < 100)
           .length >= 1 && frames.at(-1)!.opacity === 100,
         'the new line fades in',
+      )
+      await wide.script(
+        `${row('linux-cloud')}.style.removeProperty('--m-dur-fast')`,
       )
       // Labelled by someone else, a row in plain view swaps its line too, and back.
       const large = droplets('linux-large', 's-16vcpu-32gb', 2)
@@ -5720,7 +5727,12 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
         label: string,
         open: boolean,
       ): Promise<N14Frame[]> => {
-        await wide.script(n14SampleScript(reads, 1500))
+        // A busy machine draws too few frames to show a move of 150 or 220 ms
+        // part way.
+        await wide.script(
+          `for (const time of ['fast', 'base']) document.documentElement.style.setProperty('--m-dur-' + time, '1s')`,
+        )
+        await wide.script(n14SampleScript(reads, 6000))
         await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
         await wide.script(`${share(label)}.click()`)
         await holds(wide, 'window.masonN14.done === true', `${what}: frames`)
@@ -6574,13 +6586,21 @@ describe('Mason in a real browser: people, accounts, navigation', function () {
     act: () => Promise<unknown>,
     shows: string,
   ): Promise<N14Frame[]> => {
+    // A busy machine draws too few frames to show a move of 100 to 220 ms
+    // part way.
+    await b.script(
+      `for (const time of ['instant', 'fast', 'base']) document.documentElement.style.setProperty('--m-dur-' + time, '1s')`,
+    )
     await b.script(n14SampleScript(reads, 60_000))
     await holds(b, 'window.masonN14.list.length >= 3', `${what}: sampling`)
     await act()
     await holds(b, shows, what)
-    await sleep(900)
+    await sleep(2500)
     await b.script('window.masonN14.stop = true')
     await holds(b, 'window.masonN14.done === true', `${what}: frames`)
+    await b.script(
+      `for (const time of ['instant', 'fast', 'base']) document.documentElement.style.removeProperty('--m-dur-' + time)`,
+    )
     const frames = JSON.parse(
       await value(b, 'JSON.stringify(window.masonN14.list)'),
     ) as N14Frame[]
@@ -10598,6 +10618,11 @@ export async function hold(ctx: Stage) {
 
       // 1. A build pool's two fields speak of builder VMs.
       const wide = await signedIn('mason-n21', '1440x900')
+      // A busy machine draws too few frames to show a move of 150 or 220 ms
+      // part way.
+      await wide.script(
+        `for (const time of ['fast', 'base']) document.documentElement.style.setProperty('--m-dur-' + time, '1s')`,
+      )
       await holds(wide, `${line}?.textContent === '${BUILD}'`, 'its line')
       await openSheet(wide)
       for (const words of BUILDERS)
@@ -10614,7 +10639,7 @@ export async function hold(ctx: Stage) {
         testers: `${testers}?.getBoundingClientRect().height ?? 0`,
         form: `document.querySelector('${SHEET} form').getBoundingClientRect().height`,
       }
-      await wide.script(n14SampleScript(reads, 1500))
+      await wide.script(n14SampleScript(reads, 8000))
       await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
       await press(wide, 'Tester', SHEET)
       const grows = await sampled(wide)
@@ -10669,7 +10694,7 @@ export async function hold(ctx: Stage) {
             both: `${line}.textContent.includes('retire testers') ? 1 : 0`,
             below: `${row('web-browsers')}.getBoundingClientRect().top - ${row('linux-cloud')}.getBoundingClientRect().top`,
           },
-          4000,
+          8000,
         ),
       )
       await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
@@ -10716,7 +10741,7 @@ export async function hold(ctx: Stage) {
       await openSheet(wide)
       assert.equal(await value(wide, `${input(IDLE)}.value`), '20')
       await inView(wide, BUILDERS[0]!)
-      await wide.script(n14SampleScript(reads, 1500))
+      await wide.script(n14SampleScript(reads, 8000))
       await holds(wide, 'window.masonN14.list.length >= 3', 'sampling')
       await press(wide, 'Tester', SHEET)
       const falls = await sampled(wide)
