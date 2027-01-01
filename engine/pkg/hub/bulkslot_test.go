@@ -151,11 +151,14 @@ func TestBulk_BodysSlotIsGivenBackOnce(t *testing.T) {
 	unsent := largeAttach(2 * flowWindow) // the window holds half of it
 	arrived := make(chan struct{}, 1)
 	quit := make(chan struct{})
-	stay := func(_ http.ResponseWriter, r *http.Request) {
+	// Cancelled, it fails as an owner's work does: an empty 200 that hub-a sent
+	// before hub-b had closed its own end of the link would be a good answer.
+	stay := func(w http.ResponseWriter, r *http.Request) {
 		arrived <- struct{}{}
 		select {
 		case <-quit:
 		case <-r.Context().Done():
+			http.Error(w, "cancelled", http.StatusServiceUnavailable)
 		}
 	}
 	defer close(quit)
