@@ -88,6 +88,10 @@ var (
 	wakeHoldMax = 30 * time.Second
 	// adbReadTimeout bounds the Android address read's adb shell.
 	adbReadTimeout = 5 * time.Second
+	// lateMax is how long after its limit a cut session may still answer:
+	// past it, the iPhone's driver does not start. It is over what the
+	// driver spends on its start attempts (4 minutes).
+	lateMax = 5 * time.Minute
 )
 
 // wakeBackoffMax is the most idle ticks that pass over an iPhone whose
@@ -163,6 +167,16 @@ type prepState struct {
 	// works resets both.
 	wakeFailures int
 	wakeSkips    int
+	// outlived counts this iPhone's sessions that were cut at their limit and
+	// still run: its driver is starting. No idle tick starts another
+	// meanwhile, which would only wait for it with the lane held.
+	outlived int
+	// early is what a cut session said before its run had recorded the cut,
+	// for apply to take after it.
+	early *readResult
+	// retry is that the run under way prepares an iPhone whose driver did not
+	// start, for a reason other than its destination, the last time.
+	retry bool
 }
 
 // readResult is what one preparation or read found.
@@ -478,6 +492,7 @@ func (r prepRun) run() { r.p.run(r.id, r.rec, r.gen, r.ctx, r.cancel, r.probe) }
 // preparing (or, with probe, read) and running, and the returned run is
 // counted in p.runs; the caller runs it. The caller holds p.mu.
 func (p *preparer) beginLocked(id string, rec *prepState, probe bool) prepRun {
+	rec.retry = !probe && rec.platform == "ios" && rec.state == daemon.PrepFailed && !rec.destination
 	if !probe {
 		setSince(rec, daemon.PrepPreparing, p.now())
 		rec.state, rec.step, rec.reason, rec.retryAt = daemon.PrepPreparing, daemon.PrepStepAddress, "", time.Time{}
@@ -486,7 +501,7 @@ func (p *preparer) beginLocked(id string, rec *prepState, probe bool) prepRun {
 		}
 	}
 	rec.gen++
-	rec.running, rec.onLane, rec.laneAt = true, false, time.Time{}
+	rec.running, rec.onLane, rec.laneAt, rec.early = true, false, time.Time{}, nil
 	ctx, cancel := context.WithCancel(p.ctx)
 	rec.cancel = cancel
 	p.runs.add()
@@ -495,7 +510,8 @@ func (p *preparer) beginLocked(id string, rec *prepState, probe bool) prepRun {
 
 // run prepares or reads id, one phone at a time per platform, and applies
 // the result when the run is still the record's latest. Its bound
-// (prepareMax, or probeHoldMax for a read) starts once it has the lane, so
+// (prepareMax, or probeHoldMax for a read and for the retry of an iPhone
+// whose driver did not start) starts once it has the lane, so
 // waiting behind another phone's preparation never uses it up, and so
 // does a reservation's wait for it (reservationHold). A run whose record
 // was dropped or run again meanwhile does nothing.
@@ -511,22 +527,33 @@ func (p *preparer) run(id string, rec *prepState, gen int, ctx context.Context, 
 		return
 	}
 	rec.onLane, rec.laneAt = true, p.now()
+	retry := rec.retry
 	p.mu.Unlock()
 	limit := prepareMax
 	what := "preparation"
 	if probe {
 		limit, what = probeHoldMax, "address read"
 	}
+	session, end := context.WithTimeout(ctx, limit)
+	if retry {
+		// Its start attempts may take minutes again, and the other iPhones do
+		// not wait for them: it leaves the lane at a read's limit, and its
+		// session goes on to a preparation's, by itself. The phone stays failed
+		// meanwhile, so nobody leases it, until late has the session's answer.
+		end()
+		limit = probeHoldMax
+		session, end = context.WithTimeout(p.ctx, prepareMax)
+	}
 	ctx, stop := context.WithTimeout(ctx, limit)
 	defer stop()
 	logger.Info("prepare %s: %s starts", id, what)
-	res := p.read(ctx, id, rec.platform, probe, func() {
+	res := p.readIn(ctx, session, end, id, rec.platform, probe, func() {
 		p.mu.Lock()
 		if rec.gen == gen && rec.state == daemon.PrepPreparing {
 			rec.step = daemon.PrepStepAddress
 		}
 		p.mu.Unlock()
-	})
+	}, func(res readResult) { p.late(id, rec, false, res) })
 	if p.apply(id, rec, gen, res) {
 		p.persist()
 	}
@@ -541,6 +568,9 @@ func (p *preparer) apply(id string, rec *prepState, gen int, res readResult) boo
 		return false // dropped or run again meanwhile
 	}
 	rec.running, rec.cancel, rec.onLane = false, nil, false
+	if early := rec.early; early != nil && res.untested {
+		defer p.lateLocked(id, rec, false, *early) // after the hold's end: a held phone is not failed
+	}
 	defer p.endHoldLocked(rec)
 	if p.ctx.Err() != nil {
 		return false // the hub stops: nothing is learnt from a cancelled read
@@ -684,45 +714,166 @@ func (p *preparer) endHoldLocked(rec *prepState) {
 // a read that found no address, retried at PREPARE_RETRY: a slow session
 // never makes a working iPhone failed. Either is untested: it says nothing
 // of the iPhone, unless its session failed on its destination, whose own
-// words count even past the limit. An iPhone's preparation with a
-// fault armed (prepare_fault.go) spends one and fails with it, starting no
-// session.
-func (p *preparer) read(ctx context.Context, id, platform string, probe bool, attached func()) readResult {
+// words count even past the limit, as do a driver start's. A cut iPhone
+// session's own answer goes to late when it comes (outlive): xcodebuild takes
+// 62 seconds to say that it cannot find the phone, more than a read has. An
+// iPhone's preparation with a fault armed (prepare_fault.go) spends one and
+// fails with it, starting no session.
+func (p *preparer) read(ctx context.Context, id, platform string, probe bool, attached func(), late func(readResult)) readResult {
+	return p.readIn(ctx, ctx, func() {}, id, platform, probe, attached, late)
+}
+
+// readIn is read whose session runs under a context of its own, which may
+// outlast ctx's limit: a driver that starts after ctx has ended is kept, and
+// works, as long as session has not. end releases session: as the session
+// ends, or at once when ctx is cancelled, not run out.
+func (p *preparer) readIn(ctx, session context.Context, end context.CancelFunc, id, platform string, probe bool, attached func(), late func(readResult)) readResult {
 	if platform == "ios" && !probe {
 		if left, ok := p.takeFault(id); ok {
 			logger.Warn("prepare %s: injected destination fault (%d left)", id, left)
+			end()
 			return injectedFault()
 		}
 	}
 	done := make(chan readResult, 1)
 	go func() {
+		defer end()
 		if platform == "ios" {
-			done <- p.readIOS(ctx, id, attached)
+			done <- p.readIOS(session, id, attached)
 			return
 		}
-		done <- p.readAndroid(ctx, id)
+		done <- p.readAndroid(session, id)
 	}()
 	var res readResult
 	select {
 	case res = <-done:
 	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.Canceled) {
+			end()
+		}
 		select {
 		case res = <-done: // it ended as its limit came
 		default:
+			if platform == "ios" {
+				p.outlive(id, done, late)
+			}
 			return cutRead(platform, probe)
 		}
 	}
-	if platform == "ios" && ctx.Err() != nil && res.wdaErr != nil && !destinationFailure(res.wdaErr.Error()) {
+	if platform == "ios" && ctx.Err() != nil && res.wdaErr != nil && !startFailure(res.wdaErr) {
 		return cutRead(platform, probe) // the limit ended the session
 	}
 	return res
 }
 
+// outlive waits, beside the hub's other work, for the answer of iPhone id's
+// session that was cut at its limit and still runs, and gives it to late. One
+// that has not come after lateMax is a driver that does not start; the session
+// counts as running (prepState.outlived) until it does end.
+func (p *preparer) outlive(id string, done <-chan readResult, late func(readResult)) {
+	p.mu.Lock()
+	rec := p.recs[id]
+	if rec != nil {
+		rec.outlived++
+	}
+	p.mu.Unlock()
+	go func() {
+		t := time.NewTimer(lateMax)
+		defer t.Stop()
+		var res readResult
+		select {
+		case res = <-done:
+		case <-p.ctx.Done():
+			return
+		case <-t.C:
+			late(readResult{wdaErr: &daemon.DriverStartError{Err: errNoAnswer}})
+			select {
+			case res = <-done:
+			case <-p.ctx.Done():
+				return
+			}
+		}
+		late(res)
+		if rec != nil {
+			p.mu.Lock()
+			rec.outlived--
+			p.mu.Unlock()
+		}
+	}()
+}
+
+// late takes what iPhone id's session said after the hub had cut it, while rec
+// is still its record: a session that worked, or whose driver did not start, is
+// an answer as an attach's is (attachWorkedLocked, startFailedLocked), and a
+// wake's failure as a wake's is (wakeFailedLocked). Any other end says nothing:
+// a driver that started after its session's limit is discarded, with no
+// answer. Nor does one that comes during a USB recovery or a CoreDevice reset,
+// whose own preparation follows. One that works late had
+// attached before its limit, or is a failed iPhone's retry, whose session
+// outlasts its limit in the lane (run). Sessions on one phone run one after another,
+// so no newer session has answered before it.
+func (p *preparer) late(id string, rec *prepState, wake bool, res readResult) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if rec.running && !wake {
+		rec.early = &res // its run records the cut first
+		return
+	}
+	p.lateLocked(id, rec, wake, res)
+}
+
+// lateLocked is late for a caller that holds p.mu.
+func (p *preparer) lateLocked(id string, rec *prepState, wake bool, res readResult) {
+	if p.ctx.Err() != nil || p.recs[id] != rec || p.usbHeldLocked(id) || p.cd.resetting || res.untested {
+		return
+	}
+	now := p.now()
+	switch {
+	case res.wdaErr == nil:
+		p.attachWorkedLocked(id, now)
+		if res.address != nil && rec.state == daemon.PrepReady {
+			rec.address, rec.readAt, rec.retryAt = res.address, now, time.Time{}
+			rec.address.ReadAt = now.UTC().Format(time.RFC3339)
+			p.answerLocked(id, rec)
+			p.persistLater()
+		}
+	case !startFailure(res.wdaErr) && (wake || rec.state != daemon.PrepFailed || sessionCancelled(res.wdaErr)):
+		return
+	default:
+		msg := res.wdaErr.Error()
+		logger.Warn("prepare %s: its session, cut at its limit, has failed: %s", id, msg)
+		if wake {
+			p.wakeFailedLocked(id, rec, msg, now)
+		} else {
+			p.startFailedLocked(id, msg, now)
+		}
+	}
+	p.cdRefreshLocked(now)
+}
+
+// sessionCancelled reports whether err is a session that was ended, or whose
+// driver was discarded, and not one that failed on its phone.
+func sessionCancelled(err error) bool {
+	var de *daemon.Error
+	return errors.As(err, &de) && de.Code != daemon.CodeDeviceError || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// startFailure reports whether err is a driver that did not start: on its
+// destination, or in its start attempts (daemon.DriverStartError). Nothing
+// cancels a start, so this is the phone's answer, whenever it comes.
+func startFailure(err error) bool {
+	var start *daemon.DriverStartError
+	return errors.As(err, &start) || destinationFailure(err.Error())
+}
+
+// errNoAnswer is a session that did not answer in the time it had.
+var errNoAnswer = errors.New("WebDriverAgent did not answer in time")
+
 // cutRead is the result of a preparation or read (probe) cut at its time
 // limit.
 func cutRead(platform string, probe bool) readResult {
 	if platform == "ios" && !probe {
-		return readResult{wdaErr: errors.New("WebDriverAgent did not answer in time"), untested: true}
+		return readResult{wdaErr: errNoAnswer, untested: true}
 	}
 	return readResult{reason: "the address read did not finish in time", untested: true}
 }
@@ -898,10 +1049,13 @@ func (p *preparer) tickOne(id string, now time.Time, share *wakeShare) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	rec := p.recs[id]
-	if rec == nil || !idle || p.usbHeldLocked(id) || p.cd.resetting {
+	if rec == nil || !idle || p.usbHeldLocked(id) || p.cd.resetting || rec.outlived > 0 {
 		return
 	}
 	switch {
+	case rec.state == daemon.PrepReady && p.cdHoldsLocked(id, now):
+		// A member of the wedge, by its wake: the reset that is about to run
+		// prepares it, and a read or a wake would only keep the reset waiting.
 	case p.retryDueLocked(id, rec, now, ""):
 		logger.Info("prepare %s: trying WebDriverAgent again", id)
 		p.startLocked(id, rec, false)
@@ -1126,7 +1280,7 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 	s.leaseMu.Unlock()
 	logger.Info("prepare %s: waking the screen under a probe hold", id)
 	began := time.Now()
-	res := p.read(ctx, id, "ios", true, func() {})
+	res := p.read(ctx, id, "ios", true, func() {}, func(res readResult) { p.late(id, rec, true, res) })
 	took := time.Since(began)
 	p.mu.Lock()
 	p.lastWake = took
@@ -1155,14 +1309,7 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 				p.persistLater()
 			}
 		default:
-			msg := res.wdaErr.Error()
-			dest := destinationFailure(msg)
-			p.answerFailedLocked(id, oneLineReason(msg), dest, now)
-			if dest {
-				p.noteDestFailLocked(id, now)
-			} else if unfixableReason(msg) != "" {
-				p.restartCannotFixLocked(id, oneLineReason(msg), now)
-			}
+			p.wakeFailedLocked(id, rec, res.wdaErr.Error(), now)
 		}
 		p.cdRefreshLocked(now)
 	}
@@ -1191,6 +1338,24 @@ func (p *preparer) wake(id string, rec *prepState, wgen int, share *wakeShare) {
 		logger.Warn("prepare %s: the wake did not finish within %s", id, wakeHoldMax)
 	case res.wakeErr == nil:
 		logger.Info("prepare %s: the wake is done", id)
+	}
+}
+
+// wakeFailedLocked follows a wake of iPhone id whose session failed with msg at
+// now. It is the phone's last answer, and counts toward the CoreDevice wedge as
+// a preparation's does. It does not take the phone out of the pool: a ready
+// record is due at once, so the next idle tick reads it under a hold, and that
+// read decides. The caller holds p.mu and refreshes the reset's state.
+func (p *preparer) wakeFailedLocked(id string, rec *prepState, msg string, now time.Time) {
+	dest := destinationFailure(msg)
+	p.answerFailedLocked(id, oneLineReason(msg), dest, now)
+	if dest {
+		p.noteDestFailLocked(id, now)
+	} else if unfixableReason(msg) != "" {
+		p.restartCannotFixLocked(id, oneLineReason(msg), now)
+	}
+	if rec.state == daemon.PrepReady {
+		rec.retryAt = now
 	}
 }
 
@@ -1462,6 +1627,17 @@ func (s *Server) lockOutsideHold(id string) {
 	}
 }
 
+// retryRuns reports whether failed iPhone id's retry, cut at its limit in the
+// lane, still runs and may yet make the phone ready for a reservation that
+// started at from: less than reservationPrepWait ago, or than the retry's own
+// turn in the lane.
+func (p *preparer) retryRuns(id string, from, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rec := p.recs[id]
+	return rec != nil && rec.retry && rec.outlived > 0 && now.Sub(latest(from, rec.laneAt)) < reservationPrepWait
+}
+
 // reservationHold is the sweeper's look at reservation e whose start has
 // come: wait while a USB recovery holds its phone (listed or not, whatever
 // its record), for up to usbRelistWait after a recovery that ended with the
@@ -1469,8 +1645,9 @@ func (s *Server) lockOutsideHold(id string) {
 // read, or preparing: while its preparation waits behind another phone's
 // for the lane, then up to reservationPrepWait from when the latest of the
 // start, the preparation's lane and (an Apple device) the last CoreDevice
-// reset's end came. Fail at once on a failed phone, and on one still
-// preparing after the wait. A device nothing holds that still has a stale
+// reset's end came. A failed phone whose retry has left the lane and still runs
+// is waited for as one that is preparing. Fail at once on any other failed
+// phone, and on one still preparing after the wait. A device nothing holds that still has a stale
 // attachment waits too, and is added to staleStarts. The caller holds
 // s.leaseMu and the lease table's lock.
 func (s *Server) reservationHold(e *leaseEntry, now time.Time) (wait bool, fail string) {
@@ -1488,6 +1665,8 @@ func (s *Server) reservationHold(e *leaseEntry, now time.Time) (wait bool, fail 
 	}
 	switch {
 	case prep == nil:
+	case prep.State == daemon.PrepFailed && s.prep != nil && s.prep.retryRuns(e.device, from, now):
+		return true, ""
 	case prep.State == daemon.PrepFailed:
 		return false, fmt.Sprintf("device %s is not ready: %s", e.device, prep.Reason)
 	case prep.State == daemon.PrepPreparing && now.Sub(from) >= reservationPrepWait:

@@ -28,8 +28,14 @@ package hubd
 //   - a preparation or a read ends (apply): what it said. A read cut at its
 //     limit says nothing: a failure before it stands, and the record is
 //     failed; so it is, and the answer too, when the answer was unknown. A preparation cut there is a failure, not of the destination.
-//   - a wake ends (wake): ready or failed as its session said; cut, kept, and
-//     its record is left alone.
+//   - a wake ends (wake): ready or failed as its session said, and failed, a
+//     ready record is due at once (wakeFailedLocked); cut, kept, and its
+//     record is left alone.
+//   - an iPhone's session that was cut ends after all, or has not ended
+//     lateMax after its limit (late): ready or failed as an attach's, or a
+//     wake's, would be. Kept when it was cancelled, when its driver was
+//     discarded, when its record has gone, and during a USB recovery or a
+//     CoreDevice reset.
 //   - an attach ends (noteAttach): ready (attachWorkedLocked), or failed
 //     (failAttachLocked, attachCannotWorkLocked), also while a run is on the
 //     phone. Kept for any other failure, and for a device that is not shared.

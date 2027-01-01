@@ -264,6 +264,15 @@ func Errorf(code Code, format string, args ...any) *Error {
 	return &Error{ErrorBody: ErrorBody{Code: code, Message: fmt.Sprintf(format, args...)}}
 }
 
+// DriverStartError is a driver that did not start on its device, in all its
+// attempts: nothing of the caller's, such as an app to install, was in the way.
+// An attach's *Error carries it as its Cause.
+type DriverStartError struct{ Err error }
+
+func (e *DriverStartError) Error() string { return e.Err.Error() }
+
+func (e *DriverStartError) Unwrap() error { return e.Err }
+
 // WrapErr builds an *Error around err, keeping it as Cause. If err already
 // is an *Error it is returned unchanged.
 func WrapErr(code Code, err error) *Error {

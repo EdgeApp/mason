@@ -221,6 +221,19 @@ var answerEvents = []answerEvent{
 		}
 		return true
 	}},
+	{"cut session fails on the destination", true, func(a *answersRun) bool {
+		p := a.s.prep
+		p.mu.Lock()
+		rec := p.recs[answersID]
+		p.mu.Unlock()
+		if rec == nil {
+			return false
+		}
+		a.broken, a.forgot = realDest, false
+		p.late(answersID, rec, false, readResult{wdaErr: errors.New(realDest)})
+		a.settled()
+		return true
+	}},
 	{"wake fails", true, func(a *answersRun) bool {
 		if a.away || a.private || a.broken != "" {
 			return false

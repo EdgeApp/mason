@@ -18,8 +18,8 @@ package hubd
 //     WebDriverAgent's start budget) counts as one: it decides the record,
 //     whose own retry follows. A wake's other failure leaves all of these,
 //     and no wake changes the record;
-//   - it says nothing of the device: it was cut at its time limit, its
-//     client went, or, with no team to sign WebDriverAgent, none ran
+//   - it says nothing of the device: it was cut at its time limit (what it
+//     says once it ends counts as above: late), its client went, or, with no team to sign WebDriverAgent, none ran
 //     (readResult.untested); or an attach failed for a reason that names no
 //     state of the device (its caller's signing, a start budget, a session).
 //     The noted failure, the wedge, the episode and the want stay as they
@@ -528,6 +528,60 @@ func (p *preparer) readyAgainLocked(id string, rec *prepState, now time.Time) {
 		rec.retryAt = now
 		logger.Info("prepare %s: ready: an attach works again; its address is read once it is idle", id)
 	}
+}
+
+// startFailedLocked follows a driver of Apple device id that did not start, as
+// msg says, at now: an attach's, or a session's that was cut before it answered
+// (late). On its destination, the device is noted toward the wedge and leaves
+// the pool (failAttachLocked); for a state of the phone a restart cannot fix,
+// attachCannotWorkLocked; for any other reason, attachStartFailedLocked. It
+// reports whether anything changed. The caller holds p.mu and refreshes the
+// reset's state.
+func (p *preparer) startFailedLocked(id, msg string, now time.Time) bool {
+	switch {
+	case destinationFailure(msg):
+		p.noteDestFailLocked(id, now)
+		p.failAttachLocked(id, msg, now)
+		return true
+	case unfixableReason(msg) != "":
+		return p.attachCannotWorkLocked(id, oneLineReason(msg), now)
+	}
+	return p.attachStartFailedLocked(id, oneLineReason(msg), now)
+}
+
+// attachStartFailedLocked fails iPhone id's ready record for reason, why a
+// driver, signed with the hub's team, did not start on it at now. One failure
+// does not say that it will not start again: the record is due at once, so the
+// phone is prepared as its lease ends, before it is free, or at the next idle
+// tick, and ready when that works. With a run in flight, or no record (listed
+// not ready for a moment, or in a USB recovery), the failure is the last
+// answer, which the run or the record made next follows. A record that has
+// failed already is left as it is, with what recovers it, but for the reason
+// of a retry that was cut. It wants no CoreDevice reset, and marks no Apple TV:
+// no preparation would ever test one again. Nor does it do anything on a hub
+// with no team, where the caller's own signs the driver. It reports whether
+// anything changed. The caller holds p.mu.
+func (p *preparer) attachStartFailedLocked(id, reason string, now time.Time) bool {
+	if !p.wdaTeam() {
+		return false
+	}
+	rec := p.recs[id]
+	switch {
+	case rec == nil || rec.state == "" || rec.running || rec.probing:
+		p.answerFailedLocked(id, reason, false, now)
+	case rec.state == daemon.PrepReady:
+		p.failRecordLocked(id, rec, reason, false, now, now)
+	case !rec.destination && rec.reason == errNoAnswer.Error():
+		rec.reason = reason // a retry that was cut: this is its answer
+		p.answerFailedLocked(id, reason, false, now)
+		return true
+	default:
+		return false
+	}
+	if rec != nil && rec.state != "" {
+		rec.retryAt = now
+	}
+	return true
 }
 
 // attachCannotWorkLocked follows an attach of Apple device id that failed at

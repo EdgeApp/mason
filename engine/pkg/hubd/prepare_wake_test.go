@@ -223,22 +223,19 @@ func TestWake_FailureKeepsThePhoneReady(t *testing.T) {
 	}
 }
 
-// An iPhone whose wakes keep failing is skipped by the idle ticks after
-// each failure, for 1, 2, 4, 8 and then 10 ticks, so it never holds the
-// iOS lane every tick; a wake that works ends the back-off. A wake that
-// overruns the tick's share backs off the same way.
+// A wake that overruns its share of the tick counts as one that failed: the
+// ticks that pass over the iPhone double up to wakeBackoffMax, so a slow phone
+// does not keep the lane, and a wake within its share ends it.
 func TestWake_FailingWakesBackOff(t *testing.T) {
 	env := newWakeEnv(t, 1, true)
-	var fail atomic.Bool
-	fail.Store(true)
+	tickWakeShare = 50 * time.Millisecond
+	t.Cleanup(func() { tickWakeShare = 20 * time.Second })
 	var sessions atomic.Int32
 	var delay atomic.Int64
+	delay.Store(int64(80 * time.Millisecond))
 	env.s.prep.mu.Lock()
 	env.s.prep.iosStatus = func(ctx context.Context, id string, attached func()) (map[string]any, error) {
 		sessions.Add(1)
-		if fail.Load() {
-			return nil, fmt.Errorf("WebDriverAgent did not answer")
-		}
 		time.Sleep(time.Duration(delay.Load()))
 		attached()
 		return statusWithIP(iphoneIP), nil
@@ -257,25 +254,42 @@ func TestWake_FailingWakesBackOff(t *testing.T) {
 	}
 	want := []int{1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
 	if got := ticks(len(want)); fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("failing wakes per tick %v, want %v", got, want)
+		t.Fatalf("overrunning wakes per tick %v, want %v", got, want)
 	}
 	pe := &prepEnv{hubEnv: env.hubEnv}
 	if d := pe.device("IPHONE-1"); d.Prep.State != daemon.PrepReady || !d.Available {
-		t.Fatalf("after failing wakes %+v", d.Prep)
+		t.Fatalf("after overrunning wakes %+v", d.Prep)
 	}
 	// Once its back-off has run out, a wake that works ends it.
-	fail.Store(false)
+	tickWakeShare = 20 * time.Second
+	delay.Store(0)
 	ticks(10)
 	if got := ticks(3); fmt.Sprint(got) != "[1 1 1]" {
 		t.Fatalf("wakes per tick after one worked %v, want one each", got)
 	}
+}
 
-	// A wake that overruns the share counts as one that failed.
-	tickWakeShare = 50 * time.Millisecond
-	t.Cleanup(func() { tickWakeShare = 20 * time.Second })
-	delay.Store(int64(80 * time.Millisecond))
-	if got := ticks(3); fmt.Sprint(got) != "[1 0 1]" {
-		t.Fatalf("overrunning wakes per tick %v, want [1 0 1]", got)
+// A wake whose session fails has the next tick read the iPhone, and that read
+// decides: a driver that does not start takes it out until its retry.
+func TestWake_AFailedSessionIsReadAtTheNextTick(t *testing.T) {
+	env := newWakeEnv(t, 1, true)
+	pe := &prepEnv{hubEnv: env.hubEnv}
+	var sessions atomic.Int32
+	env.s.prep.mu.Lock()
+	env.s.prep.iosStatus = func(context.Context, string, func()) (map[string]any, error) {
+		sessions.Add(1)
+		return nil, startErr("IPHONE-1", notAnswering)
+	}
+	env.s.prep.mu.Unlock()
+	for i, want := range []struct {
+		sessions int32
+		ready    bool
+	}{{1, true}, {2, false}, {2, false}} {
+		env.s.prep.tick()
+		env.settled()
+		if d := pe.device("IPHONE-1"); sessions.Load() != want.sessions || d.Ready != want.ready {
+			t.Fatalf("after tick %d: %d sessions, %+v %+v", i+1, sessions.Load(), d.Ready, d.Prep)
+		}
 	}
 }
 

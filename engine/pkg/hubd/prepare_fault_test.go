@@ -225,10 +225,10 @@ func TestPrepareFault_WakeAndProbeReadSpendNone(t *testing.T) {
 	}
 	t.Logf("wake and stale-address read: %d maintenance sessions, fault still armed", env.sessions.Load()-sessions)
 	// read itself: a probe spends none, a preparation spends it.
-	if res := env.s.prep.read(context.Background(), "IPHONE-1", "ios", true, func() {}); res.wdaErr != nil || env.faultsLeft("IPHONE-1") != 1 {
+	if res := env.s.prep.read(context.Background(), "IPHONE-1", "ios", true, func() {}, func(readResult) {}); res.wdaErr != nil || env.faultsLeft("IPHONE-1") != 1 {
 		t.Fatalf("probe read: %v, %d left", res.wdaErr, env.faultsLeft("IPHONE-1"))
 	}
-	if res := env.s.prep.read(context.Background(), "IPHONE-1", "ios", false, func() {}); res.wdaErr == nil || res.wdaErr.Error() != injectedDestinationFault || env.faultsLeft("IPHONE-1") != 0 {
+	if res := env.s.prep.read(context.Background(), "IPHONE-1", "ios", false, func() {}, func(readResult) {}); res.wdaErr == nil || res.wdaErr.Error() != injectedDestinationFault || env.faultsLeft("IPHONE-1") != 0 {
 		t.Fatalf("preparation: %v, %d left", res.wdaErr, env.faultsLeft("IPHONE-1"))
 	}
 }

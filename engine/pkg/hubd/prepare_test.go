@@ -771,7 +771,8 @@ func TestPrepare_HoldBoundedAndWDAFailureOnReRead(t *testing.T) {
 	// waited on the hold is granted.
 	inRead := make(chan struct{})
 	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
+	end := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(end)
 	env.setIOS(func(ctx context.Context, id string, attached func()) (map[string]any, error) {
 		close(inRead)
 		<-release
@@ -799,6 +800,9 @@ func TestPrepare_HoldBoundedAndWDAFailureOnReRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.settled()
+	// The cut session ends: until it does, no tick starts another on the phone.
+	end()
+	waitFor(t, func() bool { r, _ := env.recOf("IPHONE-1"); return r.outlived == 0 })
 	// A re-read whose session cannot reach WebDriverAgent makes the iPhone
 	// failed, and a lease that waited on the hold gets the 409.
 	inRead2, fail := make(chan struct{}), make(chan struct{})
