@@ -3,8 +3,9 @@
 // Test devices page's Test commands tab (TestCommandsTab) shows it;
 // TestCommandsPage serves it alone at /test-devices/commands, on the master
 // and the host, for the addresses that link there.
-import { useEffect, type JSX } from 'react'
+import { useCallback, useEffect, type JSX } from 'react'
 import { asDeviceCommandRecord, logsPath } from '../../../shared/api/logs.js'
+import { usePageHidden, useShownAgain } from '../../hooks/usePolled.js'
 import { useShell } from '../../layout/ShellContext.js'
 import { EmptyState } from '../../ui/EmptyState.js'
 import { CommandTable, useLogPages } from '../logs/records.js'
@@ -15,8 +16,9 @@ export const REFRESH_MS = 5000
 /**
  * Device commands filtered by `device` and `node`, refreshed every
  * `every` ms (5 s) while the page is scrolled to its top, only the first
- * page is shown and no page is loading. Without `audit.read` it shows why
- * it shows nothing.
+ * page is shown and no page is loading. Nothing is refreshed while the browser
+ * hides the page; when it shows again, that first page is read at once.
+ * Without `audit.read` it shows why it shows nothing.
  */
 export function TestCommands({
   device,
@@ -36,13 +38,16 @@ export function TestCommands({
     asDeviceCommandRecord,
   )
   const { refresh, pages: shown, loading } = pages
+  const hidden = usePageHidden()
+  const refreshAtTop = useCallback(() => {
+    if (allowed && window.scrollY === 0 && shown <= 1 && !loading) refresh()
+  }, [allowed, refresh, shown, loading])
+  useShownAgain(hidden, refreshAtTop)
   useEffect(() => {
-    if (!allowed) return undefined
-    const timer = setInterval(() => {
-      if (window.scrollY === 0 && shown <= 1 && !loading) refresh()
-    }, every)
+    if (!allowed || hidden) return undefined
+    const timer = setInterval(refreshAtTop, every)
     return (): void => clearInterval(timer)
-  }, [allowed, every, refresh, shown, loading])
+  }, [allowed, hidden, every, refreshAtTop])
   if (!allowed)
     return (
       <section className="m-card">

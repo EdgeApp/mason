@@ -1,7 +1,8 @@
 // The Test devices page's live feed: the engine's server-sent events
 // (`GET /api/v2/test-devices/events`), read through the app's client. Each
 // device or lease event re-reads the table; while the stream is down the
-// table is re-read every 5 s, and the stream is tried again as often.
+// table is re-read every 5 s, and the stream is tried again as often. While
+// the page is hidden nothing is read and no stream is opened.
 import { useEffect, useRef, useState } from 'react'
 import { TEST_DEVICES_API } from '../../../shared/api/testDevices.js'
 import { useApi } from '../../api/context.js'
@@ -94,7 +95,9 @@ export type FeedState = 'connecting' | 'live' | 'polling'
 /**
  * Follows the engine's events: `refresh` after each device or lease event
  * (bursts settled into one), and every `feedTiming.pollMs` while the stream is
- * down. `onEvent` sees every event. Returns the stream's state.
+ * down. `onEvent` sees every event. While the page is hidden an open stream
+ * stays, but its events go unheard and a lost one is not tried again: the
+ * caller reads once when the page shows. Returns the stream's state.
  */
 export function useDeviceFeed(
   refresh: () => void,
@@ -108,28 +111,41 @@ export function useDeviceFeed(
     const stop = new AbortController()
     let settle: ReturnType<typeof setTimeout> | undefined
     let poll: ReturnType<typeof setInterval> | undefined
+    let down = false
+    let waiting = false
     const soon = (): void => {
       clearTimeout(settle)
-      settle = setTimeout(() => latest.current.refresh(), feedTiming.settleMs)
+      settle = setTimeout(() => {
+        if (!document.hidden) latest.current.refresh()
+      }, feedTiming.settleMs)
+    }
+    const arm = (): void => {
+      clearInterval(poll)
+      if (down && !document.hidden)
+        poll = setInterval(() => latest.current.refresh(), feedTiming.pollMs)
     }
     const polling = (): void => {
-      if (stop.signal.aborted || poll != null) return
+      if (stop.signal.aborted || down) return
       setState('polling')
-      poll = setInterval(() => latest.current.refresh(), feedTiming.pollMs)
+      down = true
+      arm()
     }
     const connect = (): void => {
       if (stop.signal.aborted) return
+      waiting = document.hidden
+      if (waiting) return
       readEvents(
         client,
         stop.signal,
         () => {
-          clearInterval(poll)
-          poll = undefined
+          down = false
+          arm()
           setState('live')
           // What changed while it was down.
           soon()
         },
         (event) => {
+          if (document.hidden) return
           latest.current.onEvent?.(event)
           if (changesTable(event)) soon()
         },
@@ -144,8 +160,14 @@ export function useDeviceFeed(
         },
       )
     }
+    const visibility = (): void => {
+      arm()
+      if (waiting) connect()
+    }
+    document.addEventListener('visibilitychange', visibility)
     connect()
     return (): void => {
+      document.removeEventListener('visibilitychange', visibility)
       stop.abort()
       clearTimeout(settle)
       clearInterval(poll)

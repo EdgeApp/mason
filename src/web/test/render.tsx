@@ -348,6 +348,20 @@ export function matchMedia(matches: (query: string) => boolean): () => void {
   }
 }
 
+/** Hides the page, as another browser tab in front does, or shows it again. */
+export async function hidePage(hidden: boolean): Promise<void> {
+  if (hidden)
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      get: () => true,
+    })
+  else delete (document as { hidden?: boolean }).hidden
+  const { act } = await import('react')
+  await act(async () => {
+    document.dispatchEvent(new window.Event('visibilitychange'))
+  })
+}
+
 /** The narrow tier: phones. */
 export const narrow = (query: string): boolean =>
   query.includes('max-width: 46.49em')

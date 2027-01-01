@@ -25,14 +25,40 @@ export const pollDelay = (base: number, failures: number): number =>
   Math.min(base * 2 ** failures, MAX_POLL_BACKOFF_MS)
 
 /** Whether the page is hidden (another tab, a minimized window), as it changes. */
-function usePageHidden(): boolean {
+export function usePageHidden(): boolean {
   const [hidden, setHidden] = useState(() => document.hidden)
   useEffect(() => {
     const changed = (): void => setHidden(document.hidden)
     document.addEventListener('visibilitychange', changed)
+    // It may have changed between the first drawing and now.
+    changed()
     return (): void => document.removeEventListener('visibilitychange', changed)
   }, [])
   return hidden
+}
+
+/** Waits until the page shows, or `signal` fires; not at all when it shows now. */
+export async function pageShown(signal: AbortSignal): Promise<void> {
+  if (!document.hidden || signal.aborted) return
+  await new Promise<void>((resolve) => {
+    const check = (): void => {
+      if (document.hidden && !signal.aborted) return
+      document.removeEventListener('visibilitychange', check)
+      signal.removeEventListener('abort', check)
+      resolve()
+    }
+    document.addEventListener('visibilitychange', check)
+    signal.addEventListener('abort', check)
+  })
+}
+
+/** Runs `read` once each time the page shows again, given whether it is `hidden`. */
+export function useShownAgain(hidden: boolean, read: () => void): void {
+  const wasHidden = useRef(hidden)
+  useEffect(() => {
+    if (wasHidden.current && !hidden) read()
+    wasHidden.current = hidden
+  }, [hidden, read])
 }
 
 export interface PolledOptions<T> {
@@ -62,11 +88,7 @@ export function usePolled<T>(
     invalidatedBy: hidden ? [] : invalidatedBy,
   })
   const { reload, loading, error } = read
-  const wasHidden = useRef(hidden)
-  useEffect(() => {
-    if (wasHidden.current && !hidden) reload()
-    wasHidden.current = hidden
-  }, [hidden, reload])
+  useShownAgain(hidden, reload)
   const [failures, setFailures] = useState(0)
   useEffect(() => {
     if (loading) return
