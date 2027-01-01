@@ -1,6 +1,7 @@
 // Topology, on the master for managers and administrators: the whole
 // cluster as a map, live. The page fills the window; the map's buttons, the
-// banners and what stands for an empty or failed read lie over it.
+// banners, one object's details and what stands for an empty or failed read
+// lie over it.
 import {
   memo,
   useCallback,
@@ -12,6 +13,7 @@ import {
   type JSX,
 } from 'react'
 import { asNodeInfo, NODE_PATH } from '../../../shared/api/node.js'
+import { NARROW, useMedia } from '../../hooks/useMedia.js'
 import { useResource } from '../../hooks/useResource.js'
 import { Page } from '../../layout/Page.js'
 import { useShell } from '../../layout/ShellContext.js'
@@ -22,7 +24,8 @@ import { Skeleton } from '../../ui/Skeleton.js'
 import { PairNodeSheet } from '../admin/nodes/nodeCards.js'
 import { CardError } from '../admin/nodes/parts.js'
 import { roomier } from './camera.js'
-import { Canvas, zoomIn, zoomOut } from './Canvas.js'
+import { Canvas, elementOf, pathTo, zoomIn, zoomOut } from './Canvas.js'
+import { Details } from './Details.js'
 import { Fade } from './Fade.js'
 import { layOut, type Direction } from './layout.js'
 import { mapObjects, sameObject, type MapObject } from './model.js'
@@ -197,15 +200,16 @@ function PairFirst({ onPaired }: { onPaired: () => void }): JSX.Element {
 /** `/topology`, the master only. */
 export function TopologyPage(): JSX.Element {
   const { session } = useShell()
-  const read = useTopology()
+  const [picked, setPicked] = useState<string | undefined>()
+  const read = useTopology(picked)
   const { topology, devices, budget, names, ready } = read
   const objects = useSteady(
     useMemo(
       () =>
         topology == null
           ? []
-          : mapObjects({ topology, devices, budget, names }),
-      [topology, devices, budget, names],
+          : mapObjects({ topology, devices, budget, names: names.known }),
+      [topology, devices, budget, names.known],
     ),
   )
   const [stage] = useState(() => new Stage())
@@ -219,6 +223,12 @@ export function TopologyPage(): JSX.Element {
         : banners.getBoundingClientRect().bottom -
             map.getBoundingClientRect().top
     }
+    // They come with the page, and after it, and go.
+    const over = room.current?.parentElement?.querySelector('.m-fill__over')
+    if (over == null || typeof ResizeObserver !== 'function') return undefined
+    const watch = new ResizeObserver(() => stage.bannersMoved())
+    watch.observe(over)
+    return (): void => watch.disconnect()
   }, [stage])
   const [direction, setDirection] = useState(keptDirection)
   // The first opening draws the map whichever way shows it larger.
@@ -248,22 +258,81 @@ export function TopologyPage(): JSX.Element {
       return next
     })
   }, [])
-  const [picked, setPicked] = useState<string | undefined>()
-  // One that has left the cluster is selected no more.
+  /** The latest to be picked, which has the focus back; one that has gone leaves it to the map. */
+  const chosen = useRef<string | undefined>(undefined)
+  const current = useRef(objects)
+  current.current = objects
+  /** Opens an object's details, and whatever is folded over it; or closes them. */
+  const select = useCallback((id: string | undefined) => {
+    setPicked(id)
+    if (id == null) return
+    chosen.current = id
+    const over = pathTo(id, current.current)
+    over.delete(id)
+    setFolded((was) =>
+      [...was].some((one) => over.has(one))
+        ? new Set([...was].filter((one) => !over.has(one)))
+        : was,
+    )
+  }, [])
+  const close = useCallback(() => select(undefined), [select])
+  const returnTo = useCallback(() => {
+    const id = chosen.current
+    return (
+      (id != null && current.current.some((object) => object.id === id)
+        ? elementOf(room.current, id)
+        : null) ??
+      room.current?.querySelector<HTMLElement>('.m-topology__canvas')
+    )
+  }, [])
+  // One that has left the cluster is selected no more; its details say so.
   const selected = objects.some(({ id }) => id === picked) ? picked : undefined
 
   const drawn = ready && direction != null
   const alone = drawn && objects.length === 1
   const empty = useRef<HTMLDivElement>(null)
-  // The empty state lies under the master, which the map shows above it.
+  const pane = useRef<HTMLElement>(null)
+  const narrow = useMedia(NARROW)
+  const opened = picked != null
+  // The empty state lies under the master, which the map shows above it, and
+  // the details beside the map, or over its lower part.
   useLayoutEffect(() => {
-    stage.cover({
-      top: 0,
-      right: 0,
-      bottom: alone ? (empty.current?.offsetHeight ?? 0) : 0,
-      left: 0,
-    })
-  }, [stage, alone])
+    const measure = (): void => {
+      const { offsetWidth = 0, offsetHeight = 0 } =
+        (opened ? pane.current : null) ?? {}
+      const sheet = narrow ? offsetHeight : 0
+      const map = room.current
+      map?.style.setProperty('--m-details-sheet', `${sheet}px`)
+      // The map's buttons stand between the banners and the sheet, if they can.
+      const tools = map?.querySelector<HTMLElement>('.m-topology__tools')
+      map?.toggleAttribute(
+        'data-tight',
+        sheet > 0 &&
+          map.offsetHeight - sheet - stage.bannersReach() <
+            (tools?.offsetHeight ?? 0) + (tools?.offsetLeft ?? 0),
+      )
+      stage.cover(
+        {
+          top: 0,
+          right: narrow ? 0 : offsetWidth,
+          bottom: Math.max(
+            sheet,
+            alone ? (empty.current?.offsetHeight ?? 0) : 0,
+          ),
+          left: 0,
+        },
+        selected,
+      )
+    }
+    measure()
+    if (!opened || pane.current == null || typeof ResizeObserver !== 'function')
+      return undefined
+    const watch = new ResizeObserver(measure)
+    watch.observe(pane.current)
+    const over = room.current?.parentElement?.querySelector('.m-fill__over')
+    if (over != null) watch.observe(over)
+    return (): void => watch.disconnect()
+  }, [stage, alone, narrow, opened, selected])
 
   const failed = topology == null ? read.topologyError : undefined
   const notices: BannerItem[] = []
@@ -286,7 +355,15 @@ export function TopologyPage(): JSX.Element {
       fill
       notices={notices}
     >
-      <div ref={room} className="m-topology">
+      <div
+        ref={room}
+        className="m-topology"
+        // From the map's buttons, and from a map whose object has gone.
+        onKeyDown={(event) => {
+          if (event.key === 'Escape' && opened && !event.defaultPrevented)
+            close()
+        }}
+      >
         {drawn && (
           <div className="m-topology__map">
             <Canvas
@@ -296,7 +373,7 @@ export function TopologyPage(): JSX.Element {
               folded={folded}
               onFold={fold}
               selected={selected}
-              onSelect={setPicked}
+              onSelect={select}
               scrolling="auto"
             />
             <Tools stage={stage} direction={direction} onTurn={turn} />
@@ -327,6 +404,18 @@ export function TopologyPage(): JSX.Element {
             </EmptyState>
           </div>
         </Fade>
+        <Details
+          picked={picked}
+          objects={objects}
+          topology={topology}
+          devices={devices}
+          read={read}
+          permissions={session.permissions}
+          onSelect={select}
+          onClose={close}
+          returnTo={returnTo}
+          surface={pane}
+        />
       </div>
     </Page>
   )
