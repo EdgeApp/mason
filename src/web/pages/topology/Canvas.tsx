@@ -264,6 +264,14 @@ export function pathTo(
   return path
 }
 
+/** The button of an object in the map, or in what holds it. */
+export const elementOf = (
+  within: HTMLElement | null,
+  id: string,
+): HTMLElement | null =>
+  within?.querySelector<HTMLElement>(`[data-object="${CSS.escape(id)}"]`) ??
+  null
+
 export interface CanvasProps {
   stage: Stage
   objects: readonly MapObject[]
@@ -312,6 +320,19 @@ export const Canvas = memo(function Canvas({
       ]),
     )
   }, [lines, trays, drawn])
+  // What leaves with the focus hands it on: a fold button to its object,
+  // if that stays drawn, and all else to the map.
+  useLayoutEffect(() => {
+    const held = document.activeElement
+    if (!world.current?.contains(held) || held?.closest('[inert]') == null)
+      return
+    const folds = held.closest<HTMLElement>('[data-fold]')?.dataset.fold
+    const heir =
+      folds != null && shown.has(folds)
+        ? elementOf(canvas.current, folds)
+        : canvas.current
+    heir?.focus({ preventScroll: true })
+  }, [shown])
   useLayoutEffect(() => {
     stage.onGone = (ids): void => {
       for (const id of ids) closers.current.get(id)?.()
@@ -364,9 +385,15 @@ export const Canvas = memo(function Canvas({
     }
   }, [stage])
   useEffect(() => {
-    if (selected != null) stage.reveal(selected)
+    if (selected != null) stage.choose(selected)
   }, [stage, selected])
 
+  /** Lets the selected object go, and gives it the focus. */
+  const letGo = useCallback(() => {
+    onSelect(undefined)
+    if (selected != null)
+      elementOf(canvas.current, selected)?.focus({ preventScroll: true })
+  }, [onSelect, selected])
   const onClick = useCallback(
     (event: MouseEvent): void => {
       // The click that ends a drag is no press; one from a key always is.
@@ -378,16 +405,17 @@ export const Canvas = memo(function Canvas({
         onFold(fold)
         return
       }
-      onSelect(target.closest<HTMLElement>('[data-object]')?.dataset.object)
+      const { object } =
+        target.closest<HTMLElement>('[data-object]')?.dataset ?? {}
+      if (object == null) letGo()
+      else onSelect(object)
     },
-    [onFold, onSelect],
+    [onFold, onSelect, letGo],
   )
   const onKeyDown = (event: KeyboardEvent): void => {
     if (event.key === 'Escape' && selected != null) {
-      onSelect(undefined)
-      canvas.current
-        ?.querySelector<HTMLElement>(`[data-object="${CSS.escape(selected)}"]`)
-        ?.focus({ preventScroll: true })
+      event.preventDefault()
+      letGo()
       return
     }
     const gesture = keyGesture(event)
