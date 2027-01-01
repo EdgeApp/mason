@@ -4,6 +4,7 @@
 // which takes focus; and the day a thing happened.
 import {
   useCallback,
+  useEffect,
   useRef,
   useState,
   type JSX,
@@ -134,6 +135,12 @@ export function useActions(): Actions {
     { key: string; message: string } | undefined
   >()
   const error = useRef<HTMLParagraphElement>(null)
+  // Once the failure is drawn: until then the ref is another's, or nobody's.
+  useEffect(() => {
+    if (failure == null) return undefined
+    const timer = setTimeout(() => error.current?.focus(), 0)
+    return (): void => clearTimeout(timer)
+  }, [failure])
   const run = useCallback(
     async (key: string, work: () => Promise<void>): Promise<boolean> => {
       setBusy(key)
@@ -143,7 +150,6 @@ export function useActions(): Actions {
         return true
       } catch (reason) {
         setFailure({ key, message: (reason as Error).message })
-        setTimeout(() => error.current?.focus(), 0)
         return false
       } finally {
         setBusy(undefined)

@@ -434,6 +434,59 @@ describe('Settings → Apple ID', () => {
     )
   })
 
+  it('needs a code: a failure takes focus also while another form’s collapses, and after it has', async () => {
+    const refusal = (error: string): object => ({
+      status: 400,
+      body: { error },
+    })
+    openSettings({
+      [SIGNING]: signedOut({ needsCode: true, appleId: 'ada@example.test' }),
+      'POST /api/v2/apple/session/code': refusal('Wrong code'),
+      'POST /api/v2/apple/session/resend': refusal('No password is stored'),
+    })
+    const apple = await card('Apple ID for Xcode downloads')
+    await within(apple).findByText(/Apple sent a six-digit code/)
+    // Each failure stays drawn while it collapses, until its transition ends.
+    const style = document.createElement('style')
+    style.textContent = '.m-grow { transition-duration: 0.2s; }'
+    document.head.append(style)
+    try {
+      const fails = async (button: string, error: string): Promise<Element> => {
+        const press = within(apple).getByRole('button', { name: button })
+        press.focus()
+        fireEvent.click(press)
+        await until(
+          () =>
+            document.activeElement?.getAttribute('role') === 'alert' &&
+            document.activeElement.textContent!.includes(error),
+          `focus on “${error}”`,
+        )
+        return document.activeElement!
+      }
+      type('Two-factor code', '123456', apple)
+      const code = await fails('Send code to the master', 'Wrong code')
+      const resend = await fails('Send a new code', 'No password is stored')
+      assert(code.isConnected, 'the first still collapsing')
+      // The first fails again meanwhile, then the other: each has its element still.
+      assert.equal(await fails('Send code to the master', 'Wrong code'), code)
+      assert.equal(
+        await fails('Send a new code', 'No password is stored'),
+        resend,
+      )
+      // The first has collapsed and is gone; the other fails again as it collapses.
+      fireEvent.transitionEnd(code.closest('.m-grow')!, {
+        propertyName: 'grid-template-rows',
+      })
+      await until(() => !code.isConnected, 'the first gone')
+      assert.equal(
+        await fails('Send a new code', 'No password is stored'),
+        resend,
+      )
+    } finally {
+      style.remove()
+    }
+  })
+
   it('needs a code: when Apple refuses the new sign-in, the card reads its state again and offers the sign-in form', async () => {
     const notice =
       'Apple refused the sign-in for ada@example.test: Wrong password'
