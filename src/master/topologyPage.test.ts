@@ -12,6 +12,11 @@ import { syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
+import { clientPasswordHash } from '../auth/passwordKdf.js'
+import {
+  clientParameters,
+  DEFAULT_PASSWORD_COSTS,
+} from '../auth/passwordProtocol.js'
 import { NODE_MONITOR } from '../node/nodeMonitor.js'
 import { startNode, type RunningNode } from '../node/serve.js'
 import { cluster, type Cluster } from '../test/cluster.js'
@@ -208,15 +213,16 @@ describe('The Topology page in a real browser', function () {
     unnamed()
   })
 
-  /** The administrator, signed in, at a window size, in a theme. */
+  /** The administrator, or another, signed in, at a window size, in a theme. */
   const signedIn = async (
     name: string,
     node: RunningNode,
     size: string,
+    username = 'paul',
   ): Promise<Browser> => {
     const b = await openBrowser({ daemon, wrapper }, name, node, size)
     open.push(b.close)
-    await masterSignIn(b, 'paul', PASSWORD)
+    await masterSignIn(b, username, PASSWORD)
     await holds(b, "location.pathname !== '/sign-in'", 'signed in')
     await b.script("localStorage.setItem('mason-appearance', 'light')")
     return b
@@ -248,6 +254,8 @@ describe('The Topology page in a real browser', function () {
   /** A cluster with every kind of object, all of it fake or on this computer. */
   const wholeCluster = async (
     name: string,
+    /** How many readings each machine has, one every 2 minutes up to now. */
+    readings = 1,
   ): Promise<{
     c: Cluster
     master: Master
@@ -332,15 +340,25 @@ describe('The Topology page in a real browser', function () {
       receivedKbps: 120,
       sentKbps: 30,
     })
-    master.nodeMonitors.setOwn(reading(18))
-    for (const [worker, cpu] of [
-      ['example-mac', 42],
-      ['example-linux', 7],
-    ] as const)
-      void master.nodeMonitors.methods().events![NODE_MONITOR]!(
-        reading(cpu),
-        master.registry.link(c.fingerprint(worker))!,
-      )
+    for (let ago = readings - 1; ago >= 0; ago--) {
+      const then = (cpuPercent: number): Json => ({
+        ...reading(Math.round(cpuPercent + 6 * Math.sin(ago / 3))),
+        ageMs: ago * 120_000,
+        memoryUsedBytes: (2 + Math.sin(ago / 5)) * 2 ** 30,
+        receivedKbps: 42_000 - 30_000 * Math.cos(ago / 4),
+        sentKbps: 17_000,
+      })
+      const say = readings === 1 ? reading : then
+      master.nodeMonitors.setOwn(say(18))
+      for (const [worker, cpu] of [
+        ['example-mac', 42],
+        ['example-linux', 7],
+      ] as const)
+        void master.nodeMonitors.methods().events![NODE_MONITOR]!(
+          say(cpu),
+          master.registry.link(c.fingerprint(worker))!,
+        )
+    }
     // Device Farm is on for the page to read, and asks AWS nothing.
     const setting = master.deviceFarmSetting.bind(master)
     master.deviceFarmSetting = (): ReturnType<typeof setting> => ({
@@ -874,7 +892,8 @@ describe('The Topology page in a real browser', function () {
     const ENGINE = 'Test devices could not be read.'
     const READ = 'The topology could not be read again.'
     const box = `JSON.stringify(${object('master')}.getBoundingClientRect())`
-    const still = await value(b, box)
+    const before = await value(b, box)
+    let still = ''
     const engine = c.master.engine!
     const monitors = master.nodeMonitors
     const readings = monitors.own.bind(monitors)
@@ -887,6 +906,13 @@ describe('The Topology page in a real browser', function () {
       })
       await holds(b, `(${TITLES}).includes('${ENGINE}')`, 'the engine’s banner')
       await pause(900)
+      // Nobody has moved the map yet, so it has made room for the banner.
+      assert.notEqual(await value(b, box), before)
+      await tidy(b, 'under the banner')
+      // Once the viewer has, the next banner moves nothing.
+      await b.tap('[aria-label="Zoom out"]')
+      await pause(900)
+      still = await value(b, box)
       monitors.own = (): never => {
         throw new Error('Example failure')
       }
@@ -909,5 +935,352 @@ describe('The Topology page in a real browser', function () {
       await pause(900)
     })
     assert.equal(await value(b, box), still)
+  })
+
+  /** What the open details say. */
+  const PANE = "document.querySelector('.m-sidepane[data-open]')"
+  /** The title of the open details, once the one before has faded. */
+  const titled = async (b: Browser, name: string): Promise<void> =>
+    await holds(
+      b,
+      `${PANE}?.querySelector('h2').textContent === ${JSON.stringify(name)}`,
+      `the details of ${name}`,
+    )
+  /** Where the pane stands and how much of it shows; the page's own slides are ten times as long while it is read. */
+  const PANE_AT =
+    "const r = document.querySelector('.m-sidepane')?.getBoundingClientRect(); return { x: r?.x, y: r?.y }"
+  const slides = async (
+    b: Browser,
+    act: () => Promise<void>,
+    ms: number,
+  ): Promise<Json[]> => {
+    const last = async (seconds: string): Promise<void> =>
+      void (await b.script(
+        `for (const name of ['in', 'out']) document.documentElement.style.setProperty('--m-dur-sheet-' + name, '${seconds}')`,
+      ))
+    await last('2s')
+    await startFrames(b, PANE_AT, ms)
+    await act()
+    const frames = await collectFrames(b)
+    await b.script(
+      "for (const name of ['in', 'out']) document.documentElement.style.removeProperty('--m-dur-sheet-' + name)",
+    )
+    return frames
+  }
+  /** It went from one place to the other, through places between, and never past either. */
+  const slid = (
+    frames: Json[],
+    axis: 'x' | 'y',
+    [from, to]: [number, number],
+    what: string,
+  ): void => {
+    const at = frames
+      .map((frame) => frame[axis] as number | undefined)
+      .filter((one): one is number => one != null)
+    const way = at.map((one) => (one - from) / (to - from))
+    assert(
+      way.every((part) => part > -0.01 && part < 1.01),
+      `${what} never goes past: ${at.join(' ')}`,
+    )
+    assert(
+      way.some((part) => part > 0.05 && part < 0.95),
+      `${what} is seen on its way: ${at.join(' ')}`,
+    )
+    for (const [n, part] of way.entries())
+      assert(n === 0 || part >= way[n - 1]! - 0.001, `${what} goes on`)
+  }
+
+  it('T4 an object’s details: every kind and its link, its hour of load, one that goes, another person’s VM, and a sheet on a phone', async () => {
+    const { c, master, devices, list, vm, boot, mesh } = await wholeCluster(
+      't4',
+      30,
+    )
+    trust(wrapper, [c.master])
+    const mac = mesh('example-mac')
+    devices.push(
+      phone('phone', mac, {
+        lease: lease(),
+        osVersion: '26.2',
+        reservations: [
+          {
+            holder: 'account:1',
+            startsAt: new Date(Date.now() + 2 * HOUR).toISOString(),
+            expiresAt: new Date(Date.now() + 3 * HOUR).toISOString(),
+          },
+        ],
+      }),
+      phone('robot', mac, { platform: 'android' }),
+      web('browser-1', mac, { lease: lease() }),
+      web('browser-2', mac),
+    )
+    list()
+    const PURPOSE = 'example secret purpose'
+    const made = await vm(PURPOSE)
+    await boot('example-build')
+    await c.until(
+      () => master.pools.machines()[0]?.state === 'ready',
+      30_000,
+      'the pool machine paired',
+    )
+    const node = `node:${c.fingerprint('example-mac')}`
+    const b = await signedIn('topology-t4', c.master, '1440x900')
+    const choose = async (page: Browser, id: string): Promise<void> => {
+      await page.script(`${object(id)}.click()`)
+      await holds(
+        page,
+        `${PANE} != null && ${object(id)}.ariaPressed === 'true'`,
+        `${id} selected`,
+      )
+    }
+    await b.open('/topology')
+    await drawn(b)
+
+    // It slides in from the right edge, beside an object that stays in view.
+    const width = Number(await value(b, 'innerWidth'))
+    const stands = width - 23 * 16
+    const came = await slides(b, async () => await choose(b, node), 3_000)
+    slid(came, 'x', [width, stands], 'the pane, coming')
+    await titled(b, 'example-mac')
+    assert.equal(
+      await value(b, `document.activeElement === ${PANE}.querySelector('h2')`),
+      'true',
+      'focus is on its title',
+    )
+    await holds(
+      b,
+      `${PANE}.querySelector('.m-load__plot path') != null`,
+      'hour',
+    )
+    assert.equal(
+      await value(
+        b,
+        `[...document.querySelectorAll('[data-lit]')].map((e) => e.dataset.line).join()`,
+      ),
+      `line:${node}`,
+    )
+    assert((await middle(b, node)).x < stands, 'in view beside them')
+    await pause()
+    await b.shot('topology-details.png')
+
+    // The master has no worker of its own, and a load.
+    await choose(b, 'master')
+    await titled(b, 'example-master')
+    await holds(
+      b,
+      `${PANE}.querySelector('.m-load__plot path') != null && ${PANE}.querySelector('.m-details__figures').textContent.includes('%')`,
+      'the master’s hour',
+    )
+    // Back to its edge, the focus to the object.
+    const went = await slides(
+      b,
+      async () => {
+        await b.tap('.m-sidepane [aria-label="Close"]')
+        await holds(b, `${PANE} == null`, 'closed')
+      },
+      3_000,
+    )
+    slid(went, 'x', [stands, width], 'the pane, going')
+    await holds(b, "document.querySelector('.m-sidepane') == null", 'gone')
+    assert.equal(
+      await value(b, `document.activeElement === ${object('master')}`),
+      'true',
+    )
+
+    // Every kind, and where its link goes.
+    const kinds = JSON.parse(
+      await value(
+        b,
+        "JSON.stringify([...document.querySelectorAll('[data-object]')].map((e) => [e.dataset.kind, e.dataset.object]))",
+      ),
+    ) as Array<[string, string]>
+    const links: Record<string, [string, string]> = {
+      master: ['Open Settings', '/settings'],
+      node: ['Open in Nodes', '/nodes#node-'],
+      host: ['Open in Nodes', '/nodes#node-'],
+      account: ['Open in Cloud', '/cloud'],
+      vmPool: ['Open in Cloud', '/cloud'],
+      browserPool: ['Open in Cloud', '/cloud'],
+      browsers: ['Open in Test devices', '/test-devices'],
+      machine: ['Open in Nodes', '/nodes#node-'],
+      vm: ['Open in VMs', '/test-devices?tab=vms'],
+      device: ['Open in Test devices', '/test-devices'],
+      browser: ['Open in Test devices', '/test-devices'],
+    }
+    assert.deepEqual(
+      [...new Set(kinds.map(([kind]) => kind))].sort(),
+      Object.keys(links).sort(),
+      'every kind is on the map',
+    )
+    for (const [kind, [words, to]] of Object.entries(links)) {
+      await choose(b, kinds.find(([one]) => one === kind)![1])
+      assert.equal(
+        await value(b, `${PANE}.querySelector('a.m-btn')?.textContent`),
+        words,
+        kind,
+      )
+      await b.script(`${PANE}.querySelector('a.m-btn').click()`)
+      await holds(
+        b,
+        `(location.pathname + location.search + location.hash).startsWith('${to}') && document.querySelector('h1') != null`,
+        `${kind} leads to ${to}`,
+      )
+      if (to.includes('#'))
+        await holds(
+          b,
+          'document.getElementById(location.hash.slice(1)) != null',
+          `${kind}’s card is there`,
+        )
+      await b.open('/topology')
+      await drawn(b)
+    }
+
+    // At its own speed: in, one object's giving way to another's, and out.
+    await record(b, 'topology-details-motion.mp4', async () => {
+      await pause(600)
+      await choose(b, node)
+      await pause(1_800)
+      await choose(b, `device:phone@${mac}`)
+      await pause(1_500)
+      await choose(b, 'account:example-cloud')
+      await pause(1_500)
+      await b.tap('.m-sidepane [aria-label="Close"]')
+      await pause(1_200)
+    })
+
+    // The phone's has who holds it, and until when.
+    await choose(b, `device:phone@${mac}`)
+    for (const words of ['Current lease', 'example tests', 'Upcoming'])
+      await holds(b, `${PANE}.textContent.includes('${words}')`, words)
+    await b.command('pressKey', { key: 'Escape' })
+    await holds(b, `${PANE} == null`, 'Escape closes them')
+
+    // A phone: a sheet, with the object in view over it, that a drag closes.
+    const narrow = await signedIn('topology-t4-narrow', c.master, '390x844')
+    await narrow.open('/topology')
+    await drawn(narrow)
+    await choose(narrow, `device:phone@${mac}`)
+    await pause()
+    const top = Number(
+      await value(narrow, `${PANE}.getBoundingClientRect().top`),
+    )
+    const shown = await middle(narrow, `device:phone@${mac}`)
+    const banners = Number(
+      await value(
+        narrow,
+        "document.querySelector('.m-banners')?.getBoundingClientRect().bottom ?? 0",
+      ),
+    )
+    assert(top > 200, `the sheet leaves ${top} px of the window`)
+    assert(
+      shown.y > banners && shown.y < top,
+      `${shown.y} is between ${banners} and ${top}`,
+    )
+    assert.equal(
+      await value(narrow, "document.querySelector('dialog[open], .m-scrim')"),
+      'null',
+      'the map stays usable',
+    )
+    assert.equal(
+      await value(
+        narrow,
+        `(() => { const tools = document.querySelector('.m-topology__tools'); const r = tools.getBoundingClientRect(); return getComputedStyle(tools).visibility === 'hidden' || (r.bottom <= ${top} && r.top >= ${banners}) })()`,
+      ),
+      'true',
+      'the map’s buttons stand between, or are gone',
+    )
+    await narrow.shot('topology-details-narrow.png')
+    const drag = async (by: number): Promise<void> =>
+      void (await narrow.command('dragAndDrop', {
+        from: { point: `195, ${Math.round(top + 20)}` },
+        to: { point: `195, ${Math.round(top + 20 + by)}` },
+        holdDuration: 50,
+        duration: 500,
+      }))
+    await record(narrow, 'topology-details-phone.mp4', async () => {
+      await pause(600)
+      await drag(50)
+      await pause(900)
+      assert.equal(
+        Number(await value(narrow, `${PANE}.getBoundingClientRect().top`)),
+        top,
+        'let go short, it is back',
+      )
+      await drag(260)
+      await holds(narrow, `${PANE} == null`, 'dragged away')
+      await pause(900)
+    })
+    await holds(
+      narrow,
+      "document.querySelector('.m-sidepane') == null",
+      'the sheet gone',
+    )
+    // Text twice the size: nothing scrolls sideways.
+    await narrow.script("document.documentElement.style.fontSize = '200%'")
+    await choose(narrow, `device:phone@${mac}`)
+    await pause()
+    assert.equal(
+      await value(
+        narrow,
+        `document.documentElement.scrollWidth <= innerWidth && ${PANE}.querySelector('.m-sidepane__body').scrollWidth <= ${PANE}.querySelector('.m-sidepane__body').clientWidth && ${PANE}.querySelector('h2').clientWidth > 250`,
+      ),
+      'true',
+      'text at 200%',
+    )
+
+    // A manager reads of another person's VM all but what it is for.
+    const p = clientParameters(
+      Buffer.from('topology-mona'.padEnd(16, '-')).toString('hex').slice(0, 32),
+      DEFAULT_PASSWORD_COSTS,
+    )
+    await master.people.create(localOperator, {
+      name: 'Mona Manager',
+      username: 'mona',
+      role: 'manager',
+      emails: ['mona@example.test'],
+      password: {
+        clientHash: await clientPasswordHash(PASSWORD, p),
+        clientParameters: p,
+      },
+    })
+    const mona = await signedIn(
+      'topology-t4-mona',
+      c.master,
+      '1440x900',
+      'mona',
+    )
+    await mona.open('/topology')
+    await drawn(mona)
+    await choose(mona, `vm:${made}`)
+    await titled(mona, 'VM')
+    await holds(
+      mona,
+      `${PANE}.textContent.includes('Ends in')`,
+      'its time left',
+    )
+    assert.equal(
+      await value(mona, `${PANE}.querySelector('a.m-btn')`),
+      'null',
+      'no link',
+    )
+    await mona.script(
+      `window.masonRead = undefined; Promise.all(['/api/v2/topology', '/api/v2/topology/load?vm=${made}'].map((path) => fetch(path).then((answer) => answer.text()))).then((all) => { window.masonRead = document.documentElement.outerHTML + all.join() })`,
+    )
+    await holds(mona, 'window.masonRead != null', 'both read')
+    assert.equal(
+      await value(
+        mona,
+        `window.masonRead.includes('${made}') && !window.masonRead.includes('${PURPOSE}')`,
+      ),
+      'true',
+      'its purpose is nowhere',
+    )
+
+    // It goes while its details are open, which stay and say so.
+    await choose(b, `vm:${made}`)
+    await titled(b, PURPOSE)
+    master.testMachines.destroy(localOperator, made)
+    await b.visible('This is no longer in the cluster.')
+    await holds(b, `${object(`vm:${made}`)} == null`, 'gone from the map')
+    await titled(b, PURPOSE)
   })
 })

@@ -10,6 +10,7 @@ import { Dialog } from './Dialog.js'
 import { Menu, TYPEAHEAD_MS, type MenuEntry } from './Menu.js'
 import { Popover } from './Popover.js'
 import { DRAG_TO_CLOSE, Sheet } from './Sheet.js'
+import { SidePane, type SidePaneProps } from './SidePane.js'
 
 afterEach(cleanup)
 
@@ -634,6 +635,206 @@ describe('Sheets', () => {
   })
 })
 
+describe('A side pane', () => {
+  const Pane = (props: Partial<SidePaneProps>): JSX.Element => (
+    <Opener>
+      {(isOpen, close) => (
+        <SidePane
+          open={isOpen}
+          onClose={close}
+          side="right"
+          title="Example node"
+          {...props}
+        >
+          <button>Inside</button>
+        </SidePane>
+      )}
+    </Opener>
+  )
+  const pane = (): HTMLElement | null =>
+    document.querySelector<HTMLElement>('.m-sidepane')
+
+  it('U10 stands at either side with its parts, and leaves the page behind it usable', async () => {
+    const { rerender } = render(
+      <Pane
+        lead={<i>picture</i>}
+        detail={<p>Node</p>}
+        aside={<b>Idle</b>}
+        footer={<button>Reset</button>}
+      />,
+    )
+    assert.equal(pane(), null)
+    const trigger = await open()
+    const region = screen.getByRole('region', { name: 'Example node' })
+    assert(region.classList.contains('m-sidepane--right'))
+    for (const text of ['picture', 'Node', 'Idle'])
+      assert(screen.getByText(text).closest('.m-sidepane__head') != null)
+    assert(
+      screen.getByText('Reset').closest('.m-sidepane__foot') != null,
+      'a footer',
+    )
+    // No dialog, no scrim, and no focus trap.
+    assert.equal(document.querySelector('dialog, .m-scrim'), null)
+    assert.equal(trigger.closest('[inert]'), null)
+    trigger.focus()
+    assert(document.activeElement === trigger)
+    rerender(<Pane side="left" />)
+    assert(pane()!.classList.contains('m-sidepane--left'))
+    assert.equal(pane()!.querySelector('.m-sidepane__foot'), null)
+  })
+
+  it('U10 takes focus to its title and gives it back, by Close and Escape', async () => {
+    render(<Pane />)
+    const trigger = await open()
+    const title = screen.getByRole('heading', { name: 'Example node' })
+    assert(document.activeElement === title)
+    await act(async () => screen.getByRole('button', { name: 'Close' }).click())
+    assert.equal(state(), 'closed')
+    assert.equal(pane(), null)
+    assert(document.activeElement === trigger)
+    await open()
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab' })
+    assert.equal(state(), 'open')
+    await act(async () =>
+      fireEvent.keyDown(screen.getByRole('button', { name: 'Inside' }), {
+        key: 'Escape',
+      }),
+    )
+    assert.equal(state(), 'closed')
+    assert(document.activeElement === trigger)
+  })
+
+  it('U10 gives focus to what it is told to, and takes none that has moved on', async () => {
+    let close = (): void => undefined
+    render(
+      <>
+        <button>Elsewhere</button>
+        <Opener>
+          {(isOpen, done) => {
+            close = done
+            return (
+              <SidePane
+                open={isOpen}
+                onClose={done}
+                side="right"
+                title="Example"
+                returnTo={() =>
+                  screen.getByRole('button', { name: 'Elsewhere' })
+                }
+              >
+                <p>text</p>
+              </SidePane>
+            )
+          }}
+        </Opener>
+      </>,
+    )
+    const trigger = await open()
+    await act(async () => close())
+    const other = screen.getByRole('button', { name: 'Elsewhere' })
+    assert(document.activeElement === other)
+    await open()
+    trigger.focus()
+    await act(async () => close())
+    assert(document.activeElement === trigger)
+  })
+
+  it('U10 stays drawn, inert, until it has slid out, and turns round when opened on the way', async () => {
+    const unstyle = withStyle('.m-sidepane { transition-duration: 0.3s; }')
+    try {
+      render(<Pane />)
+      await open()
+      const first = pane()!
+      await act(async () =>
+        screen.getByRole('button', { name: 'Close' }).click(),
+      )
+      assert.equal(pane(), first)
+      assert.equal(first.hasAttribute('inert'), true)
+      assert.equal(first.hasAttribute('data-open'), false)
+      // Opened again before it is gone: the same pane, and its end is no end.
+      await open()
+      assert.equal(pane(), first)
+      assert.equal(first.hasAttribute('inert'), false)
+      fireEvent.transitionEnd(first, { propertyName: 'transform' })
+      assert.equal(pane(), first)
+      await act(async () =>
+        screen.getByRole('button', { name: 'Close' }).click(),
+      )
+      // What ends inside it, or another property of its own, is not its end.
+      fireEvent.transitionEnd(first.firstElementChild!, {
+        propertyName: 'transform',
+      })
+      fireEvent.transitionEnd(first, { propertyName: 'color' })
+      assert.equal(pane(), first)
+      fireEvent.transitionEnd(first, { propertyName: 'transform' })
+      assert.equal(pane(), null)
+      // One with nothing left to play goes at once.
+      await open()
+      pane()!.getAnimations = (): Animation[] => []
+      await act(async () =>
+        screen.getByRole('button', { name: 'Close' }).click(),
+      )
+      assert.equal(pane(), null)
+    } finally {
+      unstyle()
+    }
+  })
+
+  it('U10 is dragged down by its head on narrow: far enough closes it, short does not', async () => {
+    const restore = matchMedia(narrow)
+    const unstyle = withStyle('.m-sidepane { transition-duration: 0.3s; }')
+    try {
+      render(<Pane />)
+      await open()
+      const sheet = pane()!
+      const head = sheet.querySelector<HTMLElement>('.m-sidepane__head')!
+      let captured = 0
+      head.setPointerCapture = (): void => void captured++
+      // Close is pressed, not dragged.
+      fireEvent.pointerDown(screen.getByRole('button', { name: 'Close' }), {
+        clientY: 100,
+      })
+      fireEvent.pointerMove(head, { clientY: 300 })
+      assert.equal(sheet.style.transform, '')
+      assert.equal(captured, 0)
+      fireEvent.pointerDown(head, { clientY: 100 })
+      assert.equal(captured, 1)
+      fireEvent.pointerMove(head, { clientY: 140 })
+      assert.equal(sheet.style.transform, 'translateY(40px)')
+      assert.equal(sheet.hasAttribute('data-dragging'), true)
+      fireEvent.pointerUp(head)
+      assert.equal(sheet.style.transform, '')
+      assert.equal(sheet.hasAttribute('data-returned'), true)
+      assert.equal(state(), 'open')
+      fireEvent.pointerDown(head, { clientY: 100 })
+      fireEvent.pointerMove(head, { clientY: 100 + DRAG_TO_CLOSE + 20 })
+      await act(async () => fireEvent.pointerUp(head))
+      assert.equal(state(), 'closed')
+      // Its way out starts where the drag left it.
+      assert.equal(sheet.style.transform, '')
+      assert.equal(sheet.hasAttribute('data-dragging'), false)
+      assert.equal(
+        sheet.style.getPropertyValue('--m-drag'),
+        `${DRAG_TO_CLOSE + 20}px`,
+      )
+    } finally {
+      unstyle()
+      restore()
+    }
+  })
+
+  it('U10 is not dragged with room beside it', async () => {
+    render(<Pane />)
+    await open()
+    const head = pane()!.querySelector<HTMLElement>('.m-sidepane__head')!
+    fireEvent.pointerDown(head, { clientY: 100 })
+    fireEvent.pointerMove(head, { clientY: 400 })
+    fireEvent.pointerUp(head)
+    assert.equal(pane()!.style.transform, '')
+    assert.equal(state(), 'open')
+  })
+})
+
 describe('Alerts', () => {
   it('confirms a destructive action with the danger fill, and backs out with Cancel or Esc', async () => {
     const events: string[] = []
@@ -691,7 +892,7 @@ describe('Alerts', () => {
     const field = screen.getByRole('textbox', {
       name: /Type mason-host-1 to confirm/,
     })
-    assert.equal(document.activeElement, field)
+    assert(document.activeElement === field)
     const confirm = screen.getByRole('button', { name: 'Remove host' })
     assert.equal((confirm as HTMLButtonElement).disabled, true)
     fireEvent.change(field, { target: { value: 'mason-host' } })
@@ -783,17 +984,17 @@ describe('Menus', () => {
     const menu = screen.getByRole('menu', { name: 'Account' })
     assert.equal(button.getAttribute('aria-expanded'), 'true')
     assert.equal(button.getAttribute('aria-controls'), menu.id)
-    assert.equal(document.activeElement, items()[0])
+    assert(document.activeElement === items()[0])
     fireEvent.keyDown(menu, { key: 'ArrowDown' })
-    assert.equal(document.activeElement, items()[1])
+    assert(document.activeElement === items()[1])
     fireEvent.keyDown(menu, { key: 'End' })
-    assert.equal(document.activeElement, items()[3])
+    assert(document.activeElement === items()[3])
     fireEvent.keyDown(menu, { key: 'ArrowDown' })
-    assert.equal(document.activeElement, items()[0])
+    assert(document.activeElement === items()[0])
     fireEvent.keyDown(menu, { key: 'ArrowUp' })
-    assert.equal(document.activeElement, items()[3])
+    assert(document.activeElement === items()[3])
     fireEvent.keyDown(menu, { key: 'Home' })
-    assert.equal(document.activeElement, items()[0])
+    assert(document.activeElement === items()[0])
     const dark = screen.getByRole('menuitemradio', { name: 'Dark' })
     assert.equal(dark.getAttribute('aria-checked'), 'true')
     assert.equal(
@@ -808,9 +1009,9 @@ describe('Menus', () => {
     )
     await act(async () => fireEvent.keyDown(menu, { key: 'Escape' }))
     assert.equal(screen.queryByRole('menu'), null)
-    assert.equal(document.activeElement, button)
+    assert(document.activeElement === button)
     await act(async () => fireEvent.keyDown(button, { key: 'ArrowDown' }))
-    assert.equal(document.activeElement, items()[0])
+    assert(document.activeElement === items()[0])
     await act(async () =>
       fireEvent.keyDown(screen.getByRole('menu'), { key: 'Tab' }),
     )
@@ -829,27 +1030,27 @@ describe('Menus', () => {
     Date.now = (): number => now
     try {
       fireEvent.keyDown(menu, { key: 'd' })
-      assert.equal(
-        document.activeElement,
-        screen.getByRole('menuitemradio', { name: 'Dark' }),
+      assert(
+        document.activeElement ===
+          screen.getByRole('menuitemradio', { name: 'Dark' }),
       )
       now += 10
       fireEvent.keyDown(menu, { key: 'e' })
-      assert.equal(
-        document.activeElement,
-        screen.getByRole('menuitem', { name: 'Delete' }),
+      assert(
+        document.activeElement ===
+          screen.getByRole('menuitem', { name: 'Delete' }),
       )
       now += TYPEAHEAD_MS + 1
       fireEvent.keyDown(menu, { key: 'l' })
-      assert.equal(
-        document.activeElement,
-        screen.getByRole('menuitemradio', { name: 'Light' }),
+      assert(
+        document.activeElement ===
+          screen.getByRole('menuitemradio', { name: 'Light' }),
       )
       now += TYPEAHEAD_MS + 1
       fireEvent.keyDown(menu, { key: 'z' })
-      assert.equal(
-        document.activeElement,
-        screen.getByRole('menuitemradio', { name: 'Light' }),
+      assert(
+        document.activeElement ===
+          screen.getByRole('menuitemradio', { name: 'Light' }),
       )
       fireEvent.keyDown(menu, { key: ' ' })
     } finally {
@@ -865,7 +1066,7 @@ describe('Menus', () => {
       screen.getByRole('menuitemradio', { name: 'Light' }).click(),
     )
     assert.deepEqual(ran, ['Light'])
-    assert.equal(document.activeElement, button)
+    assert(document.activeElement === button)
     await act(async () => button.click())
     await act(async () => fireEvent.mouseDown(screen.getByText('Outside')))
     assert.equal(screen.queryByRole('menu'), null)
@@ -940,14 +1141,14 @@ describe('Popovers', () => {
     const panel = screen.getByRole('dialog', { name: 'Notifications' })
     assert.equal(panel.className, 'm-popover')
     assert.equal(panel.parentElement!.className, 'm-anchor')
-    assert.equal(
-      document.activeElement,
-      screen.getByRole('heading', { name: 'Notifications' }),
+    assert(
+      document.activeElement ===
+        screen.getByRole('heading', { name: 'Notifications' }),
     )
     fireEvent.keyDown(panel, { key: 'a' })
     await act(async () => fireEvent.keyDown(panel, { key: 'Escape' }))
     assert.equal(screen.queryByRole('dialog'), null)
-    assert.equal(document.activeElement, bell)
+    assert(document.activeElement === bell)
   })
 
   it('closes when focus or a press goes elsewhere', async () => {

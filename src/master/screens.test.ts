@@ -289,6 +289,7 @@ export const SCREENS: Screen[] = [
   { name: 'wizard', path: '/projects/new', as: 'admin', node: 'master' },
   { name: 'nodes', path: '/nodes', as: 'admin', node: 'master' },
   { name: 'cloud', path: '/cloud', as: 'admin', node: 'master' },
+  { name: 'topology', path: '/topology', as: 'admin', node: 'master' },
   { name: 'settings', path: '/settings', as: 'admin', node: 'master' },
   { name: 'people', path: '/people', as: 'admin', node: 'master' },
   { name: 'account', path: '/account', as: 'admin', node: 'master' },
