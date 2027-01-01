@@ -1,6 +1,7 @@
 // Where everything on the map goes: a tidy tree of the objects, their leaves
 // gathered in titled trays, in either direction. Pure: objects, folds and a
 // direction in; places, trays, lines and bounds out.
+import { FIRST_LABELS, type Labels } from './filter.js'
 import { childrenOf, isBig, MASTER, type MapObject } from './model.js'
 
 /** Top to bottom, or left to right. */
@@ -77,13 +78,29 @@ export const pictureSize = (object: Pick<MapObject, 'kind'>): number =>
         ? 50
         : 42
 
-/** The lines under an object's name. */
+/** The height of a line under an object's name. */
+export const LINE = 16
+
+/** The lines that may stand under an object's name, in order: each its text, or none. */
 export const linesUnder = (
-  object: Pick<MapObject, 'detail' | 'cpu'>,
-): string[] => [object.detail, object.cpu].filter((line) => line != null)
+  { state, detail, cpu, address }: MapObject,
+  labels: Labels,
+): ReadonlyArray<{ key: keyof Labels; text: string | undefined }> => [
+  { key: 'state', text: labels.state ? state?.word : undefined },
+  { key: 'detail', text: labels.detail ? detail : undefined },
+  { key: 'cpu', text: labels.cpu ? cpu : undefined },
+  { key: 'address', text: labels.address ? address : undefined },
+]
+
+/** How much height they take. */
+export const linesHeight = (object: MapObject, labels: Labels): number =>
+  LINE * linesUnder(object, labels).filter(({ text }) => text != null).length
 
 /** How much room an object takes: its picture, its name and the lines under it. */
-export function sizeOf(object: MapObject): { w: number; h: number } {
+export function sizeOf(
+  object: MapObject,
+  labels: Labels,
+): { w: number; h: number } {
   const big = isBig(object.kind)
   return {
     w: object.kind === 'master' ? 170 : big ? 150 : 104,
@@ -91,7 +108,7 @@ export function sizeOf(object: MapObject): { w: number; h: number } {
       pictureSize(object) +
       7 +
       (big ? 19 : 17) +
-      16 * linesUnder(object).length +
+      linesHeight(object, labels) +
       4,
   }
 }
@@ -139,6 +156,7 @@ export function layOut(
   objects: readonly MapObject[],
   folded: ReadonlySet<string>,
   direction: Direction,
+  labels: Labels = FIRST_LABELS,
 ): Layout {
   const across = direction === 'across'
   const crowded = objects.length > CROWDED
@@ -173,7 +191,7 @@ export function layOut(
   }
 
   const trayOf = (parent: string, key: string, leaves: MapObject[]): Branch => {
-    const sizes = leaves.map(sizeOf)
+    const sizes = leaves.map((leaf) => sizeOf(leaf, labels))
     const wide = Math.min(leaves.length, columns)
     const row = Math.max(...sizes.map(({ h }) => h)) + TRAY.row
     const size = {
@@ -203,7 +221,7 @@ export function layOut(
   }
 
   const measure = (object: MapObject): Branch => {
-    const size = sizeOf(object)
+    const size = sizeOf(object, labels)
     const branches: Branch[] = []
     if (!folded.has(object.id)) {
       const trays = new Map<string, MapObject[]>()
@@ -270,7 +288,7 @@ export function layOut(
       const { columns: wide, row, objects: leaves, ...shown } = tray
       out.trays.push(shown)
       leaves.forEach((leaf, at) => {
-        const box = sizeOf(leaf)
+        const box = sizeOf(leaf, labels)
         boxes.set(leaf.id, {
           x: x + TRAY.side + (at % wide) * CELL + (CELL - box.w) / 2,
           y: y + TRAY.title + Math.floor(at / wide) * row,
