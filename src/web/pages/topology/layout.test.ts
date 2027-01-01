@@ -2,10 +2,12 @@ import assert from 'node:assert/strict'
 import type { EngineDevice } from '../../../shared/api/testDevices.js'
 import { devices, lease, phone, topology } from '../../test/topology.js'
 import { workerNode } from '../../test/nodes.js'
+import { FIRST_LABELS } from './filter.js'
 import {
   boundsOf,
   CROWDED,
   layOut,
+  LINE,
   linePath,
   type Box,
   type Direction,
@@ -245,4 +247,17 @@ describe('The map’s layout', () => {
       /^M84 30H[\d.]+Q.+V[\d.]+Q.+H225$/,
     )
   })
+
+  for (const direction of DIRECTIONS)
+    it(`U11 makes room for the lines that are on, and no more, ${direction}`, () => {
+      const objects = small()
+      const all = { detail: true, cpu: true, state: true, address: true }
+      const off = { detail: false, cpu: false, state: false, address: false }
+      const height = (labels: typeof all): number =>
+        layOut(objects, none, direction, labels).boxes.get('node:fp-mac')!.h
+      assert.equal(height(all) - height(off), 4 * LINE)
+      assert.equal(height(FIRST_LABELS) - height(off), 2 * LINE)
+      for (const labels of [all, off])
+        apart(layOut(objects, none, direction, labels))
+    })
 })
