@@ -2,6 +2,7 @@ import type { JSX } from 'react'
 import { Link } from 'react-router'
 import { cx } from './cx.js'
 import { Icon } from './Icon.js'
+import type { IconName } from './icons.js'
 import { statusOf, type Tone } from './status.js'
 
 export interface StatusPillProps {
@@ -9,6 +10,8 @@ export interface StatusPillProps {
   status: string
   /** Replaces the table's word, for a count ("2 / 3 workers idle"). */
   label?: string
+  /** Replaces the table's glyph, with a label that means something else. */
+  icon?: IconName
   /** The dense-row form: no fill. */
   quiet?: boolean
   /** A pulsing dot in place of the glyph: only for "updating right now". */
@@ -28,6 +31,7 @@ export const statusClass = (tone: Tone, quiet = false): string =>
 export function StatusPill({
   status,
   label,
+  icon,
   quiet = false,
   live = false,
   to,
@@ -45,7 +49,7 @@ export function StatusPill({
           aria-hidden="true"
         />
       ) : (
-        <Icon name={treatment.icon} />
+        <Icon name={icon ?? treatment.icon} />
       )}
       {label ?? treatment.word}
     </>

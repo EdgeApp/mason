@@ -935,6 +935,41 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
   .m-formsheet[data-returned], .m-largesheet[data-returned] { animation: m-fade-in 200ms ease-out, m-fade-back 200ms ease-out; }
 }
 
+/* A pane at a side of the element it is in (SidePane): the content beside it
+   stays usable. On narrow it is a sheet over the lower part. One opened again
+   on its way out turns round, so it is a transition, not an animation. */
+.m-sidepane { --m-away: translateX(100%); container: sidepane / inline-size; position: absolute; inset: 0 0 0 auto; z-index: 3; width: min(100%, var(--m-sidepane-width)); display: flex; flex-direction: column; background: var(--m-surface); border-inline-start: 1px solid var(--m-border-subtle); box-shadow: var(--m-shadow-2); transform: var(--m-away); transition: transform var(--m-dur-sheet-out) var(--m-ease-exit); }
+.m-sidepane--left { --m-away: translateX(-100%); inset: 0 auto 0 0; border-inline-start: 0; border-inline-end: 1px solid var(--m-border-subtle); }
+.m-sidepane[data-open] { transform: none; transition: transform var(--m-dur-sheet-in) var(--m-ease-gentle); }
+@starting-style { .m-sidepane[data-open] { transform: var(--m-away); } }
+.m-sidepane__head { flex: none; display: flex; align-items: center; gap: var(--m-space-4); padding: var(--m-space-4) var(--m-space-4) var(--m-space-4) var(--m-space-6); }
+.m-sidepane__title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--m-space-2); }
+.m-sidepane__title > h2 { border-radius: var(--m-radius-xs); }
+/* With large text the title has a line to itself, under the picture and Close, and the state one under it. */
+@container sidepane (max-width: 18rem) {
+  .m-sidepane__head { flex-wrap: wrap; }
+  .m-sidepane__head > * { order: 2; }
+  .m-sidepane__head > :first-child, .m-sidepane__head > .m-btn { order: 0; }
+  .m-sidepane__head > .m-btn { margin-inline-start: auto; }
+  .m-sidepane__head > .m-sidepane__title { order: 1; flex-basis: 100%; }
+}
+.m-sidepane__body { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; overscroll-behavior: contain; padding: var(--m-space-2) var(--m-space-6) var(--m-space-7); }
+.m-sidepane__foot { flex: none; display: flex; justify-content: flex-end; gap: var(--m-space-3); padding: var(--m-space-4) var(--m-space-6); border-top: 1px solid var(--m-border-subtle); }
+@media (max-width: 46.49em), (max-height: 31.24em) and (max-width: 79.99em) {
+  .m-sidepane { --m-away: translateY(100%); inset: auto 0 0; width: 100%; height: min(56dvh, 64%); border: 0; border-radius: var(--m-radius-sheet) var(--m-radius-sheet) 0 0; background: var(--m-surface-overlay); box-shadow: var(--m-shadow-3); }
+  .m-sidepane::before { content: ''; flex: none; align-self: center; width: 2.25rem; height: 5px; border-radius: 3px; background: var(--m-border-strong); margin-top: var(--m-space-3); }
+  .m-sidepane__head { padding-top: var(--m-space-3); touch-action: none; -webkit-user-select: none; user-select: none; }
+  /* Let go short, it eases back in the time of a small move. */
+  .m-sidepane[data-returned] { transition: transform var(--m-dur-base) var(--m-ease-stiff); }
+  .m-sidepane[data-dragging] { transition: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .m-sidepane { opacity: 0; transform: translateY(var(--m-drag, 0px)); transition: opacity var(--m-dur-sheet-out) var(--m-ease-exit); }
+  .m-sidepane[data-open] { opacity: 1; transform: none; transition: opacity var(--m-dur-sheet-in) ease-out; }
+  @starting-style { .m-sidepane[data-open] { opacity: 0; transform: none; } }
+  .m-sidepane[data-returned] { animation: m-fade-back var(--m-dur-fast) ease-out; }
+}
+
 /* Height motion (web/ui/Grow.tsx). Reveal grows a row in and out through a
    0fr → 1fr grid row; Resize follows its content's measured height. A Reveal
    in a flex column takes its parent's gap inside the collapsing area, so a
