@@ -709,6 +709,33 @@ describe('A side pane', () => {
     assert.equal(pane()!.querySelector('.m-sidepane__foot'), null)
   })
 
+  it('U11 leaves the focus alone when it is open from the start, and names its own closer', () => {
+    let closed = 0
+    const the = (open: boolean): JSX.Element => (
+      <SidePane
+        open={open}
+        onClose={() => (closed += 1)}
+        side="left"
+        title="Example filters"
+        closer={{ icon: 'left_panel_close', label: 'Hide them' }}
+      >
+        <p>Inside</p>
+      </SidePane>
+    )
+    const { rerender } = render(the(true))
+    assert(!pane()!.contains(document.activeElement))
+    assert.equal(screen.queryByRole('button', { name: 'Close' }), null)
+    fireEvent.click(screen.getByRole('button', { name: 'Hide them' }))
+    assert.equal(closed, 1)
+    // Opened again, it takes the focus as any other.
+    rerender(the(false))
+    rerender(the(true))
+    assert(
+      document.activeElement ===
+        screen.getByRole('heading', { name: 'Example filters' }),
+    )
+  })
+
   it('U10 takes focus to its title and gives it back, by Close and Escape', async () => {
     render(<Pane />)
     const trigger = await open()
