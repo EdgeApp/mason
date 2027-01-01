@@ -19,7 +19,7 @@ import { workerAuthAreas } from './workerAuth.js'
 const root = (): string =>
   mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), 'tds-'))
 
-function settings(used: Record<string, string> = {}): Settings {
+function settings(): Settings {
   const database = new MasterDatabase(
     new DatabaseSync(path.join(root(), 'master.sqlite')),
   )
@@ -28,7 +28,7 @@ function settings(used: Record<string, string> = {}): Settings {
     'testDevices',
     testDevicesArea({ teams: () => ['ABCDE12345', 'FGHIJ67890'] }),
   )
-  out.register('testSecrets', testSecretsArea({ usedBy: (name) => used[name] }))
+  out.register('testSecrets', testSecretsArea())
   return out
 }
 
@@ -111,8 +111,8 @@ describe('The testDevices and testSecrets settings areas', function () {
     )
   })
 
-  it('testSecrets: write-only values shown as set, kept with {keep: true}, a used shaping secret not deleted', async () => {
-    const s = settings({ ROUTER_TOKEN: 'mldsa65:w/w-1' })
+  it('testSecrets: write-only values shown as set, kept with {keep: true}, and shaping secrets no longer stored', async () => {
+    const s = settings()
     const written = await s.set(manager, 'testSecrets', {
       screens: {
         'mldsa65:w': {
@@ -121,7 +121,8 @@ describe('The testDevices and testSecrets settings areas', function () {
           macosUser: 'lab',
         },
       },
-      shaping: { ROUTER_TOKEN: 'router', SPARE: 'spare' },
+      // An older page sends this with every save.
+      shaping: {},
       ai: { jev: 'jev-key' },
     })
     assert.deepEqual(written, {
@@ -132,34 +133,27 @@ describe('The testDevices and testSecrets settings areas', function () {
           macosUser: 'lab',
         },
       },
-      shaping: { ROUTER_TOKEN: { set: true }, SPARE: { set: true } },
       ai: { jev: { set: true } },
     })
-    assert(!JSON.stringify(s.get(manager, 'testSecrets')).includes('router'))
+    assert(!JSON.stringify(s.get(manager, 'testSecrets')).includes('jev-key'))
     // Kept, changed and cleared in one write.
     await s.set(manager, 'testSecrets', {
       screens: {
         'mldsa65:w': { vncPassword: { keep: true }, macosPassword: 'mac-2' },
       },
-      shaping: { ROUTER_TOKEN: { keep: true } },
+      shaping: null,
       ai: { jev: { keep: true }, anthropic: 'anth' },
     })
     assert.deepEqual(s.value('testSecrets'), {
       screens: { 'mldsa65:w': { vncPassword: 'vnc', macosPassword: 'mac-2' } },
-      shaping: { ROUTER_TOKEN: 'router' },
       ai: { jev: 'jev-key', anthropic: 'anth' },
     })
-    await assert.rejects(
-      s.set(manager, 'testSecrets', { shaping: {} }),
-      /Secret ROUTER_TOKEN is used by mldsa65:w\/w-1/,
-    )
     const refused: Array<[unknown, RegExp]> = [
-      [{ shaping: { lower: 'x' } }, /is not a secret name/],
       [
-        { shaping: { ROUTER_TOKEN: { keep: true }, NEW: { keep: true } } },
-        /No stored value to keep/,
+        { shaping: { ROUTER_TOKEN: 'router' } },
+        /^Error: Shaping secrets are no longer stored: .*UDM conditioner.*reload the page$/,
       ],
-      [{ shaping: { ROUTER_TOKEN: 'a\nb' } }, /on one line/],
+      [{ shaping: { ROUTER_TOKEN: { keep: true } } }, /no longer stored/],
       [
         { screens: { 'mldsa65:w': { vncPassword: 'x' } } },
         /needs vncPassword and macosPassword/,
@@ -183,12 +177,10 @@ describe('The testDevices and testSecrets settings areas', function () {
     ]
     for (const [input, error] of refused)
       await assert.rejects(
-        s.set(manager, 'testSecrets', {
-          shaping: { ROUTER_TOKEN: { keep: true } },
-          ...(input as object),
-        }),
+        s.set(manager, 'testSecrets', input as object),
         error,
       )
+    assert.deepEqual(Object.keys(s.value('testSecrets')!), ['screens', 'ai'])
     await assert.rejects(
       s.set(developer, 'testSecrets', {}),
       /Not allowed for the developer role/,
@@ -202,7 +194,6 @@ describe('The testDevices and testSecrets settings areas', function () {
     const without = withoutScreen(s.value('testSecrets'), 'mldsa65:w')
     assert.deepEqual(without, {
       screens: {},
-      shaping: { ROUTER_TOKEN: 'router' },
       ai: { jev: 'jev-key', anthropic: 'anth' },
     })
     await s.set(localOperator, 'testSecrets', without!)
@@ -213,12 +204,10 @@ describe('The testDevices and testSecrets settings areas', function () {
           macosPassword: { keep: true },
         },
       },
-      shaping: { ROUTER_TOKEN: { keep: true } },
       ai: { jev: 'jev-2' },
     })
     assert.deepEqual(s.value('testSecrets'), {
       screens: {},
-      shaping: { ROUTER_TOKEN: 'router' },
       ai: { jev: 'jev-2' },
     })
     // A new password beside a kept one that is not stored is still refused.
@@ -227,14 +216,12 @@ describe('The testDevices and testSecrets settings areas', function () {
         screens: {
           'mldsa65:w': { vncPassword: { keep: true }, macosPassword: 'm' },
         },
-        shaping: { ROUTER_TOKEN: { keep: true } },
       }),
       /No stored value to keep/,
     )
     // An empty area reads empty.
     assert.deepEqual(settings().get(localOperator, 'testSecrets'), {
       screens: {},
-      shaping: {},
       ai: {},
     })
   })

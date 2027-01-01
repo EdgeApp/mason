@@ -38,8 +38,6 @@ import {
   COMPUTER_DEVICE,
   isConditionerShaping,
   asPushedConditioner,
-  type DeviceShaping,
-  type ConditionerShaping,
   type PushedConditioner,
   type DiscoveredDevice,
   type PushedBrowsers,
@@ -71,6 +69,7 @@ import {
   isDirectory,
   readSeed,
   removedMarker,
+  retireSeedShaping,
   testDevicesDir,
 } from './testDevicesSeed.js'
 
@@ -221,6 +220,20 @@ const usesRelay = (devices: PushedDevice[]): boolean =>
     (device) => device.offered && isConditionerShaping(device.shaping),
   )
 
+/** The devices as they are shared: a conditioner's shaping kept, custom calls dropped. */
+const shapedDevices = (devices: PushedDevice[]): PushedDevice[] =>
+  devices.map(({ shaping, ...device }) => ({
+    ...device,
+    ...(isConditionerShaping(shaping) ? { shaping } : {}),
+    offered: device.offered !== false,
+  }))
+
+/** The ids of the devices with custom calls, as Mason 2.19 stored and pushed them. */
+const customShaped = (devices: PushedDevice[]): string[] =>
+  devices
+    .filter(({ shaping }) => shaping != null && !isConditionerShaping(shaping))
+    .map((device) => device.id)
+
 /** `<data>/test-devices/state.json`: the last configuration applied, without its secrets. */
 interface State {
   revision: number
@@ -290,7 +303,6 @@ const asConfig = asObject({
           macosUser: asOptional(asString),
         }),
       ),
-      shaping: asOptional(asUnknown),
       ai: asOptional(
         asObject({
           jev: asOptional(asString),
@@ -457,34 +469,19 @@ export class TestDevicesNode {
   }
 
   /**
-   * Writes `shaping.json` with the pushed names (when given; else the
-   * file's own) and, while a device is shaped through a conditioner, this
-   * start's relay token as `CONDITIONER_RELAY`, over any pushed secret of
-   * that name. Answers whether the file exists after.
+   * Writes `shaping.json`: this start's relay token as `CONDITIONER_RELAY`
+   * while a device is shaped through a conditioner; otherwise there is no
+   * file. Answers whether the file exists after.
    */
-  private writeShapingSecrets(
-    devices: PushedDevice[],
-    pushed?: Record<string, string>,
-  ): boolean {
+  private writeShapingSecrets(devices: PushedDevice[]): boolean {
     const file = path.join(this.secretsDir, 'shaping.json')
-    let names: Record<string, string> = {}
-    if (pushed != null) names = { ...pushed }
-    else {
-      const text = readText(file)
-      try {
-        if (text != null)
-          names = asObject(asString)(JSON.parse(text) as unknown)
-      } catch {}
-    }
-    delete names[RELAY_SECRET]
     const relay = this.options.relay?.()
-    if (relay != null && usesRelay(devices)) names[RELAY_SECRET] = relay.token
-    if (Object.keys(names).length === 0) {
+    if (relay == null || !usesRelay(devices)) {
       rmSync(file, { force: true })
       return false
     }
     mkdirSync(this.secretsDir, { recursive: true, mode: 0o700 })
-    writeAtomic(file, JSON.stringify(names))
+    writeAtomic(file, JSON.stringify({ [RELAY_SECRET]: relay.token }))
     return true
   }
 
@@ -526,22 +523,30 @@ export class TestDevicesNode {
   /**
    * At masond's start, before the engine is spawned: the adb path's
    * directory goes first on its `PATH`, and `config.json` is rewritten
-   * from `state.json` when they differ (a local edit does not stick).
+   * from `state.json` when they differ (a local edit does not stick). The
+   * custom shaping calls an earlier Mason kept leave the seed and the state.
    */
   start(): void {
+    const seeded = retireSeedShaping(this.options.dir)
+    if (this.state == null) this.logCustomShaping(seeded)
     const engine = this.options.engine()
     if (engine == null || this.state == null) return
     engine.setPathPrefix(adbDirectory(this.state.adbPath), false)
-    // This start's relay token, before the engine can send a shape.
-    if (usesRelay(this.state.devices)) {
-      const shaping = this.writeShapingSecrets(this.state.devices)
-      if (shaping !== this.state.secretFiles.shaping) {
-        this.state = {
-          ...this.state,
-          secretFiles: { ...this.state.secretFiles, shaping },
-        }
-        writeAtomic(this.statePath, JSON.stringify(this.state) + '\n')
+    const custom = customShaped(this.state.devices)
+    this.logCustomShaping(custom)
+    if (custom.length > 0) {
+      this.state = { ...this.state, devices: shapedDevices(this.state.devices) }
+      writeAtomic(this.statePath, JSON.stringify(this.state) + '\n')
+    }
+    // This start's relay token, before the engine can send a shape; a file
+    // no device needs (an earlier Mason's) goes.
+    const shaping = this.writeShapingSecrets(this.state.devices)
+    if (shaping !== this.state.secretFiles.shaping) {
+      this.state = {
+        ...this.state,
+        secretFiles: { ...this.state.secretFiles, shaping },
       }
+      writeAtomic(this.statePath, JSON.stringify(this.state) + '\n')
     }
     this.rewriteConfig()
   }
@@ -609,17 +614,13 @@ export class TestDevicesNode {
     if (this.looping) void this.discover(false)
   }
 
-  /** A device's `trafficShaping`: its own calls, or the relay's for a conditioner (none while the relay is not up). */
+  /** A device's `trafficShaping`: the relay's calls for its conditioner (none while the relay is not up). */
   private trafficShaping(device: PushedDevice): unknown {
-    if (device.shaping == null) return undefined
-    if (!isConditionerShaping(device.shaping)) return device.shaping
+    if (!isConditionerShaping(device.shaping)) return undefined
     const relay = this.options.relay?.()
     return relay == null
       ? undefined
-      : relayCalls(
-          relay.port,
-          (device.shaping as ConditionerShaping).conditioner,
-        )
+      : relayCalls(relay.port, device.shaping.conditioner)
   }
 
   /** `config.json`'s text for a state. */
@@ -711,6 +712,13 @@ export class TestDevicesNode {
     return await next
   }
 
+  private logCustomShaping(ids: string[]): void {
+    if (ids.length > 0)
+      this.options.log(
+        `testDevices: shared without shaping, custom traffic-shaping calls are no longer supported: ${ids.join(', ')}`,
+      )
+  }
+
   private applyNow(params: unknown): {
     revision: number
     appliedAt: number
@@ -725,14 +733,9 @@ export class TestDevicesNode {
     chmodSync(this.stateDir, 0o700)
     // The secrets this node uses, and only those.
     const secrets = config.secrets ?? {}
-    const shaping =
-      secrets.shaping != null && typeof secrets.shaping === 'object'
-        ? (secrets.shaping as Record<string, string>)
-        : {}
-    const devices = config.devices.map((device) => ({
-      ...device,
-      offered: device.offered !== false,
-    }))
+    const devices = shapedDevices(config.devices)
+    // A master of Mason 2.19 or earlier may still push calls of a device's own.
+    this.logCustomShaping(customShaped(config.devices))
     mkdirSync(this.secretsDir, { recursive: true, mode: 0o700 })
     chmodSync(this.secretsDir, 0o700)
     const secretFile = (name: string, value: string | undefined): boolean => {
@@ -753,7 +756,7 @@ export class TestDevicesNode {
         : JSON.stringify(secrets.conditioners),
     )
     const secretFiles = {
-      shaping: this.writeShapingSecrets(devices, shaping),
+      shaping: this.writeShapingSecrets(devices),
       jev: secretFile('jev.key', secrets.ai?.jev),
       anthropic: secretFile('anthropic.key', secrets.ai?.anthropic),
     }
@@ -1833,7 +1836,6 @@ export function seedConfig(
       ...(device.capabilities == null
         ? {}
         : { capabilities: device.capabilities }),
-      ...(device.shaping == null ? {} : { shaping: device.shaping }),
       ...(device.leaseMaxSeconds == null
         ? {}
         : { leaseMaxSeconds: device.leaseMaxSeconds }),
@@ -1851,9 +1853,6 @@ function seedDevicesOf(devices: PushedDevice[]): SeedDevice[] {
     ...(device.capabilities == null
       ? {}
       : { capabilities: device.capabilities }),
-    ...(device.shaping == null
-      ? {}
-      : { shaping: device.shaping as DeviceShaping }),
     ...(device.leaseMaxSeconds == null
       ? {}
       : { leaseMaxSeconds: device.leaseMaxSeconds }),

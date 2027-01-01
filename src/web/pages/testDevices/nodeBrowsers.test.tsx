@@ -97,7 +97,7 @@ const openNodes = (extra: Record<string, Reply> = {}): Harness =>
     {
       [WORKER_DEVICES]: studio,
       [HOST_DEVICES]: linux,
-      '/api/v2/settings/testSecrets': { screens: {}, shaping: {}, ai: {} },
+      '/api/v2/settings/testSecrets': { screens: {}, ai: {} },
       ...extra,
     },
     'manager',

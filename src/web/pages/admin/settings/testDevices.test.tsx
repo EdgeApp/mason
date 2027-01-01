@@ -27,7 +27,6 @@ const stored = {
       macosUser: 'tester',
     },
   },
-  shaping: { ROUTER_TOKEN: { set: true } },
   ai: { anthropic: { set: true } },
 }
 
@@ -129,9 +128,8 @@ describe('Settings → Test secrets', () => {
   it('shows only whether each secret is set, never a value', async () => {
     openSettings({ [TEST_SECRETS]: stored }, 'manager')
     const section = await card(/^Test secrets/)
-    await within(section).findByText('ROUTER_TOKEN')
-    within(section).getByText('{{secret:ROUTER_TOKEN}}')
-    within(section).getByText('VNC and macOS passwords, as tester')
+    await within(section).findByText('VNC and macOS passwords, as tester')
+    assert.doesNotMatch(section.textContent!, /shaping/i)
     within(section).getByRole('button', { name: 'Clear Anthropic API key' })
     within(section).getByLabelText(/^Jev API key/)
     assert.equal(section.textContent!.includes('true'), false)
@@ -139,47 +137,41 @@ describe('Settings → Test secrets', () => {
       assert.equal((input as HTMLInputElement).value, '')
   })
 
-  it('sets and clears a shaping secret, keeping every other value', async () => {
+  it('clears a screen’s credentials and an AI key, keeping every other value', async () => {
     const write = recorder(() => ({ status: 200, body: stored }))
     openSettings(
       { [TEST_SECRETS]: stored, [`PUT ${TEST_SECRETS}`]: write.reply },
       'manager',
     )
     const section = await card(/^Test secrets/)
-    await within(section).findByText('ROUTER_TOKEN')
-    const add = within(section).getByRole('form', {
-      name: 'Add a shaping secret',
-    })
-    type(add, /^Secret name/, 'bad name')
-    fireEvent.click(within(add).getByRole('button', { name: 'Save secret' }))
-    await within(add).findByText('A–Z, 0–9 and _, starting with a letter.')
-    type(add, /^Secret name/, 'SWITCH_KEY')
-    type(add, /^Value/, 's3cret')
-    fireEvent.click(within(add).getByRole('button', { name: 'Save secret' }))
-    await until(() => write.bodies.length === 1, 'the write')
-    assert.deepEqual(write.bodies[0], {
-      screens: {
-        'fp-w1': {
-          vncPassword: { keep: true },
-          macosPassword: { keep: true },
-          macosUser: 'tester',
-        },
-      },
-      shaping: { ROUTER_TOKEN: { keep: true }, SWITCH_KEY: 's3cret' },
-      ai: { anthropic: { keep: true } },
-    })
     fireEvent.click(
-      within(section).getByRole('button', { name: 'Clear ROUTER_TOKEN' }),
+      await within(section).findByRole('button', { name: 'Clear fp-w1' }),
     )
-    await until(() => write.bodies.length === 2, 'the clear')
-    assert.deepEqual((write.bodies[1] as { shaping: unknown }).shaping, {})
+    await until(() => write.bodies.length === 1, 'the screen cleared')
+    fireEvent.click(
+      within(section).getByRole('button', { name: 'Clear Anthropic API key' }),
+    )
+    await until(() => write.bodies.length === 2, 'the key cleared')
+    assert.deepEqual(write.bodies, [
+      { screens: {}, ai: { anthropic: { keep: true } } },
+      {
+        screens: {
+          'fp-w1': {
+            vncPassword: { keep: true },
+            macosPassword: { keep: true },
+            macosUser: 'tester',
+          },
+        },
+        ai: {},
+      },
+    ])
   })
 
   it('sets a node’s screen credentials and an AI key', async () => {
     const write = recorder(() => ({ status: 200, body: stored }))
     openSettings(
       {
-        [TEST_SECRETS]: { screens: {}, shaping: {}, ai: {} },
+        [TEST_SECRETS]: { screens: {}, ai: {} },
         [`PUT ${TEST_SECRETS}`]: write.reply,
         '/api/v2/nodes': [
           {
@@ -244,9 +236,8 @@ describe('Settings → Test secrets', () => {
   })
 
   it('keeps every stored value in a write', () => {
-    assert.deepEqual(keptSecrets({ screens: {}, shaping: {}, ai: {} }), {
+    assert.deepEqual(keptSecrets({ screens: {}, ai: {} }), {
       screens: {},
-      shaping: {},
       ai: {},
     })
   })

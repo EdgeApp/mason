@@ -616,7 +616,7 @@ describe('Backup coverage of the 1.x master schema', function () {
         leaseMaxMinutes: 120,
       })
       await master.settings.set(localOperator, 'testSecrets', {
-        shaping: { COVERAGE_TOKEN: 'coverage-shaping' },
+        ai: { jev: 'coverage-jev' },
       })
       // A node's device configuration: a shared device and its engine's row.
       master.nodeDevices.replace(localOperator, c.fingerprint('w1'), {
@@ -2210,10 +2210,7 @@ describe('Backup coverage of the 1.x master schema', function () {
       try {
         const settings = new Settings(restored)
         settings.register('testDevices', testDevicesArea({ teams: () => [] }))
-        settings.register(
-          'testSecrets',
-          testSecretsArea({ usedBy: () => undefined }),
-        )
+        settings.register('testSecrets', testSecretsArea())
         const record = master.registry.get(fingerprint)!
         const pushed: unknown[] = []
         const link = {

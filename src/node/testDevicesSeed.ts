@@ -11,11 +11,7 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
-import type {
-  DeviceShaping,
-  SeedDevice,
-  TestDevicesSeed,
-} from '../shared/api/testDevices.js'
+import type { SeedDevice, TestDevicesSeed } from '../shared/api/testDevices.js'
 import { readPrivate } from './dataDir.js'
 
 /** `<data>/test-devices/`: the node's configuration state, made at the first boot of this release. */
@@ -199,18 +195,6 @@ export function hubFlags(args: string[]): HubFlags {
   return flags
 }
 
-/** A pair of shaping calls as `config.json` or `network.json` holds them, if both are there. */
-function shapingOf(value: unknown): DeviceShaping | undefined {
-  if (!isObject(value)) return undefined
-  const set = value.setTrafficShape
-  const reset = value.resetTrafficShape
-  if (!isObject(set) || !isObject(reset)) return undefined
-  return {
-    setTrafficShape: set as unknown as DeviceShaping['setTrafficShape'],
-    resetTrafficShape: reset as unknown as DeviceShaping['resetTrafficShape'],
-  }
-}
-
 /** The hub's start arguments and environment, from the first place that has them. */
 function hubStart(
   home: string,
@@ -262,9 +246,9 @@ function hubStart(
  * `<data>/test-devices`) shared every local device. Otherwise the hub's
  * start arguments (its `daemon.json`, else its LaunchAgent plist) name
  * `--share-device`, `--share-tv`, per-device `--lease-max` and its config
- * file, whose `hubDevices` it shared too; an older `network.json` only
- * gives the shared devices their shaping calls. With nothing found the
- * seed shares nothing.
+ * file, whose `hubDevices` it shared too. The traffic-shaping calls that
+ * file or an older `network.json` gives a shared device are not taken;
+ * `skipped` names the device. With nothing found the seed shares nothing.
  */
 export function readMaestroDSharing(
   env: NodeJS.ProcessEnv,
@@ -306,7 +290,7 @@ export function readMaestroDSharing(
       if (!isObject(entry) || typeof entry.id !== 'string') continue
       const id = entry.id.trim()
       if (id === '') continue
-      const shaping = shapingOf(entry.trafficShaping)
+      if (entry.trafficShaping != null) skipped.push(`trafficShaping of ${id}`)
       devices.set(id, {
         id,
         ...(typeof entry.description === 'string' &&
@@ -316,7 +300,6 @@ export function readMaestroDSharing(
         ...(isObject(entry.capabilities)
           ? { capabilities: entry.capabilities }
           : {}),
-        ...(shaping == null ? {} : { shaping }),
         ...(typeof entry.leaseMax === 'string' &&
         durationSeconds(entry.leaseMax) != null
           ? { leaseMaxSeconds: durationSeconds(entry.leaseMax)! }
@@ -331,7 +314,7 @@ export function readMaestroDSharing(
   }
   for (const id of flags.shared) if (!devices.has(id)) devices.set(id, { id })
   if (config == null) {
-    // An older network.json carries shaping calls only.
+    // An older network.json carries shaping calls only, which are not taken.
     const network = readJson(
       resolve(
         flags.networkConfig ??
@@ -340,11 +323,8 @@ export function readMaestroDSharing(
       ),
     )
     if (isObject(network) && isObject(network.devices))
-      for (const [id, calls] of Object.entries(network.devices)) {
-        const device = devices.get(id)
-        const shaping = shapingOf(calls)
-        if (device != null && shaping != null) device.shaping = shaping
-      }
+      for (const id of Object.keys(network.devices))
+        if (devices.has(id)) skipped.push(`trafficShaping of ${id}`)
   }
   for (const [id, seconds] of flags.leaseMax) {
     const device = devices.get(id)
@@ -390,6 +370,34 @@ export function readSeed(data: string): TestDevicesSeed | undefined {
   } catch {
     return undefined
   }
+}
+
+/**
+ * Takes the traffic-shaping calls Mason 2.19 recorded out of the seed (they
+ * may hold a credential written as is) and names each such device in
+ * `skipped`, which the master logs when it adopts the seed. Answers the
+ * devices' ids.
+ */
+export function retireSeedShaping(data: string): string[] {
+  const seed = readSeed(data)
+  const custom = (seed?.devices ?? [])
+    .filter((device) => 'shaping' in device)
+    .map((device) => device.id)
+  if (seed == null || custom.length === 0) return []
+  const file = seedPath(data)
+  const text = JSON.stringify({
+    ...seed,
+    devices: seed.devices.map((device) => ({ ...device, shaping: undefined })),
+    skipped: [
+      ...seed.skipped,
+      ...custom.map((id) => `trafficShaping of ${id}`),
+    ],
+  })
+  const tmp = `${file}.tmp`
+  rmSync(tmp, { force: true })
+  writeFileSync(tmp, text + '\n', { mode: 0o600 })
+  renameSync(tmp, file)
+  return custom
 }
 
 /** Whether a path is a directory, for an adb path that names one. */

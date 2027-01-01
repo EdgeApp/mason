@@ -25,7 +25,6 @@ import {
   type NodeShaping,
   type PushedConditioner,
   DEVICE_WORKERS_PATH,
-  type DeviceShaping,
   type DeviceWorker,
   type DiscoveredDevice,
   type NodeDevice,
@@ -37,7 +36,6 @@ import {
   type PushedDevice,
   type PushedSecrets,
   type SeedDevice,
-  type ShapingCall,
   type TestDevicesConfig,
   type TestDevicesSeed,
   type TestDevicesSetting,
@@ -69,7 +67,6 @@ import type { Actor } from './roles.js'
 import type { Settings } from './settings.js'
 import {
   installAppHost,
-  SECRET_NAME,
   storedTestSecrets,
   TEST_DEVICES_DEFAULTS,
 } from './testDevicesSettings.js'
@@ -134,20 +131,8 @@ interface EngineSettings {
 }
 
 const CONTROL = /[\u0000-\u001f\u007f]/
-const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
 /** The most JSON a device's capabilities hold, seeded or edited. */
 const CAPABILITIES_MAX_JSON = 16 * 1024
-const DIRECTIONS = ['download', 'upload', 'both']
-const VALUE_PLACEHOLDERS = [
-  'mbit',
-  'lossPct',
-  'latencyMs',
-  'jitterMs',
-  'direction',
-  'deviceId',
-]
-const ANY_PLACEHOLDER = /\$\{([^}]*)\}|\{\{secret:([^}]*)\}\}/g
-
 /** A device's local id: 1–128 characters, no `@` and no control character. */
 export function deviceId(value: unknown): string {
   if (
@@ -163,264 +148,44 @@ export function deviceId(value: unknown): string {
   return value
 }
 
-/** The secrets a call names, `{{secret:NAME}}`. */
-export function secretsNamed(call: unknown): string[] {
-  const names = new Set<string>()
-  const walk = (value: unknown): void => {
-    if (typeof value === 'string')
-      for (const match of value.matchAll(/\{\{secret:([^}]*)\}\}/g))
-        names.add(match[1]!)
-    else if (Array.isArray(value)) value.forEach(walk)
-    else if (value != null && typeof value === 'object')
-      Object.values(value).forEach(walk)
-  }
-  walk(call)
-  return [...names]
-}
+/** The refusal of a shaping given as calls of its own, as Mason 2.19 and earlier took it. */
+export const CUSTOM_SHAPING_GONE =
+  'Custom traffic-shaping calls are no longer supported: shaping is {"conditioner": <id>}, a paired UDM conditioner, or left out'
 
-/** A placeholder check, as the engine's `checkPlaceholders`. */
-function checkPlaceholders(text: string, where: string): void {
-  for (const match of text.matchAll(/\$\{([^}]*)\}/g))
-    if (!VALUE_PLACEHOLDERS.includes(match[1]!))
-      throw new NodeDevicesRefusal(
-        `${where}: unknown placeholder \${${match[1]}}; maestro-d fills \${mbit}, \${lossPct}, \${latencyMs}, \${jitterMs}, \${direction} and \${deviceId}`,
-      )
-  const secrets = [...text.matchAll(/\{\{secret:([^}]*)\}\}/g)]
-  for (const match of secrets)
-    if (!SECRET_NAME.test(match[1]!))
-      throw new NodeDevicesRefusal(
-        `${where}: secret name ${JSON.stringify(match[1])} in {{secret:…}} is not A-Z, 0-9 and _ starting with a letter`,
-      )
-  if (text.split('{{secret:').length - 1 !== secrets.length)
-    throw new NodeDevicesRefusal(`${where}: a {{secret: has no closing }}`)
-}
-
-function checkBody(value: unknown, where: string): void {
-  if (typeof value === 'string') checkPlaceholders(value, where)
-  else if (Array.isArray(value)) for (const v of value) checkBody(v, where)
-  else if (value != null && typeof value === 'object')
-    for (const v of Object.values(value)) checkBody(v, where)
-}
-
-/** One shaping call, as the engine's `validateCall` checks it. */
-function shapingCall(raw: unknown, name: string, isSet: boolean): ShapingCall {
-  if (raw == null || typeof raw !== 'object' || Array.isArray(raw))
-    throw new NodeDevicesRefusal(`${name} is a call object`)
-  const call = raw as Record<string, unknown>
-  for (const field of Object.keys(call))
-    if (
-      ![
-        'method',
-        'url',
-        'headers',
-        'body',
-        'directionValues',
-        'insecureSkipVerify',
-      ].includes(field)
-    )
-      throw new NodeDevicesRefusal(`${name} has no field ${field.slice(0, 40)}`)
-  const method = call.method
-  if (typeof method !== 'string' || !HTTP_METHODS.includes(method))
-    throw new NodeDevicesRefusal(
-      `${name}: method ${JSON.stringify(method)} is not one of GET, POST, PUT, PATCH, DELETE`,
-    )
-  if (call.body !== undefined && (method === 'GET' || method === 'DELETE'))
-    throw new NodeDevicesRefusal(`${name}: a ${method} call has no body`)
-  if (typeof call.url !== 'string')
-    throw new NodeDevicesRefusal(`${name}: url is a string`)
-  const url = call.url
-  checkPlaceholders(url, `${name}: url`)
-  const rest = url.includes('://') ? url.slice(url.indexOf('://') + 3) : ''
-  const host = rest.split(/[/?#]/)[0] ?? ''
-  if (host.includes('${') || host.includes('{{secret:'))
-    throw new NodeDevicesRefusal(
-      `${name}: placeholders belong in the url's path or query string, not the host`,
-    )
-  let parsed: URL | undefined
-  try {
-    parsed = new URL(url.replace(ANY_PLACEHOLDER, '0'))
-  } catch {
-    parsed = undefined
-  }
-  if (
-    parsed == null ||
-    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
-    parsed.host === ''
-  )
-    throw new NodeDevicesRefusal(
-      `${name}: url is not an absolute http or https URL`,
-    )
-  const out: ShapingCall = { method, url }
-  if (call.headers != null) {
-    if (typeof call.headers !== 'object' || Array.isArray(call.headers))
-      throw new NodeDevicesRefusal(`${name}: headers map names to values`)
-    const headers: Record<string, string> = {}
-    for (const [header, value] of Object.entries(call.headers)) {
-      if (typeof value !== 'string')
-        throw new NodeDevicesRefusal(`${name}: header ${header} is a string`)
-      checkPlaceholders(value, `${name}: header ${header}`)
-      headers[header] = value
-    }
-    out.headers = headers
-  }
-  if (call.body !== undefined) {
-    checkBody(call.body, `${name}: body`)
-    out.body = call.body
-  }
-  if (call.directionValues != null) {
-    if (!isSet)
-      throw new NodeDevicesRefusal(
-        'directionValues belongs on setTrafficShape only',
-      )
-    if (
-      typeof call.directionValues !== 'object' ||
-      Array.isArray(call.directionValues)
-    )
-      throw new NodeDevicesRefusal(
-        `${name}: directionValues maps directions to values`,
-      )
-    const values: Record<string, string> = {}
-    for (const [direction, value] of Object.entries(call.directionValues)) {
-      if (!DIRECTIONS.includes(direction))
-        throw new NodeDevicesRefusal(
-          `${name}: directionValues key ${JSON.stringify(direction)} is not one of download, upload, both`,
-        )
-      if (typeof value !== 'string')
-        throw new NodeDevicesRefusal(
-          `${name}: directionValues.${direction} is a string`,
-        )
-      values[direction] = value
-    }
-    out.directionValues = values
-  }
-  if (call.insecureSkipVerify != null) {
-    if (typeof call.insecureSkipVerify !== 'boolean')
-      throw new NodeDevicesRefusal(
-        `${name}: insecureSkipVerify is true or false`,
-      )
-    if (call.insecureSkipVerify) out.insecureSkipVerify = true
-  }
-  return out
-}
-
-/**
- * A device's traffic shaping: both calls, each as the engine's rules check
- * it, and every `{{secret:NAME}}` naming a secret `known` holds.
- */
-export function deviceShaping(
-  raw: unknown,
-  known: (name: string) => boolean,
-): DeviceShaping {
-  if (raw == null || typeof raw !== 'object' || Array.isArray(raw))
-    throw new NodeDevicesRefusal(
-      'shaping is {setTrafficShape, resetTrafficShape}',
-    )
-  const value = raw as Record<string, unknown>
-  for (const field of Object.keys(value))
-    if (field !== 'setTrafficShape' && field !== 'resetTrafficShape')
-      throw new NodeDevicesRefusal(`shaping has no field ${field.slice(0, 40)}`)
-  if (value.setTrafficShape == null)
-    throw new NodeDevicesRefusal(
-      'shaping has resetTrafficShape but no setTrafficShape',
-    )
-  if (value.resetTrafficShape == null)
-    throw new NodeDevicesRefusal(
-      'shaping has setTrafficShape but no resetTrafficShape',
-    )
-  const shaping: DeviceShaping = {
-    setTrafficShape: shapingCall(
-      value.setTrafficShape,
-      'setTrafficShape',
-      true,
-    ),
-    resetTrafficShape: shapingCall(
-      value.resetTrafficShape,
-      'resetTrafficShape',
-      false,
-    ),
-  }
-  for (const name of secretsNamed(shaping))
-    if (!known(name))
-      throw new NodeDevicesRefusal(
-        `Secret ${name} is not in Test secrets; add it there first`,
-      )
-  return shaping
-}
-
-/**
- * A shared device's traffic shaping as a manager saves it: a paired
- * conditioner, `{"conditioner": <id>}`, or its own two calls
- * (`deviceShaping`).
- */
+/** A shared device's traffic shaping as a manager saves it: a paired conditioner, `{"conditioner": <id>}`. */
 export function nodeShaping(
   raw: unknown,
-  known: (name: string) => boolean,
   paired: (id: number) => boolean,
 ): NodeShaping {
-  if (
-    raw != null &&
-    typeof raw === 'object' &&
-    !Array.isArray(raw) &&
-    'conditioner' in raw
-  ) {
-    const value = raw as Record<string, unknown>
-    for (const field of Object.keys(value))
-      if (field !== 'conditioner')
-        throw new NodeDevicesRefusal(
-          `shaping {conditioner} has no field ${field.slice(0, 40)}`,
-        )
-    const id = value.conditioner
-    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1)
+  const value = (
+    raw != null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  ) as Record<string, unknown>
+  if ('setTrafficShape' in value || 'resetTrafficShape' in value)
+    throw new NodeDevicesRefusal(CUSTOM_SHAPING_GONE)
+  for (const field of Object.keys(value))
+    if (field !== 'conditioner')
       throw new NodeDevicesRefusal(
-        "shaping's conditioner is a paired conditioner's id, a whole number",
+        `shaping {conditioner} has no field ${field.slice(0, 40)}`,
       )
-    if (!paired(id))
-      throw new NodeDevicesRefusal(
-        `Conditioner ${id} is not paired; pick a paired conditioner`,
-      )
-    return { conditioner: id }
-  }
-  return deviceShaping(raw, known)
+  const id = value.conditioner
+  if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1)
+    throw new NodeDevicesRefusal(
+      "shaping's conditioner is a paired conditioner's id, a whole number",
+    )
+  if (!paired(id))
+    throw new NodeDevicesRefusal(
+      `Conditioner ${id} is not paired; pick a paired conditioner`,
+    )
+  return { conditioner: id }
 }
 
-/** A query string part decoded, or as it stands when it does not decode. */
-function decodeLoosely(text: string): string {
-  try {
-    return decodeURIComponent(text.replace(/\+/g, ' '))
-  } catch {
-    return text
-  }
-}
-
-const CREDENTIAL_NAME =
-  /authorization|cookie|token|secret|password|passwd|api[-_]?key|^key$/i
-
-/**
- * Whether a shaping call carries a credential as written (a seeded call
- * from a maestro-d configuration): a credential-like header or query
- * parameter whose value is more than placeholders.
- */
-export function literalCredential(shaping: NodeShaping | undefined): boolean {
-  if (shaping == null || isConditionerShaping(shaping)) return false
-  const literal = (value: string): boolean =>
-    value
-      .replace(ANY_PLACEHOLDER, '')
-      .replace(/^(Bearer|Basic|Token)\s*/i, '')
-      .trim() !== ''
-  for (const call of [shaping.setTrafficShape, shaping.resetTrafficShape]) {
-    for (const [header, value] of Object.entries(call.headers ?? {}))
-      if (CREDENTIAL_NAME.test(header) && literal(value)) return true
-    // The query as written, placeholders kept; a part that does not
-    // decode (a literal `%`) is read as it stands.
-    const query = call.url.split('#')[0]!.split('?').slice(1).join('?')
-    for (const part of query === '' ? [] : query.split('&')) {
-      const at = part.indexOf('=')
-      const name = decodeLoosely(at < 0 ? part : part.slice(0, at))
-      const value = at < 0 ? '' : decodeLoosely(part.slice(at + 1))
-      if (CREDENTIAL_NAME.test(name) && literal(value)) return true
-    }
-  }
-  return false
+/** A row's shaping: none for what is no conditioner. */
+function storedShaping(row: {
+  shaping: string | null
+}): NodeShaping | undefined {
+  if (row.shaping == null) return undefined
+  const shaping = JSON.parse(row.shaping) as unknown
+  return isConditionerShaping(shaping) ? shaping : undefined
 }
 
 const asSeedAnswer = asObject({
@@ -628,6 +393,7 @@ export class NodeDevices {
   listen(): void {
     if (this.listening) return
     this.listening = true
+    this.retireCustomShaping()
     const registry = this.options.registry
     registry.on('connected', (fingerprint: string, link: Link) => {
       // It may be back with a newer version.
@@ -649,6 +415,58 @@ export class NodeDevices {
     registry.on('removed', (fingerprint: string) => {
       if (fingerprint === this.options.fingerprint) return
       this.forget(fingerprint)
+    })
+  }
+
+  /**
+   * At the master's start: clears what Mason 2.19 and earlier stored for
+   * shaping by calls of a device's own — those calls, and the secrets they
+   * named — and logs the devices and the names. Everything else of a device
+   * and of the test secrets stays. It finds nothing once it has run, and
+   * runs at each start because a restored backup may bring them back.
+   */
+  retireCustomShaping(): void {
+    const where =
+      "json_valid(shaping) AND json_type(shaping,'$.conditioner') IS NULL"
+    this.options.master.transaction(() => {
+      const devices = this.db
+        .prepare(
+          `SELECT node,device FROM node_devices WHERE ${where} ORDER BY node,device`,
+        )
+        .all() as Array<{ node: string; device: string }>
+      const row = this.db
+        .prepare("SELECT value FROM settings WHERE area='testSecrets'")
+        .get() as { value: string } | undefined
+      const { shaping, ...kept } = (
+        row == null ? {} : JSON.parse(row.value)
+      ) as Record<string, unknown>
+      if (devices.length > 0)
+        this.db
+          .prepare(
+            `UPDATE node_devices SET shaping=NULL,updated_at=? WHERE ${where}`,
+          )
+          .run(this.now())
+      if (shaping !== undefined)
+        this.db
+          .prepare(
+            "UPDATE settings SET value=?,updated_at=? WHERE area='testSecrets'",
+          )
+          .run(JSON.stringify(kept), this.now())
+      const names = Object.keys(shaping ?? {}).sort()
+      if (devices.length === 0 && names.length === 0) return
+      this.options.master.audit(
+        { role: 'admin', label: 'master upgrade' },
+        'testDevices.shapingRetired',
+        'testDevices',
+      )
+      if (devices.length > 0)
+        this.options.log(
+          `testDevices: custom traffic-shaping calls are no longer supported and were removed from ${devices.map(({ node, device }) => `${node}/${device}`).join(', ')}; shape them through a UDM conditioner, and clear a shape still set at the router, which Mason can no longer reset`,
+        )
+      if (names.length > 0)
+        this.options.log(
+          `testDevices: shaping secrets are no longer used and were deleted: ${names.join(', ')}`,
+        )
     })
   }
 
@@ -819,8 +637,7 @@ export class NodeDevices {
     if (this.featuresWait.has(fingerprint)) return true
     if (this.features.has(fingerprint)) return false
     const names = this.rows(fingerprint).some(
-      (row) =>
-        row.shaping != null && isConditionerShaping(JSON.parse(row.shaping)),
+      (row) => storedShaping(row) != null,
     )
     if (!names) return false
     const timer = setTimeout(() => {
@@ -932,7 +749,7 @@ export class NodeDevices {
       }
       const now = this.now()
       const insert = this.db.prepare(
-        'INSERT OR IGNORE INTO node_devices(node,device,name,description,capabilities,shaping,lease_max_seconds,unshare_after_lease,created_at,updated_at) VALUES(?,?,NULL,?,?,?,?,0,?,?)',
+        'INSERT OR IGNORE INTO node_devices(node,device,name,description,capabilities,shaping,lease_max_seconds,unshare_after_lease,created_at,updated_at) VALUES(?,?,NULL,?,?,NULL,?,0,?,?)',
       )
       for (const device of devices)
         insert.run(
@@ -942,7 +759,6 @@ export class NodeDevices {
           device.capabilities == null
             ? null
             : JSON.stringify(device.capabilities),
-          device.shaping == null ? null : JSON.stringify(device.shaping),
           device.leaseMaxSeconds ?? null,
           now,
           now,
@@ -1018,15 +834,11 @@ export class NodeDevices {
             `testDevices: the seeded capabilities of ${id} were dropped: over ${CAPABILITIES_MAX_JSON / 1024} KB of JSON`,
           )
       }
-      if (entry.shaping != null)
-        try {
-          // A seeded call keeps a literal credential as written.
-          device.shaping = deviceShaping(entry.shaping, () => true)
-        } catch (error) {
-          this.options.log(
-            `testDevices: the seeded shaping of ${id} was dropped: ${(error as Error).message}`,
-          )
-        }
+      // A node of Mason 2.19 or earlier may send its old hub's calls.
+      if ((entry as { shaping?: unknown }).shaping != null)
+        this.options.log(
+          `testDevices: the seeded shaping of ${id} was dropped: custom traffic-shaping calls are no longer supported`,
+        )
       if (
         typeof entry.leaseMaxSeconds === 'number' &&
         Number.isInteger(entry.leaseMaxSeconds) &&
@@ -1055,9 +867,8 @@ export class NodeDevices {
     fingerprint: string,
     row: Row,
   ): { shaping?: NodeShaping; conditioner?: number; why?: string } {
-    if (row.shaping == null) return {}
-    const shaping = JSON.parse(row.shaping) as NodeShaping
-    if (!isConditionerShaping(shaping)) return { shaping }
+    const shaping = storedShaping(row)
+    if (shaping == null) return {}
     const id = shaping.conditioner
     if (!this.conditionerShaping(fingerprint))
       return { why: this.gateNotice(fingerprint) }
@@ -1144,18 +955,6 @@ export class NodeDevices {
     const screen = stored.screens[fingerprint]
     if (screen != null && rows.some((row) => row.device === COMPUTER_DEVICE))
       secrets.screen = screen
-    const named = new Set(
-      rows.flatMap((row) =>
-        row.shaping == null ? [] : secretsNamed(JSON.parse(row.shaping)),
-      ),
-    )
-    const shaping = Object.fromEntries(
-      [...named]
-        .sort()
-        .filter((name) => stored.shaping[name] != null)
-        .map((name) => [name, stored.shaping[name]!]),
-    )
-    if (Object.keys(shaping).length > 0) secrets.shaping = shaping
     // A conditioner the node's relay still has addresses shaped on keeps
     // its credentials after no device's shaping names it, so the lease's
     // end can clear them there.
@@ -1350,10 +1149,7 @@ export class NodeDevices {
       this.schedulePush(fingerprint)
     } else if (
       hadShaping !== this.conditionerShaping(fingerprint) &&
-      this.rows(fingerprint).some(
-        (row) =>
-          row.shaping != null && isConditionerShaping(JSON.parse(row.shaping)),
-      )
+      this.rows(fingerprint).some((row) => storedShaping(row) != null)
     )
       this.schedulePush(fingerprint)
     // The conditioners its relay still has addresses shaped on: a change
@@ -1466,19 +1262,6 @@ export class NodeDevices {
     ).n
   }
 
-  /** The first `<node>/<device>` whose shaping names a secret, if any. */
-  usedBy(name: string): string | undefined {
-    const rows = this.db
-      .prepare(
-        'SELECT node,device,shaping FROM node_devices WHERE shaping IS NOT NULL ORDER BY node,device',
-      )
-      .all() as Array<{ node: string; device: string; shaping: string }>
-    const row = rows.find((entry) =>
-      secretsNamed(JSON.parse(entry.shaping)).includes(name),
-    )
-    return row == null ? undefined : `${row.node}/${row.device}`
-  }
-
   /** The node a route names: the master's own, or a paired node; 404 otherwise. */
   private target(fingerprint: string): NodeDevicesView['node'] {
     if (fingerprint === this.options.fingerprint) {
@@ -1506,8 +1289,7 @@ export class NodeDevices {
   }
 
   private deviceView(row: Row): NodeDevice {
-    const shaping =
-      row.shaping == null ? undefined : (JSON.parse(row.shaping) as NodeShaping)
+    const shaping = storedShaping(row)
     return {
       id: row.device,
       ...(row.name == null ? {} : { name: row.name }),
@@ -1525,7 +1307,6 @@ export class NodeDevices {
         ? {}
         : { leaseMaxSeconds: row.lease_max_seconds }),
       unshareAfterLease: row.unshare_after_lease === 1,
-      ...(literalCredential(shaping) ? { literalCredential: true } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }
@@ -1808,15 +1589,12 @@ export class NodeDevices {
         )
       out.capabilities = value.capabilities as Record<string, unknown>
     }
-    if (value.shaping != null) {
-      const known = this.secrets().shaping
+    if (value.shaping != null)
       out.shaping = nodeShaping(
         value.shaping,
-        (name) => known[name] != null,
         (conditioner) =>
           this.options.conditioners?.paired(conditioner) === true,
       )
-    }
     if (value.leaseMaxSeconds != null) {
       const max = this.setting().leaseMaxMinutes * 60
       const seconds = value.leaseMaxSeconds

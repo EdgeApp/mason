@@ -1202,7 +1202,6 @@ export class Master {
     this.settings.register(
       'testSecrets',
       testSecretsArea({
-        usedBy: (name) => this.nodeDevices.usedBy(name),
         changed: () => {
           if (!this.stopped) this.nodeDevices.pushAll()
         },

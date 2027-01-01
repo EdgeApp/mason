@@ -604,7 +604,7 @@ export const settingsReplies = (): Record<string, Reply> => ({
     aiChecks: false,
     installAppHosts: [],
   },
-  [TEST_SECRETS]: { screens: {}, shaping: {}, ai: {} },
+  [TEST_SECRETS]: { screens: {}, ai: {} },
   ...browsersReplies(),
 })
 

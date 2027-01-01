@@ -1,10 +1,11 @@
 package netshape
 
 // secrets.go: {{secret:NAME}} in a shaping call. config.json's secretsFile
-// names a JSON object of NAME to value (mode 0600, like config.json);
-// masond writes it with only the secrets this node's calls use. The value
-// is filled in when the call is sent and never reaches a log line, an
-// error or a listing.
+// names a JSON object of NAME to value (mode 0600, like config.json). masond
+// writes it with CONDITIONER_RELAY alone, its relay's token, which the calls
+// it writes for a UDM conditioner's devices name; a config.json written by
+// hand for a local daemon may name its own. The value is filled in when the
+// call is sent and never reaches a log line, an error or a listing.
 
 import (
 	"encoding/json"
@@ -17,7 +18,7 @@ import (
 // secretOpen starts a secret placeholder.
 const secretOpen = "{{secret:"
 
-// secretName is a secret's name, as the master's testSecrets area keys it.
+// secretName is a secret's name.
 var secretName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
 
 // secretPlaceholder matches {{secret:NAME}}, with any name, so a malformed

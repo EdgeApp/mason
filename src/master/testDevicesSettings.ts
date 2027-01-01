@@ -12,9 +12,6 @@ export const TEST_DEVICES_DEFAULTS: TestDevicesSetting = {
 /** The longest `leaseMaxMinutes` may be: 7 days. */
 export const LEASE_MAX_MINUTES = 10_080
 
-/** A secret's name, as `{{secret:NAME}}` names it. */
-export const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/
-
 const integerIn = (
   value: unknown,
   field: string,
@@ -153,7 +150,6 @@ export interface StoredTestSecrets {
     string,
     { vncPassword: string; macosPassword: string; macosUser?: string }
   >
-  shaping: Record<string, string>
   ai: { jev?: string; anthropic?: string }
 }
 
@@ -164,7 +160,6 @@ export function storedTestSecrets(
   const v = (value ?? {}) as Partial<StoredTestSecrets>
   return {
     screens: v.screens ?? {},
-    shaping: v.shaping ?? {},
     ai: v.ai ?? {},
   }
 }
@@ -217,31 +212,22 @@ const objectOf = (
 }
 
 /**
- * The `testSecrets` area: each node's screen credentials, the named
- * shaping secrets and the AI-check keys. Every value is write-only: a read
- * shows `{set: true}`, and a write keeps a stored value with `{keep:
- * true}`. Removing a shaping secret a device still names is refused. A
- * screen entry that only keeps passwords nothing stores is dropped: its
- * node was removed while the page that sends it was open.
+ * The `testSecrets` area: each node's screen credentials and the
+ * AI-check keys. Every value is write-only: a read shows `{set: true}`, and
+ * a write keeps a stored value with `{keep: true}`. A screen entry that only
+ * keeps passwords nothing stores is dropped: its node was removed while the
+ * page that sends it was open. `shaping`, the named secrets of Mason 2.19
+ * and earlier, is taken empty, as a page or client of that version sends it
+ * with every write, and refused with a name in it.
  */
-export function testSecretsArea(options: {
-  /** The first `<node>/<device>` whose shaping names the secret, if any. */
-  usedBy: (name: string) => string | undefined
-  changed?: () => void
-}): SettingsArea {
-  const refuseUsed = (
-    next: StoredTestSecrets,
-    previous: StoredTestSecrets,
-  ): void => {
-    for (const name of Object.keys(previous.shaping)) {
-      if (name in next.shaping) continue
-      const user = options.usedBy(name)
-      if (user != null) throw new Error(`Secret ${name} is used by ${user}`)
-    }
-  }
+export function testSecretsArea(
+  options: {
+    changed?: () => void
+  } = {},
+): SettingsArea {
   return {
     permission: 'testDevices.manage',
-    defaults: { screens: {}, shaping: {}, ai: {} },
+    defaults: { screens: {}, ai: {} },
     validate: (input, previous): SettingValue => {
       const value = objectOf(input, 'The testSecrets settings') ?? {}
       for (const field of Object.keys(value))
@@ -249,8 +235,12 @@ export function testSecretsArea(options: {
           throw new Error(
             `The testSecrets settings have no field ${field.slice(0, 40)}`,
           )
+      if (Object.keys(objectOf(value.shaping, 'shaping') ?? {}).length > 0)
+        throw new Error(
+          'Shaping secrets are no longer stored: devices are shaped through a paired UDM conditioner. Leave shaping out, or reload the page',
+        )
       const stored = storedTestSecrets(previous)
-      const out: StoredTestSecrets = { screens: {}, shaping: {}, ai: {} }
+      const out: StoredTestSecrets = { screens: {}, ai: {} }
       for (const [node, raw] of Object.entries(
         objectOf(value.screens, 'screens') ?? {},
       )) {
@@ -290,20 +280,6 @@ export function testSecretsArea(options: {
           ...(user == null || user === '' ? {} : { macosUser: user as string }),
         }
       }
-      for (const [name, raw] of Object.entries(
-        objectOf(value.shaping, 'shaping') ?? {},
-      )) {
-        if (!SECRET_NAME.test(name))
-          throw new Error(
-            `${name.slice(0, 70)} is not a secret name: A-Z, 0-9 and _, starting with a letter`,
-          )
-        const kept = keepSecret(
-          raw,
-          stored.shaping[name],
-          secretValue(`shaping.${name}`),
-        )
-        if (kept != null) out.shaping[name] = kept
-      }
       const ai = objectOf(value.ai, 'ai') ?? {}
       for (const field of Object.keys(ai))
         if (field !== 'jev' && field !== 'anthropic')
@@ -316,12 +292,7 @@ export function testSecretsArea(options: {
       )
       if (jev != null) out.ai.jev = jev
       if (anthropic != null) out.ai.anthropic = anthropic
-      refuseUsed(out, stored)
       return out as unknown as SettingValue
-    },
-    // A device may have named a secret while the write was validated.
-    check: (value, current): void => {
-      refuseUsed(storedTestSecrets(value), storedTestSecrets(current))
     },
     redact: (value): SettingValue => {
       const stored = storedTestSecrets(value)
@@ -337,9 +308,6 @@ export function testSecretsArea(options: {
                 : { macosUser: entry.macosUser }),
             },
           ]),
-        ),
-        shaping: Object.fromEntries(
-          Object.keys(stored.shaping).map((name) => [name, { set: true }]),
         ),
         ai: {
           ...(stored.ai.jev == null ? {} : { jev: { set: true } }),

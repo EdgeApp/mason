@@ -1,8 +1,7 @@
 // Settings → Test secrets, for testDevices.manage: what nodes cache to use
-// their devices — each node's screen credentials, the named secrets traffic
-// shaping calls use (`{{secret:NAME}}`), and the AI-check keys. Every value
-// is write-only: the card shows only whether it is set, takes a new value,
-// or clears it. Each change writes the whole area, keeping every other
+// their devices — each node's screen credentials and the AI-check keys. Every
+// value is write-only: the card shows only whether it is set, takes a new
+// value, or clears it. Each change writes the whole area, keeping every other
 // value with `{keep: true}`.
 import { useState, type FormEvent, type JSX } from 'react'
 import { asNodeViews, NODES_PATH } from '../../../../shared/api/admin.js'
@@ -28,7 +27,6 @@ const KEEP = { keep: true } as const
 /** The write that keeps every stored value: the area as it reads, each `{set: true}` kept. */
 export function keptSecrets(read: TestSecretsSetting): {
   screens: Record<string, Record<string, unknown>>
-  shaping: Record<string, unknown>
   ai: Record<string, unknown>
 } {
   return {
@@ -42,18 +40,12 @@ export function keptSecrets(read: TestSecretsSetting): {
         },
       ]),
     ),
-    shaping: Object.fromEntries(
-      Object.keys(read.shaping).map((name) => [name, KEEP]),
-    ),
     ai: {
       ...(read.ai.jev == null ? {} : { jev: KEEP }),
       ...(read.ai.anthropic == null ? {} : { anthropic: KEEP }),
     },
   }
 }
-
-/** A secret's name, as `{{secret:NAME}}` names it. */
-export const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/
 
 const AI_KEYS = [
   { key: 'jev', label: 'Jev API key' },
@@ -111,9 +103,6 @@ function SecretsBody({
   )
   if (own.data != null)
     names.set(own.data.node.fingerprint, `${own.data.node.name} (master)`)
-  const [shapingName, setShapingName] = useState('')
-  const [shapingValue, setShapingValue] = useState('')
-  const [nameError, setNameError] = useState<string | undefined>()
   const [screenNode, setScreenNode] = useState('')
   const [vnc, setVnc] = useState('')
   const [macos, setMacos] = useState('')
@@ -136,27 +125,6 @@ function SecretsBody({
       reload()
     }
     return ok
-  }
-  const addShaping = async (event: FormEvent): Promise<void> => {
-    event.preventDefault()
-    const name = shapingName.trim()
-    if (!SECRET_NAME.test(name)) {
-      setNameError('A–Z, 0–9 and _, starting with a letter.')
-      return
-    }
-    setNameError(undefined)
-    if (shapingValue === '') return
-    const ok = await write(
-      'shaping',
-      (body) => {
-        body.shaping[name] = shapingValue
-      },
-      `Saved ${name}`,
-    )
-    if (ok) {
-      setShapingName('')
-      setShapingValue('')
-    }
   }
   const addScreen = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
@@ -185,73 +153,9 @@ function SecretsBody({
     <div className="m-card__body m-stack m-stack--lg">
       <p className="m-t-callout m-secondary">
         Nodes cache only their own: a node’s screen credentials when its screen
-        is shared, the secrets its devices’ traffic shaping names, and the AI
-        keys when AI checks are on. Values are never shown.
+        is shared, and the AI keys when AI checks are on. Values are never
+        shown.
       </p>
-      <section className="m-stack" aria-label="Shaping secrets">
-        <h3 className="m-t-headline">Shaping secrets</h3>
-        {Object.keys(secrets.shaping).length === 0 ? (
-          <p className="m-secondary">None yet.</p>
-        ) : (
-          <ul className="m-list">
-            {Object.keys(secrets.shaping)
-              .sort()
-              .map((name) => (
-                <SetLine
-                  key={name}
-                  label={name}
-                  detail={`{{secret:${name}}}`}
-                  busy={actions.busy === `clear:${name}`}
-                  onClear={() =>
-                    void write(
-                      `clear:${name}`,
-                      (body) => {
-                        delete body.shaping[name]
-                      },
-                      `Cleared ${name}`,
-                    )
-                  }
-                />
-              ))}
-          </ul>
-        )}
-        <form
-          className="m-stack"
-          aria-label="Add a shaping secret"
-          noValidate
-          onSubmit={(event) => void addShaping(event)}
-        >
-          <div className="m-formsection__grid">
-            <TextInput
-              label="Secret name"
-              value={shapingName}
-              onChange={setShapingName}
-              error={nameError}
-              help="A new name adds it; an existing one replaces its value."
-              autoComplete="off"
-              mono
-              verbatim
-            />
-            <PasswordInput
-              label="Value"
-              value={shapingValue}
-              onChange={setShapingValue}
-              autoComplete="new-password"
-            />
-          </div>
-          <Failure actions={actions} name="shaping" />
-          <div className="m-form__actions">
-            <Button
-              variant="primary"
-              type="submit"
-              icon="check"
-              busy={actions.busy === 'shaping'}
-            >
-              Save secret
-            </Button>
-          </div>
-        </form>
-      </section>
       <section className="m-stack" aria-label="Screen credentials">
         <h3 className="m-t-headline">Screen credentials</h3>
         {Object.keys(secrets.screens).length === 0 ? (
@@ -399,9 +303,6 @@ function SecretsBody({
           <Failure key={key} actions={actions} name={`ai:${key}`} />
         ))}
       </section>
-      {Object.keys(secrets.shaping).map((name) => (
-        <Failure key={name} actions={actions} name={`clear:${name}`} />
-      ))}
     </div>
   )
 }
