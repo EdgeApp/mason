@@ -12,7 +12,12 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createServer as createHttpsServer } from 'node:https'
-import { createServer as createNetServer, type AddressInfo } from 'node:net'
+import {
+  createServer as createNetServer,
+  getDefaultAutoSelectFamilyAttemptTimeout,
+  setDefaultAutoSelectFamilyAttemptTimeout,
+  type AddressInfo,
+} from 'node:net'
 import { hostname } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -505,6 +510,27 @@ describe('Configuration-free nodes', function () {
       workerWebNotice(9320, new Error('listen EACCES')),
       /did not start \(listen EACCES\)/,
     )
+  })
+
+  it('a node gives each address of a name three seconds to accept a connection', async () => {
+    const before = getDefaultAutoSelectFamilyAttemptTimeout()
+    setDefaultAutoSelectFamilyAttemptTimeout(250)
+    try {
+      const node = await startNode(
+        {
+          role: 'worker',
+          data: path.join(root, 'connects'),
+          port: 0,
+          linkPort: 0,
+          listen: '127.0.0.1',
+        },
+        () => undefined,
+      )
+      await node.close()
+      assert.equal(getDefaultAutoSelectFamilyAttemptTimeout(), 3000)
+    } finally {
+      setDefaultAutoSelectFamilyAttemptTimeout(before)
+    }
   })
 
   it('runs a master with a worker in one process and keeps a data directory to one role', async () => {

@@ -111,6 +111,7 @@ import {
 } from './testDevicesConfig.js'
 import { ConditionerRelay } from './conditionerRelay.js'
 import { recordSeed } from './testDevicesSeed.js'
+import { allowSlowConnects } from '../shared/slowConnect.js'
 import {
   CONDITIONER_SHAPING_FEATURE,
   type BrowserProbe,
@@ -489,6 +490,7 @@ export async function startNode(
   print: (line: string) => void = console.log,
   handlers: Record<string, ControlHandler> = {},
 ): Promise<RunningNode> {
+  allowSlowConnects()
   // Every line is printed, kept for the node's own tail, and kept as a
   // system-log line while the master asks for them.
   let capture: SystemLogCapture | undefined

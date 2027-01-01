@@ -3359,7 +3359,7 @@ between the master and the internet must let it reach those of the browsers in
 use, or it sends no pop-up; the notice in the web app does not depend on them.
 The master checks the address again at each send, connects only when every
 address the name has is a public one, follows no redirect, and gives a push
-service 5 seconds to connect and 10 in all.
+service 12 seconds to connect and 17 in all.
 
 **The certificate.** A browser subscribes only on a page whose certificate it
 trusts; clicking past its warning is not enough. Give the master one its
@@ -7501,10 +7501,17 @@ The pair is held (`pending`) in the machine's own transaction, so a request
 that finds none free writes nothing and never asks the provider for a
 droplet. Once the droplet's address is known, before the first SSH attempt
 and the init script, the master reads the reserved IP from DigitalOcean,
-assigns it to the droplet and records the claim; one DigitalOcean has on
-another droplet, or a provider error, destroys the machine as
-`create-failed: <the sentence>`. When an unready droplet is replaced
-(section 20), the master first unassigns the reserved IP from the old
+assigns it to the droplet and records the claim. A call that fails for now
+(a 429, a 5xx, no answer, an assign that takes longer than 90 s) is tried
+again with the waits a create's retries have (section 20), while the next
+try starts within 15 minutes of the provider's answer to the create; each is
+in the master's log, and the `stuck:` reap leaves the machine for up to 10
+minutes of a try that runs. An assign that took although its answer was lost
+is not posted again: the master waits until DigitalOcean shows it done. An IP
+DigitalOcean has on another droplet, any other provider error, or one past
+those 15 minutes destroys the machine as `create-failed: <the sentence>`, followed by
+` (after <n> attempts)` when more than one ran. When an unready droplet is
+replaced (section 20), the master first unassigns the reserved IP from the old
 droplet and puts the claim back to `pending` with no droplet (one
 `addressPair.detach` audit row, target `<name> <machine>`, by `master
 replace`; half-hourly state, not a settings edit); once the new droplet's
@@ -7613,8 +7620,9 @@ export const claimed: AddressClaim = {
 ```
 
 **`DELETE /api/v2/test-machines/:id/address`** (the same permission and
-access) unassigns the reserved IP and answers `{ "released": "<name>" }`; a
-machine with no pair is 404 `Machine <id> has no address pair`.
+access) unassigns the reserved IP and answers `{ "released": "<name>" }`, also
+while the create is still trying to assign it; a machine with no pair is 404
+`Machine <id> has no address pair`.
 
 ```ts
 import type { AddressReleased } from "@mason/api";

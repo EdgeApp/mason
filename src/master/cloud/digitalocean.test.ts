@@ -5,6 +5,7 @@ import { after, before, describe, it } from 'mocha'
 import {
   DigitalOcean,
   isPendingEvent,
+  isAssignLate,
   isUnassignLate,
   ProviderError,
 } from './digitalocean.js'
@@ -1631,6 +1632,7 @@ describe('DigitalOcean reserved IPs and A records', () => {
         error.kind === 'other' &&
         error.message ===
           'DigitalOcean assign of reserved IP 203.0.113.10 did not finish in 90 s' &&
+        isAssignLate(error) &&
         !isUnassignLate(error),
     )
     assert.equal(clock - start, 90_000)

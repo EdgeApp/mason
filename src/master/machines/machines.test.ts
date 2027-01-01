@@ -4780,6 +4780,200 @@ describe('Test machines', function () {
       assert.equal(r.machine.commands.length, 0)
     })
 
+    describe('an assign that gets no answer', () => {
+      const lost = (): ProviderError =>
+        new ProviderError(
+          'DigitalOcean is unreachable: The operation was aborted due to timeout',
+          'unavailable',
+        )
+      const assigns = (r: Paired): string[] =>
+        r.cloud.ipCalls.filter((call) => call.startsWith('assign '))
+
+      it('keeps the machine and assigns again after the backoff, posting nothing when the first assign took', async () => {
+        const late = new ProviderError(
+          'DigitalOcean assign of reserved IP 203.0.113.10 did not finish in 90 s',
+          'other',
+          'assign_timeout',
+        )
+        for (const [took, failure] of [
+          [true, lost()],
+          [false, lost()],
+          [true, late],
+        ] as const) {
+          const r = await pairedRig()
+          const assign = r.cloud.assignReservedIp.bind(r.cloud)
+          let failures = 1
+          r.cloud.assignReservedIp = async (ip, droplet): Promise<void> => {
+            if (failures-- <= 0) return await assign(ip, droplet)
+            if (took) await assign(ip, droplet)
+            throw failure
+          }
+          const { id } = await r.machines.create(
+            lease,
+            body({ addressPair: true }),
+          )
+          await until(
+            () => ['ready', 'destroyed'].includes(state(r, id).state),
+            'the end of the create',
+          )
+          assert.equal(state(r, id).state, 'ready', String(state(r, id).reason))
+          assert.equal(r.provider.creates.length, 1)
+          assert.deepEqual(r.provider.destroyed, [])
+          assert.deepEqual(assigns(r), ['assign 203.0.113.10 p-1'])
+          assert.deepEqual(claim(r, id), {
+            name: 'pair-1.example.com',
+            state: 'assigned',
+            via: 'create',
+          })
+        }
+      })
+
+      it('keeps the machine when the read before the assign gets no answer', async () => {
+        const r = await pairedRig()
+        const read = r.cloud.reservedIp.bind(r.cloud)
+        let failures = 2
+        r.cloud.reservedIp = async (ip): ReturnType<typeof read> => {
+          if (failures-- > 0) throw lost()
+          return await read(ip)
+        }
+        const { id } = await r.machines.create(
+          lease,
+          body({ addressPair: true }),
+        )
+        await until(
+          () => ['ready', 'destroyed'].includes(state(r, id).state),
+          'the end of the create',
+        )
+        assert.equal(state(r, id).state, 'ready', String(state(r, id).reason))
+        assert.deepEqual(r.provider.destroyed, [])
+      })
+
+      it('waits for an assign that is still running on the droplet before the claim is recorded', async () => {
+        const r = await pairedRig()
+        const assign = r.cloud.assignReservedIp.bind(r.cloud)
+        let unlock: ((droplet?: string) => void) | undefined
+        let waited = false
+        r.cloud.assignReservedIp = async (ip, droplet): Promise<void> => {
+          if (unlock == null) {
+            // Posted, its answer lost: the IP reads on the droplet, locked.
+            await assign(ip, droplet)
+            unlock = r.cloud.lockIp(ip)
+            throw lost()
+          }
+          waited = true
+          assert.equal(state(r, id).state, 'creating')
+          unlock(droplet)
+        }
+        const { id } = await r.machines.create(
+          lease,
+          body({ addressPair: true }),
+        )
+        await until(
+          () => ['ready', 'destroyed'].includes(state(r, id).state),
+          'the end of the create',
+        )
+        assert.equal(state(r, id).state, 'ready', String(state(r, id).reason))
+        assert.equal(waited, true)
+      })
+
+      it('is not reaped as stuck while a try that began in time still runs', async () => {
+        const r = await pairedRig()
+        const assign = r.cloud.assignReservedIp.bind(r.cloud)
+        let tries = 0
+        r.cloud.assignReservedIp = async (ip, droplet): Promise<void> => {
+          if (++tries === 1) {
+            r.clock.now += 14 * 60_000
+            throw lost()
+          }
+          // Past the stuck window, the ready window and its grace.
+          r.clock.now += 2 * 60_000
+          await reapStuck(r)
+          await assign(ip, droplet)
+        }
+        const { id } = await r.machines.create(
+          lease,
+          body({ addressPair: true }),
+        )
+        await until(
+          () => ['ready', 'destroyed'].includes(state(r, id).state),
+          'the end of the create',
+        )
+        assert.equal(state(r, id).state, 'ready', String(state(r, id).reason))
+        assert.deepEqual(r.provider.destroyed, [])
+      })
+
+      it('destroys the machine and frees its pair once the stuck window has passed', async () => {
+        const r = await pairedRig({ stuckMs: 60_000 })
+        r.cloud.assignReservedIp = async (): Promise<never> =>
+          await Promise.reject(lost())
+        const { id } = await r.machines.create(
+          lease,
+          body({ addressPair: true }),
+        )
+        await until(() => state(r, id).state === 'destroyed', 'destroyed')
+        assert.match(
+          String(state(r, id).reason),
+          /^create-failed: DigitalOcean is unreachable: .* \(after 4 attempts\)$/,
+        )
+        assert.deepEqual(r.provider.destroyed, ['p-1'])
+        await until(() => released(r, id) != null, 'the release')
+      })
+
+      it('takes the IP off the droplet again when the pair is released during the backoff', async () => {
+        let wake: (() => void) | undefined
+        const r = await pairedRig({
+          sleep: async (): Promise<void> =>
+            await new Promise<void>((resolve) => (wake = resolve)),
+        })
+        const assign = r.cloud.assignReservedIp.bind(r.cloud)
+        r.cloud.assignReservedIp = async (ip, droplet): Promise<void> => {
+          await assign(ip, droplet)
+          throw lost()
+        }
+        const { id } = await r.machines.create(
+          lease,
+          body({ addressPair: true }),
+        )
+        await until(() => wake != null, 'the backoff')
+        const ip = (): string | undefined =>
+          r.cloud.reservedIpList.get('203.0.113.10')!.dropletId
+        assert.equal(ip(), 'p-1')
+        assert.deepEqual(await r.pairs.release(lease, id), {
+          released: 'pair-1.example.com',
+        })
+        assert.equal(ip(), undefined)
+        await r.machines.destroy(lease, id)
+        wake!()
+        await r.machines.settled(id)
+      })
+
+      it('assigns nothing more to a machine destroyed during the backoff', async () => {
+        let wake!: () => void
+        const r = await pairedRig({
+          sleep: async (): Promise<void> =>
+            await new Promise<void>((resolve) => (wake = resolve)),
+        })
+        let tries = 0
+        r.cloud.assignReservedIp = async (): Promise<never> => {
+          tries++
+          return await Promise.reject(lost())
+        }
+        const { id } = await r.machines.create(
+          lease,
+          body({ addressPair: true }),
+        )
+        await until(() => tries === 1 && wake != null, 'the backoff')
+        await r.machines.destroy(lease, id)
+        await r.machines.settled(id)
+        wake()
+        await until(() => released(r, id) != null, 'the release')
+        await delay(50)
+        assert.equal(tries, 1)
+        assert.equal(state(r, id).state, 'destroyed')
+        assert.deepEqual(r.provider.destroyed, ['p-1'])
+      })
+    })
+
     it('releases with the TTL’s and stuck’s words, and an init failure’s DELETE with destroy, without holding the teardown', async () => {
       const r: Paired = await pairedRig(
         { stuckMs: 60_000, onSleep: () => void reapStuck(r) },

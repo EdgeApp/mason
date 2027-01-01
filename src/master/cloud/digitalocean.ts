@@ -101,6 +101,13 @@ export const isPendingEvent = (error: unknown): boolean =>
 export const isUnassignLate = (error: unknown): boolean =>
   error instanceof ProviderError && error.code === 'unassign_timeout'
 
+/**
+ * The same of an assign. Asked again, it waits for the one still running and
+ * is done once the IP is on its droplet.
+ */
+export const isAssignLate = (error: unknown): boolean =>
+  error instanceof ProviderError && error.code === 'assign_timeout'
+
 /** Why a provider call failed: quota, rate limit, a region down, the token, or something else. */
 export class ProviderError extends Error {
   constructor(
@@ -1062,7 +1069,7 @@ export class DigitalOcean implements CloudProvider {
       new ProviderError(
         `DigitalOcean ${body.type} of reserved IP ${ip} did not finish in 90 s`,
         'other',
-        body.type === 'unassign' ? 'unassign_timeout' : undefined,
+        `${body.type}_timeout`,
       )
     let action: { id: number; status: string }
     for (;;) {

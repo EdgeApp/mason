@@ -15,6 +15,7 @@
 - fixed: When adb, simctl, usbmuxd or devicectl fails, as on a loaded machine, its devices stay listed for up to 10 minutes instead of disappearing. One that hangs counts as failing after 30 s; it used to hold up the listing for as long as it hung (EdgeApp/mason#108).
 - fixed: A browser probe that times out no longer withdraws the browser sets an earlier probe found, which made a lease that asks for `hevc` fail with `DEVICE_NOT_FOUND` on a busy node. The same browser is not probed again for 5 minutes; Re-check always probes. One that only times out, at the start and on Re-check, for over an hour loses its sets as before (EdgeApp/mason#108).
 - added: `@edge.app/mason-types`: `DeviceInfo.stale` (EdgeApp/mason#108).
+- fixed: Cloud machines are made while the master's internet line is full or switches to another one. Every outgoing connection of a master, worker or host has 3 seconds for each address of a name, where Node's own limit of 250 ms made `DigitalOcean is unreachable: fetch failed` of a slow line. A test machine whose reserved address could not be read or assigned for now (no answer, a 5xx, a 429) is kept and asked for again for up to 15 minutes; it was destroyed at once. See `docs/api.md` section 21.
 
 ## 2.19.0 (2026-12-31)
 

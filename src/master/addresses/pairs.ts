@@ -63,6 +63,7 @@ export interface AssignmentRow {
   ip: string
   account: string
   machine: string | null
+  /** The droplet it is assigned to; on a `pending` row, the one an assign was sent for. */
   droplet: string | null
   state: 'pending' | 'assigned' | 'outside' | 'gone' | 'released'
   claimed_by: string
@@ -885,11 +886,11 @@ export class AddressPairs implements MachineAddresses {
    * Under the pair's lock, with its `pending` row written: reads the IP
    * from DigitalOcean now, refuses one on another droplet (the row
    * `released` with `failed` and the pair marked `outside`), assigns it to
-   * the droplet unless it is there already, and records the claim. Answers
-   * when it was assigned. An IP still on the droplet of a Mason machine
-   * being torn down is not refused: that machine's release has closed its
-   * claim, and the assign moves the IP (DigitalOcean's 422 while that
-   * droplet settles is asked again).
+   * the droplet unless it is there already, no action still running on it,
+   * and records the claim. Answers when it was assigned. An IP still on the
+   * droplet of a Mason machine being torn down is not refused: that
+   * machine's release has closed its claim, and the assign moves the IP
+   * (DigitalOcean's 422 while that droplet settles is asked again).
    */
   private async assign(
     row: AssignmentRow,
@@ -912,7 +913,14 @@ export class AddressPairs implements MachineAddresses {
         )
       }
     }
-    if (elsewhere !== droplet) await cloud.assignReservedIp(row.ip, droplet)
+    // A locked IP on the droplet is an assign not done yet: the call waits for it.
+    if (elsewhere !== droplet || live?.locked === true) {
+      // Known before it is sent: an assign whose answer is lost may take.
+      this.db
+        .prepare('UPDATE address_assignments SET droplet=? WHERE id=?')
+        .run(droplet, row.id)
+      await cloud.assignReservedIp(row.ip, droplet)
+    }
     return this.assigned(row, droplet, actor)
   }
 
@@ -1074,7 +1082,9 @@ export class AddressPairs implements MachineAddresses {
         const row = this.claimOf(id)
         if (row == null)
           throw new AddressRefusal(404, `Machine ${id} has no address pair`)
-        if (row.state === 'assigned')
+        // A `pending` claim with a droplet had an assign sent, which may have
+        // taken although its answer was lost.
+        if (row.droplet != null)
           try {
             await this.unassignFromDroplet(row)
           } catch (error) {
@@ -1114,17 +1124,18 @@ export class AddressPairs implements MachineAddresses {
 
   /**
    * Unassigns a claim's IP only while DigitalOcean still has it on the
-   * claim's droplet: the unassign takes the IP off whichever droplet holds
-   * it, so one moved outside Mason is never taken off its new droplet. The
-   * unassign checks the droplet again once any action holding the IP (a
-   * move under way) has finished.
+   * droplet, or is still moving it there: the unassign takes the IP off
+   * whichever droplet holds it, so one moved outside Mason is never taken
+   * off its new droplet. The unassign checks the droplet again once any
+   * action holding the IP (a move under way) has finished.
    */
   private async unassignFromDroplet(row: AssignmentRow): Promise<void> {
-    if (row.droplet == null) return
+    const { droplet } = row
+    if (droplet == null) return
     const cloud = this.cloud(row.account)
     const live = await cloud.reservedIp(row.ip)
-    if (live?.dropletId === row.droplet)
-      await cloud.unassignReservedIp(row.ip, row.droplet)
+    if (live?.dropletId === droplet || live?.locked === true)
+      await cloud.unassignReservedIp(row.ip, droplet)
   }
 
   /**
