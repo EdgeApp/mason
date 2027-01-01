@@ -218,7 +218,12 @@
   }
 }
 
-/* API keys: Limit permissions' areas, each a short column of checkboxes. */
+/* API keys: the new key's fields keep their width as the list of permissions
+   makes the sheet scroll, or no longer does. */
+.m-formsheet__body:has(> .m-settings__newkey) {
+  scrollbar-gutter: stable;
+}
+/* Limit permissions' areas, each a short column of checkboxes. */
 .m-settings__perms .m-fieldset {
   --m-gap: var(--m-space-3);
 }

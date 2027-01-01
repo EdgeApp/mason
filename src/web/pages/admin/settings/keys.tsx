@@ -38,10 +38,12 @@ import {
   SelectInput,
   TextInput,
 } from '../../../ui/Field.js'
+import { Resize, Reveal } from '../../../ui/Grow.js'
 import { Sheet } from '../../../ui/Sheet.js'
 import { SkeletonText } from '../../../ui/Skeleton.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
+import { ToggleInput } from '../../../ui/ToggleInput.js'
 import { day, Failure, Read, SettingsCard, useActions } from './parts.js'
 
 /** A role's name with a capital. */
@@ -129,7 +131,9 @@ function PermissionPicker({
           ))}
         </fieldset>
       ))}
-      {error != null && <FormError>{error}</FormError>}
+      <Reveal open={error != null}>
+        <FormError>{error}</FormError>
+      </Reveal>
     </div>
   )
 }
@@ -228,7 +232,7 @@ function CreateKeySheet({
     >
       <form
         id={formId}
-        className="m-stack"
+        className="m-stack m-settings__newkey"
         noValidate
         onSubmit={(event) => void submit(event)}
       >
@@ -259,42 +263,39 @@ function CreateKeySheet({
             label: roleWord(entry),
           }))}
         />
-        <div className="m-field">
-          <label className="m-toggle">
-            <input
-              type="checkbox"
-              role="switch"
-              checked={limit}
-              onChange={(event) => {
-                setLimit(event.currentTarget.checked)
-                setPicked(undefined)
-                setPickError(undefined)
-              }}
-              aria-describedby={`${id}-limit-help`}
-            />
-            <span>Limit permissions</span>
-          </label>
-          <p className="m-field__help" id={`${id}-limit-help`}>
-            Give the key only some of the role’s permissions. Off, it may do
-            everything the role may.
-          </p>
-        </div>
-        {limit && (
-          <PermissionPicker
-            read={offer}
-            role={role}
-            checked={checked}
-            error={pickError}
-            onChange={(permission, on) => {
-              setPickError(undefined)
-              setPicked(
-                offered.filter((entry) =>
-                  entry === permission ? on : checked.includes(entry),
-                ),
-              )
-            }}
-          />
-        )}
+        <ToggleInput
+          label="Limit permissions"
+          checked={limit}
+          onChange={(on) => {
+            setLimit(on)
+            setPicked(undefined)
+            setPickError(undefined)
+          }}
+          help="Give the key only some of the role’s permissions. Off, it may do everything the role may."
+        />
+        <Reveal open={limit} reach>
+          <Resize>
+            <div
+              className="m-swap"
+              key={offer.data != null ? role : offer.error != null ? '!' : '…'}
+            >
+              <PermissionPicker
+                read={offer}
+                role={role}
+                checked={checked}
+                error={pickError}
+                onChange={(permission, on) => {
+                  setPickError(undefined)
+                  setPicked(
+                    offered.filter((entry) =>
+                      entry === permission ? on : checked.includes(entry),
+                    ),
+                  )
+                }}
+              />
+            </div>
+          </Resize>
+        </Reveal>
         <Failure actions={actions} name="create" />
       </form>
     </Sheet>
