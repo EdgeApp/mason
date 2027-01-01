@@ -87,3 +87,29 @@ button.m-tabbar__item { border: 0; background: transparent; font-family: inherit
 .m-runchip__num--build { color: var(--m-text); }
 .m-runchip--more { color: var(--m-text-link); }
 .m-runchip--more:hover { color: var(--m-text-link); }
+
+/* A page that fills the room under the top bar (Topology): the frame takes
+   the window's height only while one shows, and nothing scrolls but what
+   the page scrolls itself. */
+.m-app:has(> .m-app__main > .m-fill) { height: 100dvh; min-height: 0; }
+.m-app__main:has(> .m-fill) { position: relative; min-height: 0; overflow: hidden; }
+.m-fill { position: absolute; inset: 0; overflow: hidden; }
+/* The banners lie over the content, which stays usable beside them. */
+.m-fill__over { position: absolute; inset: var(--m-space-4) var(--m-space-5) auto; max-height: calc(100% - 2 * var(--m-space-4)); display: flex; flex-direction: column; z-index: 2; pointer-events: none; }
+/* They go no further down than the content does: where that is too little the
+   banners scroll, and their button and what stands under them stay in view. */
+.m-fill__over > * { flex: none; }
+.m-fill__over > .m-banners { flex: 0 1 auto; min-height: 0; }
+.m-banners--overlay { margin-bottom: 0; }
+.m-banners--overlay > .m-grow { flex: none; }
+/* It reaches past the banners for their shadows, and takes no press there. */
+.m-banners--overlay > .m-banners__list { min-height: 0; padding: var(--m-space-5) var(--m-space-5) var(--m-space-4); margin: calc(-1 * var(--m-space-5)) calc(-1 * var(--m-space-5)) calc(-1 * var(--m-space-4)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
+.m-banners--overlay :is(.m-banner, .m-banners__more) { pointer-events: auto; }
+/* Their tones are see-through: each lies on a surface of its own. */
+.m-banners--overlay .m-banner { background: linear-gradient(var(--soft), var(--soft)), var(--m-surface-overlay); box-shadow: inset 3px 0 0 var(--solid), var(--m-shadow-2); }
+.m-banners--overlay .m-banners__more { background: var(--m-surface-overlay); box-shadow: var(--m-shadow-2); }
+.m-banners--overlay .m-grow > .m-grow__clip { opacity: 0; transition: opacity var(--m-dur-instant) var(--m-ease-exit); }
+.m-banners--overlay .m-grow[data-open] > .m-grow__clip { opacity: 1; transition: opacity var(--m-dur-fast) var(--m-ease-stiff), overflow-y 0s linear var(--m-dur-base) allow-discrete; }
+@media (max-width: 46.49em), (max-height: 31.24em) and (max-width: 79.99em) {
+  .m-fill__over { inset: var(--m-space-3) var(--m-space-4) auto; max-height: calc(100% - 2 * var(--m-space-3)); }
+}

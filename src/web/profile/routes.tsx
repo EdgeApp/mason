@@ -41,6 +41,7 @@ import { CliLoginPage } from '../pages/cli/CliLogin.js'
 import { LogsPage } from '../pages/logs/LogsPage.js'
 import { TestCommandsPage } from '../pages/testCommands/TestCommandsPage.js'
 import { TestDevicesPage } from '../pages/testDevices/TestDevices.js'
+import { TopologyPage } from '../pages/topology/Topology.js'
 import type { IconName } from '../ui/icons.js'
 import { homeFor, navItem } from './navigation.js'
 import { useProfile, type NodeProfile } from './NodeProfile.js'
@@ -219,6 +220,11 @@ export const PAGE_ROUTES: readonly PageRoute[] = [
     'Build numbers',
     'An app ID’s build-number sequence.',
     (p) => [PROJECTS, project(p), app(p), { label: 'Build numbers' }],
+  ),
+  destination(
+    'topology',
+    'The whole cluster as a map: every node, device, pool and VM, and what each is under.',
+    TopologyPage,
   ),
   destination(
     'nodes',

@@ -69,6 +69,7 @@ describe('The app shell’s navigation per node and role', () => {
         'Artifacts',
         'Install apps',
         'Devices',
+        'Topology',
         'Cloud',
         'Nodes',
         'Test devices',
@@ -81,7 +82,7 @@ describe('The app shell’s navigation per node and role', () => {
     )
     const current = sidebar().querySelector('[aria-current="page"]')!
     assert.equal(current.textContent!.slice(1), 'Nodes')
-    assert.equal(rail().querySelectorAll('.m-rail__item').length, 12)
+    assert.equal(rail().querySelectorAll('.m-rail__item').length, 13)
     assert.equal(
       rail().querySelector('[aria-current="page"]')!.textContent!.slice(1),
       'Nodes',
@@ -106,6 +107,7 @@ describe('The app shell’s navigation per node and role', () => {
     assert.deepEqual(texts(sheet.querySelectorAll('.m-list__title')), [
       'Artifacts',
       'Devices',
+      'Topology',
       'Cloud',
       'Nodes',
       'Test devices',
@@ -619,7 +621,7 @@ describe('Banners from the node’s status', () => {
       // The shell opens its socket once it has subscribed.
       await until(() => app.live.sockets.length > 0, 'the live socket')
       await act(async () => app.live.socket.drop(4000))
-      screen.getByText('Live updates are unavailable')
+      await screen.findByText('Live updates are unavailable')
       within(document.querySelector('.m-banners')!).getByRole('button', {
         name: 'Reload',
       })
