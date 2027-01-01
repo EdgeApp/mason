@@ -690,6 +690,7 @@ describe('Pages on the master and the host', function () {
       '/search?q=views',
       '/account',
       '/nodes',
+      '/topology',
       '/cloud',
       '/settings',
       '/people',

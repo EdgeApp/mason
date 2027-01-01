@@ -89,6 +89,17 @@ export const NAV: readonly NavItem[] = [
   ),
   item(
     'Cluster',
+    'topology',
+    'Topology',
+    'Topology',
+    'graph_2_turned',
+    '/topology',
+    'nodes.read',
+    'manager',
+    true,
+  ),
+  item(
+    'Cluster',
     'cloud',
     'Cloud',
     'Cloud',
