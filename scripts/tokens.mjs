@@ -291,6 +291,7 @@ const scales = {
   'target-min': '2.75rem',
   'sidebar-width': '16rem',
   'rail-width': '5.5rem',
+  'sidepane-width': '23rem',
   'topbar-height': '3.5rem',
   'tabbar-height': '3.5rem',
   'content-max': '100rem',
