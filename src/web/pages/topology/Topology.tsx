@@ -1,7 +1,7 @@
 // Topology, on the master for managers and administrators: the whole
 // cluster as a map, live. The page fills the window; the map's buttons, the
-// banners, one object's details and what stands for an empty or failed read
-// lie over it.
+// banners, the filters, one object's details and what stands for an empty or
+// failed read lie over it.
 import {
   memo,
   useCallback,
@@ -19,7 +19,11 @@ import { Page } from '../../layout/Page.js'
 import { useShell } from '../../layout/ShellContext.js'
 import { Banner, type BannerItem } from '../../ui/Banner.js'
 import { Button } from '../../ui/Button.js'
+import { Chip } from '../../ui/Chip.js'
+import { cx } from '../../ui/cx.js'
 import { EmptyState } from '../../ui/EmptyState.js'
+import { FilterButton } from '../../ui/FilterButton.js'
+import { Resize } from '../../ui/Grow.js'
 import { Skeleton } from '../../ui/Skeleton.js'
 import { PairNodeSheet } from '../admin/nodes/nodeCards.js'
 import { CardError } from '../admin/nodes/parts.js'
@@ -27,6 +31,16 @@ import { roomier } from './camera.js'
 import { Canvas, elementOf, pathTo, zoomIn, zoomOut } from './Canvas.js'
 import { Details } from './Details.js'
 import { Fade } from './Fade.js'
+import {
+  activeCount,
+  familyOf,
+  filterObjects,
+  NO_FILTER,
+  type Offer,
+} from './filter.js'
+import { Filters, FIRST_LOOK, type Look } from './Filters.js'
+import { drawnFolds, NO_FOLDS, pressFold, unfold } from './folds.js'
+import type { Scrolling } from './gestures.js'
 import { layOut, type Direction } from './layout.js'
 import { mapObjects, sameObject, type MapObject } from './model.js'
 import { Stage, type Limit } from './stage.js'
@@ -53,6 +67,13 @@ function keepDirection(direction: Direction): void {
     // As above.
   }
 }
+
+/** The window has room for the map between the filters and the details. */
+const ROOMY = '(min-width: 1000px)'
+const matches = (query: string): boolean => window.matchMedia(query).matches
+
+/** What lies over the map's top edge: the banners, and what stands under them unless it is leaving. */
+const REACHING = '.m-banners, .m-topology__reaches:not([inert])'
 
 /** The objects, each as it was while it draws the same, and all of them while none changed. */
 function useSteady(objects: readonly MapObject[]): readonly MapObject[] {
@@ -197,6 +218,33 @@ function PairFirst({ onPaired }: { onPaired: () => void }): JSX.Element {
   )
 }
 
+/** How many objects the filters let through, and the way back to all of them. */
+function MatchNote({
+  matched,
+  total,
+  onClear,
+}: {
+  matched: number
+  total: number
+  onClear: () => void
+}): JSX.Element {
+  const text = `${matched} of ${total}`
+  return (
+    <div className="m-topology__note">
+      <Chip kind="accent" role="status">
+        <Resize axis="width">
+          <span key={text} className="m-arrive">
+            {text}
+          </span>
+        </Resize>
+      </Chip>
+      <Button variant="plain" size="sm" onClick={onClear}>
+        Clear
+      </Button>
+    </div>
+  )
+}
+
 /** `/topology`, the master only. */
 export function TopologyPage(): JSX.Element {
   const { session } = useShell()
@@ -212,16 +260,70 @@ export function TopologyPage(): JSX.Element {
       [topology, devices, budget, names.known],
     ),
   )
-  const [stage] = useState(() => new Stage())
   const room = useRef<HTMLDivElement>(null)
+  const [look, setLook] = useState(FIRST_LOOK)
+  const change = useCallback(
+    (next: Partial<Look>) => setLook((was) => ({ ...was, ...next })),
+    [],
+  )
+  /** From the note and the empty state, which go: the focus is on the map then. */
+  const clear = useCallback(() => {
+    change({ filter: NO_FILTER })
+    room.current
+      ?.querySelector<HTMLElement>('.m-topology__canvas')
+      ?.focus({ preventScroll: true })
+  }, [change])
+  const { filter, temporary, faint, spotlight, labels } = look
+  const offer = useRef<Offer | undefined>(undefined)
+  const filtered = useMemo(
+    () => filterObjects(objects, { filter, temporary, faint }, offer.current),
+    [objects, filter, temporary, faint],
+  )
+  useEffect(() => {
+    offer.current = filtered.offer
+  }, [filtered])
+  const shown = useSteady(filtered.objects)
+  const active = activeCount(filter)
+  const view = useMemo(
+    () => ({ filter, temporary, faint, labels }),
+    [filter, temporary, faint, labels],
+  )
+  const [stage] = useState(() => new Stage())
+  const filters = useRef<HTMLElement>(null)
   useLayoutEffect(() => {
     stage.bannersReach = (): number => {
       const map = room.current
-      const banners = map?.parentElement?.querySelector('.m-banners')
-      return map == null || banners == null
-        ? 0
-        : banners.getBoundingClientRect().bottom -
-            map.getBoundingClientRect().top
+      if (map == null) return 0
+      const { top } = map.getBoundingClientRect()
+      return Math.max(
+        0,
+        ...[...(map.parentElement?.querySelectorAll(REACHING) ?? [])].map(
+          (one) => one.getBoundingClientRect().bottom - top,
+        ),
+      )
+    }
+    stage.besideButtons = (): ReturnType<Stage['besideButtons']> => {
+      const map = room.current?.getBoundingClientRect()
+      if (map == null) return { top: 0, left: 0, right: 0 }
+      const at = (css: string): DOMRect | undefined =>
+        room.current?.parentElement?.querySelector(css)?.getBoundingClientRect()
+      // To the last one's own edge, not that of the space under it.
+      const banners = [
+        ...(room.current?.parentElement?.querySelectorAll(
+          '.m-banner, .m-banners__more',
+        ) ?? []),
+      ].map((one) => one.getBoundingClientRect().bottom)
+      const button = at('.m-topology__opens:not([inert])')
+      const note = at('.m-topology__noted:not([inert]) .m-topology__note')
+      return {
+        top:
+          Math.min(
+            at('.m-banners')?.bottom ?? map.top,
+            Math.max(map.top, ...banners),
+          ) - map.top,
+        left: button == null ? 0 : button.right - map.left,
+        right: note == null ? 0 : map.right - note.left,
+      }
     }
     stage.toolsCorner = (): { w: number; h: number } => {
       const map = room.current
@@ -245,7 +347,8 @@ export function TopologyPage(): JSX.Element {
   // The first opening draws the map whichever way shows it larger.
   useLayoutEffect(() => {
     if (!ready || direction != null || room.current == null) return
-    const { clientWidth: w, clientHeight: h } = room.current
+    const { clientWidth, clientHeight: h } = room.current
+    const w = clientWidth - (filters.current?.offsetWidth ?? 0)
     const none = new Set<string>()
     setDirection(
       roomier(
@@ -255,38 +358,61 @@ export function TopologyPage(): JSX.Element {
       ),
     )
   }, [ready, direction, objects])
-  const turn = useCallback(() => {
-    const next = direction === 'across' ? 'down' : 'across'
+  const turnTo = useCallback((next: Direction) => {
     keepDirection(next)
     setDirection(next)
-  }, [direction])
-
-  const [folded, setFolded] = useState<ReadonlySet<string>>(new Set())
-  const fold = useCallback((id: string) => {
-    setFolded((was) => {
-      const next = new Set(was)
-      if (!next.delete(id)) next.add(id)
-      return next
-    })
   }, [])
+  const turn = useCallback(
+    () => turnTo(direction === 'across' ? 'down' : 'across'),
+    [direction, turnTo],
+  )
+  const [scrolling, setScrolling] = useState<Scrolling>('auto')
+
+  const [folds, setFolds] = useState(NO_FOLDS)
+  const opening = useMemo(
+    () => ({ filter, over: filtered.over }),
+    [filter, filtered.over],
+  )
+  const folded = useMemo(() => drawnFolds(folds, opening), [folds, opening])
+  const openingNow = useRef(opening)
+  openingNow.current = opening
+  const fold = useCallback(
+    (id: string) => setFolds((was) => pressFold(was, id, openingNow.current)),
+    [],
+  )
   /** The latest to be picked, which has the focus back; one that has gone leaves it to the map. */
   const chosen = useRef<string | undefined>(undefined)
   const current = useRef(objects)
   current.current = objects
+  const narrow = useMedia(NARROW)
+  const roomy = useMedia(ROOMY)
+  const opened = picked != null
+  const [filtering, setFiltering] = useState(!narrow && roomy)
+  // A window that narrows past the room for both keeps the details, and one
+  // that becomes narrow keeps no pane, which would be a sheet nobody opened.
+  const [tier, setTier] = useState({ narrow, roomy })
+  if (tier.narrow !== narrow || tier.roomy !== roomy) {
+    setTier({ narrow, roomy })
+    if ((narrow && !tier.narrow) || (!roomy && opened)) setFiltering(false)
+  }
   /** Opens an object's details, and whatever is folded over it; or closes them. */
   const select = useCallback((id: string | undefined) => {
     setPicked(id)
     if (id == null) return
+    if (!matches(ROOMY)) setFiltering(false)
     chosen.current = id
     const over = pathTo(id, current.current)
     over.delete(id)
-    setFolded((was) =>
-      [...was].some((one) => over.has(one))
-        ? new Set([...was].filter((one) => !over.has(one)))
-        : was,
-    )
+    setFolds((was) => unfold(was, over))
   }, [])
   const close = useCallback(() => select(undefined), [select])
+  const openFilters = useCallback(() => {
+    setFiltering(true)
+    if (!matches(ROOMY)) select(undefined)
+  }, [select])
+  const closeFilters = useCallback(() => setFiltering(false), [])
+  const opener = useRef<HTMLButtonElement>(null)
+  const returnToOpener = useCallback(() => opener.current, [])
   const returnTo = useCallback(() => {
     const id = chosen.current
     return (
@@ -297,16 +423,26 @@ export function TopologyPage(): JSX.Element {
     )
   }, [])
   // One that has left the cluster is selected no more; its details say so.
-  const selected = objects.some(({ id }) => id === picked) ? picked : undefined
+  const selected = shown.some(({ id }) => id === picked) ? picked : undefined
+  const dimmed = useMemo(() => {
+    if (!spotlight || selected == null) return filtered.faint
+    const family = familyOf(selected, shown)
+    return new Set([
+      ...filtered.faint,
+      ...shown.filter(({ id }) => !family.has(id)).map(({ id }) => id),
+    ])
+  }, [spotlight, selected, shown, filtered.faint])
 
   const drawn = ready && direction != null
   const alone = drawn && objects.length === 1
-  const empty = useRef<HTMLDivElement>(null)
+  // Kept faint, the rest shows that nothing matches.
+  const none = drawn && !alone && active > 0 && filtered.matched === 0 && !faint
+  const noted = drawn && !alone && !none && active > 0
+  const only = useRef<HTMLDivElement>(null)
+  const nothing = useRef<HTMLDivElement>(null)
   const pane = useRef<HTMLElement>(null)
-  const narrow = useMedia(NARROW)
-  const opened = picked != null
   // The empty state lies under the master, which the map shows above it, and
-  // the details beside the map, or over its lower part.
+  // the filters and the details beside the map, or these over its lower part.
   useLayoutEffect(() => {
     const measure = (): void => {
       const { offsetWidth = 0, offsetHeight = 0 } =
@@ -328,22 +464,26 @@ export function TopologyPage(): JSX.Element {
           right: narrow ? 0 : offsetWidth,
           bottom: Math.max(
             sheet,
-            alone ? (empty.current?.offsetHeight ?? 0) : 0,
+            (alone ? only : none ? nothing : undefined)?.current
+              ?.offsetHeight ?? 0,
           ),
-          left: 0,
+          left: filtering && !narrow ? (filters.current?.offsetWidth ?? 0) : 0,
         },
         selected,
       )
     }
     measure()
-    if (!opened || pane.current == null || typeof ResizeObserver !== 'function')
+    const panes = [opened && pane.current, filtering && filters.current].filter(
+      (one) => one instanceof HTMLElement,
+    )
+    if (panes.length === 0 || typeof ResizeObserver !== 'function')
       return undefined
     const watch = new ResizeObserver(measure)
-    watch.observe(pane.current)
+    for (const one of panes) watch.observe(one)
     const over = room.current?.parentElement?.querySelector('.m-fill__over')
     if (over != null) watch.observe(over)
     return (): void => watch.disconnect()
-  }, [stage, alone, narrow, opened, selected])
+  }, [stage, alone, none, narrow, opened, filtering, selected])
 
   const failed = topology == null ? read.topologyError : undefined
   const notices: BannerItem[] = []
@@ -365,6 +505,31 @@ export function TopologyPage(): JSX.Element {
       title="Topology"
       fill
       notices={notices}
+      over={
+        <div className="m-topology__top">
+          {/* A sheet lies over the button, which has the focus back from it. */}
+          <Fade
+            show={drawn && (narrow || !filtering)}
+            className={cx('m-topology__opens', narrow && 'm-topology__reaches')}
+          >
+            <FilterButton
+              ref={opener}
+              className="m-topology__open"
+              active={active}
+              label="Filters"
+              {...(narrow ? { dialog: true } : { text: 'Filters' })}
+              onOpen={openFilters}
+            />
+          </Fade>
+          <Fade show={noted} className="m-topology__noted m-topology__reaches">
+            <MatchNote
+              matched={filtered.matched}
+              total={filtered.total}
+              onClear={clear}
+            />
+          </Fade>
+        </div>
+      }
     >
       <div
         ref={room}
@@ -379,13 +544,17 @@ export function TopologyPage(): JSX.Element {
           <div className="m-topology__map">
             <Canvas
               stage={stage}
-              objects={objects}
+              objects={shown}
               direction={direction}
+              labels={labels}
+              faint={dimmed}
+              view={view}
+              filtered={active > 0}
               folded={folded}
               onFold={fold}
               selected={selected}
               onSelect={select}
-              scrolling="auto"
+              scrolling={scrolling}
             />
             <Tools stage={stage} direction={direction} onTurn={turn} />
           </div>
@@ -401,7 +570,7 @@ export function TopologyPage(): JSX.Element {
           />
         </Fade>
         <Fade show={alone} className="m-topology__empty">
-          <div ref={empty}>
+          <div ref={only}>
             <EmptyState
               title="Only the master so far"
               actions={
@@ -415,6 +584,34 @@ export function TopologyPage(): JSX.Element {
             </EmptyState>
           </div>
         </Fade>
+        <Fade show={none} className="m-topology__empty">
+          <div ref={nothing}>
+            <EmptyState
+              title="Nothing matches"
+              actions={
+                <Button variant="secondary" onClick={clear}>
+                  Clear filters
+                </Button>
+              }
+            >
+              No object in the cluster passes these filters.
+            </EmptyState>
+          </div>
+        </Fade>
+        <Filters
+          open={filtering}
+          onClose={closeFilters}
+          look={look}
+          onLook={change}
+          filtered={filtered}
+          ready={ready}
+          direction={direction}
+          onDirection={turnTo}
+          scrolling={scrolling}
+          onScrolling={setScrolling}
+          returnTo={returnToOpener}
+          surface={filters}
+        />
         <Details
           picked={picked}
           objects={objects}

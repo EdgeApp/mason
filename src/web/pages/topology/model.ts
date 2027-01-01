@@ -14,7 +14,8 @@ import type {
 import type { EngineDevice } from '../../../shared/api/testDevices.js'
 import { statusOf, type Treatment } from '../../ui/status.js'
 import type { PlatformMarkName } from '../../ui/PlatformMark.js'
-import { osName } from '../admin/nodes/nodeCards.js'
+import { PROVIDERS } from '../admin/cloud/Cloud.js'
+import { nodeAddress, osName } from '../admin/nodes/nodeCards.js'
 import {
   leaseState,
   nodeOf,
@@ -86,6 +87,10 @@ export interface MapObject {
   /** `CPU 42%`, while its machine has a reading. */
   cpu?: string
   state?: MapState
+  /** Where it is reached, without a port, when the page is told. */
+  address?: string
+  /** Whose machines a pool makes: a provider, or `VM host` for a computer of the cluster. */
+  provider?: string
   /** Its platform in words: `macOS`, `Android`. */
   platform?: string
   /** The mark on its corner, for a picture that has none of its own. */
@@ -109,6 +114,8 @@ export const sameObject = (a: MapObject, b: MapObject): boolean =>
     a.state?.icon === b.state?.icon &&
     a.state?.tone === b.state?.tone &&
     a.state?.word === b.state?.word &&
+    a.address === b.address &&
+    a.provider === b.provider &&
     a.platform === b.platform &&
     a.mark === b.mark &&
     a.picture === b.picture &&
@@ -189,6 +196,14 @@ const cpuLine = (
   monitor?.cpuPercent == null
     ? undefined
     : `CPU ${Math.round(monitor.cpuPercent)}%`
+
+/** An address as the map shows it: no scheme, port or path. */
+export function bareAddress(address: string | undefined): string | undefined {
+  if (address == null || address === '') return undefined
+  return /^(?:[a-z+]+:\/\/)?(\[[^\]]*\]|[^:/\s]+)(?::\d+)?\/?$/i.exec(
+    address,
+  )?.[1]
+}
 
 /** Only the fields that have a value, as `exactOptionalPropertyTypes` and `sameObject` want them. */
 function given<T extends object>(fields: {
@@ -282,6 +297,7 @@ function masterObject(master: TopologyMaster): MapObject {
       cpu: cpuLine(master.monitor),
       // The worker inside its process is no object of its own.
       state: worker == null ? undefined : machineState(worker.status),
+      address: bareAddress(master.origin),
       platform: osName(system.os),
       mark: systemMark(system.os),
     }),
@@ -310,6 +326,7 @@ function nodeObject(node: NodeCard): MapObject {
     ...given<MapObject>({
       detail: systemLine(inventory?.os, inventory?.osVersion, inventory?.arch),
       cpu: node.status === 'offline' ? undefined : cpuLine(node.monitor),
+      address: bareAddress(nodeAddress(node)),
       platform: inventory?.os == null ? undefined : osName(inventory.os),
       mark: host ? mark : undefined,
     }),
@@ -396,6 +413,17 @@ function vmObject(vm: TopologyVm, pool: string | undefined): MapObject {
   }
 }
 
+/** Whose machines a pool makes. */
+const providerOf = (
+  pool: Pool,
+  accounts: ReadonlyMap<string, string>,
+): string | undefined => {
+  if (pool.account.startsWith('host:')) return 'VM host'
+  const names: Readonly<Record<string, string>> = PROVIDERS
+  const provider = accounts.get(pool.account)
+  return provider == null ? undefined : (names[provider] ?? provider)
+}
+
 /** Names in order, `phone-2` before `phone-10`. Built once: it sorts every device at each answer. */
 export const nameOrder = new Intl.Collator('en', { numeric: true })
 
@@ -441,7 +469,9 @@ export function mapObjects({
       })
   }
 
-  const knownAccounts = new Set(accounts.map(({ id }) => id))
+  const knownAccounts = new Map(
+    accounts.map(({ id, provider }) => [id, provider]),
+  )
   for (const account of accounts)
     objects.push({
       id: accountId(account.id),
@@ -481,6 +511,7 @@ export function mapObjects({
       id: poolId(pool.name),
       kind: pool.browsers == null ? 'vmPool' : 'browserPool',
       ...poolParent(pool),
+      ...given<MapObject>({ provider: providerOf(pool, knownAccounts) }),
       name: pool.name,
       detail: `${count} of ${pool.maxNodes} machines`,
       picture: pool.browsers == null ? 'vmPool' : 'browserPool',
@@ -581,7 +612,10 @@ export function mapObjects({
       picture: devicePicture(device),
       temporary: rented,
       loose: parent == null,
-      ...given<MapObject>({ detail: device.model }),
+      ...given<MapObject>({
+        detail: device.model,
+        address: bareAddress(device.address?.ipv4),
+      }),
     })
   }
   return objects

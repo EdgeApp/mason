@@ -1,21 +1,19 @@
 // The Devices tab's filter as it shows: how many devices match
-// (`DeviceCount`) and the funnel with its badge (`Funnel`), in the card's
-// header; the filters that are on, each a chip that takes itself off, with
-// "Show all devices" (`FilterChips`, under it); and the sheet the funnel
-// opens (`FilterSheet`), which drafts a filter and shows what each option
-// would give before it applies.
+// (`DeviceCount`), in the card's header; the filters that are on, each a chip
+// that takes itself off, with "Show all devices" (`FilterChips`, under it);
+// and the sheet the funnel (`FilterButton`) opens (`FilterSheet`), which
+// drafts a filter and shows what each option would give before it applies.
 import {
   useId,
   useMemo,
   useRef,
   useState,
   type JSX,
-  type Ref,
   type RefObject,
 } from 'react'
 import type { EngineDevice } from '../../../shared/api/testDevices.js'
-import { Badge, Count } from '../../ui/Badge.js'
-import { Button, buttonClass } from '../../ui/Button.js'
+import { Count } from '../../ui/Badge.js'
+import { Button } from '../../ui/Button.js'
 import { Chip } from '../../ui/Chip.js'
 import { CheckboxInput } from '../../ui/Field.js'
 import { FilterPills } from '../../ui/FilterPills.js'
@@ -82,50 +80,6 @@ export function DeviceCount({
         </Chip>
       )}
     </span>
-  )
-}
-
-/**
- * The button that opens the filter sheet, its badge the number of filters
- * on. The badge stays drawn and keeps its last number while it leaves.
- */
-export function Funnel({
-  active,
-  disabled,
-  onOpen,
-  ref,
-}: {
-  active: number
-  /** Nothing to filter: dimmed and inert, still able to hold focus. */
-  disabled: boolean
-  onOpen: () => void
-  ref?: Ref<HTMLButtonElement>
-}): JSX.Element {
-  const on = active > 0
-  // Hidden until the first filter, whose number it then has without a swap.
-  const last = useRef(1)
-  if (on) last.current = active
-  return (
-    <button
-      ref={ref}
-      type="button"
-      className={buttonClass({
-        variant: on ? 'tinted' : 'secondary',
-        iconOnly: true,
-        className: 'm-iconbadge m-iconbadge--live m-iconbadge--out',
-      })}
-      data-on={on ? '' : undefined}
-      title="Filter devices"
-      aria-label={on ? `Filter devices, ${active} active` : 'Filter devices'}
-      aria-haspopup="dialog"
-      aria-disabled={disabled || undefined}
-      onClick={() => {
-        if (!disabled) onOpen()
-      }}
-    >
-      <Icon name="filter_alt" />
-      <Badge count={last.current} live />
-    </button>
   )
 }
 
