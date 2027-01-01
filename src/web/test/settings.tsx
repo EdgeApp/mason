@@ -99,7 +99,8 @@ export const signingFixture = (
         keyId: 'ABC123',
         certificate: {
           name: 'Apple Distribution: TeamStation Inc',
-          expiresAt: Date.UTC(2027, 0, 1, 12),
+          // Years off, so the page writes its year whenever a test runs.
+          expiresAt: Date.UTC(2099, 0, 1, 12),
         },
       },
       { id: 'OLDTEAM000', name: 'Old Team', keyId: 'OLD999' },
@@ -257,7 +258,8 @@ export const linuxType = (): NodeType =>
       automationMode: false,
     },
     diskThresholdGb: 60,
-    androidLicensesAccepted: { by: 'Ada', at: Date.UTC(2026, 9, 1, 12) },
+    // Long ago, so the page writes its year whenever a test runs.
+    androidLicensesAccepted: { by: 'Ada', at: Date.UTC(2020, 9, 1, 12) },
   })
 
 export const diskLocation = (
