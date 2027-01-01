@@ -9,6 +9,8 @@ import type { NavItem } from '../profile/navigation.js'
 export interface PageMeta {
   title: string
   back?: { label: string; to: string }
+  /** The page fills the window under the top bar and shows no title of its own: the narrow top bar shows it from the start. */
+  fill?: boolean
 }
 
 export interface Shell {

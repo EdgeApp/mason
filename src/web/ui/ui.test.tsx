@@ -15,6 +15,7 @@ import { MemoryRouter } from 'react-router'
 import { Avatar, initial } from './Avatar.js'
 import { Badge, Count } from './Badge.js'
 import { Banner, Banners, bySeverity, type BannerItem } from './Banner.js'
+import { PlatformMark } from './PlatformMark.js'
 import { Button, ButtonLink, buttonClass } from './Button.js'
 import { Card } from './Card.js'
 import { Chip } from './Chip.js'
@@ -48,6 +49,7 @@ import {
   useToast,
 } from './Toast.js'
 import { Toggletip, Tooltip } from './Tooltip.js'
+import { until } from '../test/render.js'
 
 afterEach(cleanup)
 
@@ -494,6 +496,33 @@ describe('Banners', () => {
     screen.getByRole('button', { name: '+1 more notice' })
     rerender(<Banners items={[item('a', 'info'), item('b', 'info')]} />)
     assert.equal(screen.queryByRole('button'), null)
+  })
+
+  it('U9 lays them over a page’s content, each coming, going and collapsed in place', async () => {
+    const { rerender } = render(<Banners items={[]} overlay />)
+    assert.equal(document.querySelector('.m-banners'), null)
+    const open = (): string[] =>
+      [
+        ...document.querySelectorAll(
+          '.m-banners--overlay > .m-grow[data-open] .m-banner__title',
+        ),
+      ].map((node) => node.textContent!)
+    const three = [item('a', 'info'), item('b', 'warning'), item('c', 'info')]
+    rerender(<Banners items={three} overlay />)
+    await until(() => open().length === 2, 'the first two')
+    assert.deepEqual(open(), ['b', 'a'])
+    await act(async () =>
+      screen.getByRole('button', { name: '+1 more notice' }).click(),
+    )
+    await until(() => open().length === 3, 'all three')
+    await act(async () =>
+      screen.getByRole('button', { name: 'Show fewer notices' }).click(),
+    )
+    await until(() => open().length === 2, 'two again')
+    rerender(<Banners items={three.slice(0, 2)} overlay />)
+    await until(() => screen.queryByRole('button') == null, 'none more')
+    rerender(<Banners items={[]} overlay />)
+    await until(() => document.querySelector('.m-banner') == null, 'all gone')
   })
 })
 
@@ -2390,5 +2419,18 @@ describe('Resize', () => {
     const before = resizeObservers.size
     unmount()
     assert.equal(resizeObservers.size, before - 1)
+  })
+})
+
+describe('PlatformMark', () => {
+  it('U9 draws each platform’s mark, silent to assistive tech', () => {
+    for (const name of ['apple', 'linux', 'windows', 'android'] as const) {
+      const { container, unmount } = render(<PlatformMark name={name} />)
+      const mark = container.querySelector('.m-mark')!
+      assert.equal(mark.getAttribute('aria-hidden'), 'true')
+      if (name === 'android') assert.equal(mark.textContent, glyph('android'))
+      else assert(mark.querySelector('path')!.getAttribute('d')!.length > 50)
+      unmount()
+    }
   })
 })
