@@ -88,12 +88,17 @@ func TestRouter_ForwardLeaseNeedsADialablePeer(t *testing.T) {
 	setupHome(t)
 	owner := startHub(t, "hub-a", simDevice("SIM-A"))
 	entry := startHub(t, "hub-b", testDevices("b"), withPeers(owner.addr))
-	other := startHub(t, "hub-c", simDevice("SIM-C"), withPeers(entry.addr))
+	// The entry may learn of this hub from hub-a and dial it too. Of two
+	// links the one dialed by the lower name stays: this hub's.
+	other := startHub(t, "hub-aa", simDevice("SIM-C"), withPeers(entry.addr))
 	l := waitDialable(t, entry, "hub-a")
-	c := waitDialable(t, entry, "hub-c")
-	if !l.outbound || c.outbound {
-		t.Fatalf("hub-a dialed here: %v, hub-c: %v", l.outbound, c.outbound)
+	if !l.outbound {
+		t.Fatal("hub-a was not dialed here")
 	}
+	waitFor(t, "the link hub-aa dialed", func() bool {
+		c := waitLinked(t, entry, "hub-aa")
+		return !c.outbound && c.dialable.Load()
+	})
 	ctx := context.Background()
 	try := func(req daemon.LeaseRequest) (string, error) {
 		t.Helper()
@@ -128,11 +133,11 @@ func TestRouter_ForwardLeaseNeedsADialablePeer(t *testing.T) {
 	if n := owner.count("POST /v1/leases"); n != 2 {
 		t.Fatalf("hub-a was asked for %d leases, want the first 2", n)
 	}
-	if d, err := try(byPlatform); d != "SIM-C@hub-c" {
+	if d, err := try(byPlatform); d != "SIM-C@hub-aa" {
 		t.Fatalf("a selector with one hub that cannot be dialed: %q %v", d, err)
 	}
 	other.stop()
-	waitDown(t, entry, "hub-c")
+	waitDown(t, entry, "hub-aa")
 	for what, sel := range map[string]daemon.LeaseSelector{"a selector with nothing else": {Platform: "ios"}, "a selector nothing matches": {Platform: "tvos"}} {
 		_, err := try(daemon.LeaseRequest{Select: &sel})
 		if de := wantCode(t, err, daemon.CodeDeviceNotFound); !strings.Contains(de.Message, "matches the selector {platform="+sel.Platform+"}") ||
