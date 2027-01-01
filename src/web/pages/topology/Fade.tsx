@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type AnimationEvent,
+  type CSSProperties,
   type JSX,
   type ReactNode,
 } from 'react'
@@ -55,9 +56,11 @@ export function Fade({
 export function Swap({
   value,
   className,
+  style,
 }: {
   value: string | undefined
   className?: string
+  style?: CSSProperties
 }): JSX.Element | null {
   const [was, setWas] = useState<{
     now: string | undefined
@@ -79,7 +82,7 @@ export function Swap({
   }, [old, value])
   if (value == null && old == null) return null
   return (
-    <span className={cx('m-topology__swap', className)}>
+    <span className={cx('m-topology__swap', className)} style={style}>
       {value != null && (
         <span key={value} className={changed ? 'm-arrive' : undefined}>
           {value}

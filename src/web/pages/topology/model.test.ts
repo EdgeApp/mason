@@ -14,6 +14,7 @@ import {
 } from '../../test/topology.js'
 import { nodeReading, workerNode } from '../../test/nodes.js'
 import {
+  bareAddress,
   browserHolders,
   childrenOf,
   machineState,
@@ -378,5 +379,17 @@ describe('The map’s objects', () => {
       objectLabel(first.find(({ id }) => id === 'pool:example-build')!, 2),
       'VM pool example-build, 2 under it',
     )
+  })
+
+  it('U11 says an address bare: no scheme, port or path', () => {
+    for (const [said, bare] of [
+      ['192.0.2.7:4000', '192.0.2.7'],
+      ['https://example-master.test:8443/', 'example-master.test'],
+      ['http://[2001:db8::1]:80', '[2001:db8::1]'],
+      ['example-node', 'example-node'],
+      ['', undefined],
+      [undefined, undefined],
+    ] as const)
+      assert.equal(bareAddress(said), bare, String(said))
   })
 })

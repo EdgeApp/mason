@@ -25,8 +25,12 @@ import {
   ZOOM_STEP,
   type Scrolling,
 } from './gestures.js'
+import type { Labels } from './filter.js'
 import {
   layOut,
+  LINE,
+  linesHeight,
+  linesUnder,
   pictureSize,
   sizeOf,
   type Direction,
@@ -59,7 +63,39 @@ interface ObjectProps {
   /** How many objects are under it. */
   under: number
   selected: boolean
+  faint: boolean
+  labels: Labels
   leaving: boolean
+}
+
+/** What is said under an object's name; a line goes to its new place as another comes or goes over it. */
+function Lines({
+  object,
+  labels,
+}: {
+  object: MapObject
+  labels: Labels
+}): JSX.Element {
+  let over = 0
+  return (
+    <span
+      className="m-topology__said"
+      style={{ height: linesHeight(object, labels) }}
+    >
+      {linesUnder(object, labels).map(({ key, text }) => {
+        const top = over
+        if (text != null) over += LINE
+        return (
+          <Swap
+            key={key}
+            className="m-topology__line"
+            value={text}
+            style={{ transform: `translateY(${top}px)` }}
+          />
+        )
+      })}
+    </span>
+  )
 }
 
 /** One object: its picture with its state's badge, its name and what is said under it. */
@@ -69,6 +105,8 @@ const ObjectButton = memo(
     object,
     under,
     selected,
+    faint,
+    labels,
     leaving,
   }: ObjectProps): JSX.Element {
     const { id, kind, name, state } = object
@@ -85,12 +123,13 @@ const ObjectButton = memo(
         ref={element}
         type="button"
         className="m-topology__object"
-        style={{ width: sizeOf(object).w }}
+        style={{ width: sizeOf(object, labels).w }}
         data-object={id}
         data-kind={kind}
         data-big={big ? '' : undefined}
         data-temporary={object.temporary ? '' : undefined}
         data-state={state?.group}
+        data-faint={faint ? '' : undefined}
         aria-label={objectLabel(object, under)}
         aria-pressed={selected}
         title={name}
@@ -121,8 +160,7 @@ const ObjectButton = memo(
         <span ref={label} className="m-topology__name">
           <Swap value={name} />
         </span>
-        <Swap className="m-topology__line" value={object.detail} />
-        <Swap className="m-topology__line" value={object.cpu} />
+        <Lines object={object} labels={labels} />
       </button>
     )
   },
@@ -130,6 +168,8 @@ const ObjectButton = memo(
     a.stage === b.stage &&
     a.under === b.under &&
     a.selected === b.selected &&
+    a.faint === b.faint &&
+    a.labels === b.labels &&
     a.leaving === b.leaving &&
     sameObject(a.object, b.object),
 )
@@ -142,8 +182,14 @@ const FoldButton = memo(function FoldButton({
   name,
   under,
   folded,
+  faint,
   leaving,
-}: Fold & { stage: Stage; name: string; leaving: boolean }): JSX.Element {
+}: Fold & {
+  stage: Stage
+  name: string
+  faint: boolean
+  leaving: boolean
+}): JSX.Element {
   const element = useHeld<HTMLButtonElement>(stage, id)
   return (
     <button
@@ -151,6 +197,7 @@ const FoldButton = memo(function FoldButton({
       type="button"
       className="m-topology__fold"
       data-fold={object}
+      data-faint={faint ? '' : undefined}
       aria-expanded={!folded}
       aria-label={
         folded
@@ -176,7 +223,11 @@ const TrayBox = memo(function TrayBox({
   id,
   title,
   temporary,
-}: Pick<Tray, 'id' | 'title' | 'temporary'> & { stage: Stage }): JSX.Element {
+  faint,
+}: Pick<Tray, 'id' | 'title' | 'temporary'> & {
+  stage: Stage
+  faint: boolean
+}): JSX.Element {
   const element = useHeld<HTMLDivElement>(stage, id)
   return (
     <div
@@ -184,6 +235,7 @@ const TrayBox = memo(function TrayBox({
       className="m-topology__tray"
       data-tray={id}
       data-temporary={temporary ? '' : undefined}
+      data-faint={faint ? '' : undefined}
       aria-hidden="true"
     >
       <Swap className="m-topology__title" value={title} />
@@ -196,9 +248,11 @@ const LinePath = memo(function LinePath({
   id,
   dashed,
   lit,
+  faint,
 }: Pick<Line, 'id' | 'dashed'> & {
   stage: Stage
   lit: boolean
+  faint: boolean
 }): JSX.Element {
   const element = useHeld<SVGPathElement>(stage, id)
   return (
@@ -207,6 +261,7 @@ const LinePath = memo(function LinePath({
       data-line={id}
       data-dashed={dashed ? '' : undefined}
       data-lit={lit ? '' : undefined}
+      data-faint={faint ? '' : undefined}
     />
   )
 })
@@ -253,6 +308,13 @@ export interface CanvasProps {
   stage: Stage
   objects: readonly MapObject[]
   direction: Direction
+  labels: Labels
+  /** The objects drawn faint. */
+  faint: ReadonlySet<string>
+  /** What the viewer asked to see: another brings all it draws into view. */
+  view: object
+  /** Whether filters are on. */
+  filtered: boolean
   folded: ReadonlySet<string>
   onFold: (id: string) => void
   selected: string | undefined
@@ -264,6 +326,10 @@ export const Canvas = memo(function Canvas({
   stage,
   objects,
   direction,
+  labels,
+  faint,
+  view,
+  filtered,
   folded,
   onFold,
   selected,
@@ -275,8 +341,8 @@ export const Canvas = memo(function Canvas({
   const dots = useRef<HTMLDivElement>(null)
   const keysId = useId()
   const layout = useMemo(
-    () => layOut(objects, folded, direction),
-    [objects, folded, direction],
+    () => layOut(objects, folded, direction, labels),
+    [objects, folded, direction, labels],
   )
   const entries = useMemo(() => entriesOf(layout), [layout])
   const lit = useMemo(() => pathTo(selected, objects), [selected, objects])
@@ -319,6 +385,16 @@ export const Canvas = memo(function Canvas({
     if (first) stage.fit({ instant: true })
     else if (turned) stage.fit()
   }, [stage, layout])
+
+  // After the layout is shown: filters bring all they leave into view, and
+  // another view without any keeps a map that showed whole so.
+  const was = useRef({ view, filtered })
+  useLayoutEffect(() => {
+    const before = was.current
+    was.current = { view, filtered }
+    if (before.view !== view)
+      stage.refill({ whole: !filtered && !before.filtered })
+  }, [stage, view, filtered])
 
   const wheel = useRef(scrolling)
   wheel.current = scrolling
@@ -417,6 +493,7 @@ export const Canvas = memo(function Canvas({
               id={item.id}
               dashed={item.dashed}
               lit={item.leads.some((id) => lit.has(id))}
+              faint={item.leads.every((id) => faint.has(id))}
             />
           ))}
         </svg>
@@ -427,6 +504,7 @@ export const Canvas = memo(function Canvas({
             id={item.id}
             title={item.title}
             temporary={item.temporary}
+            faint={item.leaves.every((id) => faint.has(id))}
           />
         ))}
         {drawn.map(({ key, item }) =>
@@ -437,6 +515,8 @@ export const Canvas = memo(function Canvas({
               object={item.object}
               under={item.under}
               selected={selected === item.object.id}
+              faint={faint.has(item.object.id)}
+              labels={labels}
               leaving={!shown.has(item.key)}
             />
           ) : (
@@ -445,6 +525,7 @@ export const Canvas = memo(function Canvas({
               stage={stage}
               {...item.fold}
               name={item.name}
+              faint={faint.has(item.fold.object)}
               leaving={!shown.has(item.key)}
             />
           ),
