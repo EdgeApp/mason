@@ -863,7 +863,10 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
 .m-tabs, .m-sections__index { -webkit-mask-image: linear-gradient(90deg, #000 92%, transparent); mask-image: linear-gradient(90deg, #000 92%, transparent); }
 
 /* Banners stack: up to two, then a disclosure for the rest. Info banners have a compact form. */
-.m-banners { display: flex; flex-direction: column; gap: var(--m-space-3); }
+/* The space under each banner is in its `Reveal`, so that a closed one leaves
+   none; the last one's is taken back from what follows. */
+.m-banners { display: flex; flex-direction: column; margin-bottom: calc(-1 * var(--m-space-3)); }
+:is(.m-banners, .m-banners__list) > .m-grow > .m-grow__clip > .m-grow__pad { display: flex; flex-direction: column; padding-bottom: var(--m-space-3); }
 .m-banner--compact { padding: var(--m-space-2) var(--m-space-4); align-items: center; font-size: 0.8125rem; }
 .m-banner--compact > .m-icon { font-size: 1.125rem; margin: 0; }
 .m-banners__more { align-self: flex-start; }
@@ -1052,6 +1055,7 @@ a.m-list__row:hover, button.m-list__row:hover { background: var(--m-surface-hove
   /* A group of controls that left may be larger than its box is now. */
   .m-resize--group:has(> [data-ghost]) { overflow: visible; }
   .m-grow[data-open] > .m-grow__clip > .m-grow__pad, .m-resize > * { animation: m-fade-in 200ms ease-out; }
+  .m-grow[data-still] > .m-grow__clip > .m-grow__pad { animation: none; }
   .m-arrive { animation: m-fade-in 200ms ease-out; }
   /* As above: in a ghost, a row's own fade-in stays finished. */
   .m-resize > [data-ghost] .m-grow[data-open] > .m-grow__clip > .m-grow__pad { animation: none; }
