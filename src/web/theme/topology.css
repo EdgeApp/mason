@@ -1,0 +1,94 @@
+/* The Topology page (src/web/pages/topology): a map that fills the window.
+   Its objects are measured in pixels of the map's own, which the camera
+   scales; src/web/pages/topology/layout.ts places them by the same sizes.
+   What moves is moved from stage.ts; here are only fades and the two steps
+   the map takes as it is drawn from further away. */
+
+.m-topology { position: absolute; inset: 0; overflow: hidden; }
+.m-topology__map { position: absolute; inset: 0; animation: m-fade-in var(--m-dur-fast) var(--m-ease-stiff); }
+.m-topology__canvas { position: absolute; inset: 0; overflow: hidden; touch-action: none; cursor: grab; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.m-topology__canvas:focus-visible { outline: 2px solid var(--m-focus-ring); outline-offset: -2px; }
+.m-topology__canvas[data-dragging] { cursor: grabbing; }
+.m-topology__canvas[data-dragging] * { pointer-events: none; }
+/* Larger than the window by the most the camera shrinks it, and a dot more. */
+.m-topology__dots { position: absolute; left: 0; top: 0; width: calc(142% + 48px); height: calc(142% + 48px); transform-origin: 0 0; background-image: radial-gradient(circle at 12px 12px, var(--m-border) 1px, transparent 1.2px); background-size: 24px 24px; pointer-events: none; }
+.m-topology__world { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-origin: 0 0; }
+
+.m-topology__lines { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.m-topology__lines path { fill: none; stroke: var(--m-border-control); stroke-width: 1.5; stroke-dasharray: 5 0; vector-effect: non-scaling-stroke; transition: stroke var(--m-dur-fast) var(--m-ease-stiff), stroke-dasharray var(--m-dur-fast) var(--m-ease-stiff), stroke-width var(--m-dur-fast) var(--m-ease-stiff); }
+/* A whole line is dashes with no gap, so that the gaps open and close. */
+.m-topology__lines path[data-dashed] { stroke-dasharray: 5 5; }
+.m-topology__lines path[data-lit] { stroke: var(--m-focus-ring); stroke-width: 2.5; }
+
+.m-topology__tray { position: absolute; left: 0; top: 0; border-radius: var(--m-radius-xl); background: var(--m-surface); box-shadow: var(--m-halo); }
+.m-topology__tray[data-temporary] { background: color-mix(in srgb, var(--m-surface) 60%, transparent); outline: 1.5px dashed var(--m-running-solid); outline-offset: -1.5px; box-shadow: none; }
+.m-topology__title { position: absolute; left: 14px; top: 9px; font-size: 12px; line-height: 16px; font-weight: 600; color: var(--m-text-secondary); white-space: nowrap; }
+
+.m-topology__object { position: absolute; left: 0; top: 0; display: block; margin: 0; padding: 0; border: 0; background: none; color: var(--m-text); font-family: inherit; text-align: center; cursor: pointer; }
+.m-topology__object:focus-visible { outline: none; }
+.m-topology__plate { position: relative; display: grid; place-items: center; margin: 0 auto; border-radius: 28%; color: var(--m-text-secondary); transition: background var(--m-dur-fast) var(--m-ease-stiff), box-shadow var(--m-dur-fast) var(--m-ease-stiff), color var(--m-dur-fast) var(--m-ease-stiff); }
+.m-topology__object[data-big] .m-topology__plate { background: var(--m-surface); box-shadow: var(--m-halo), inset 0 0 0 1px var(--m-border); }
+.m-topology__object:hover .m-topology__plate { background: var(--m-surface-hover); }
+.m-topology__object:focus-visible .m-topology__plate { box-shadow: 0 0 0 3px var(--m-focus-ring); }
+.m-topology__object[aria-pressed='true'] .m-topology__plate { background: var(--m-accent-soft); color: var(--m-accent-soft-text); box-shadow: 0 0 0 2px var(--m-focus-ring), 0 0 0 9px var(--m-accent-soft); }
+.m-topology__object[aria-pressed='true']:focus-visible .m-topology__plate { box-shadow: 0 0 0 3px var(--m-focus-ring), 0 0 0 9px var(--m-accent-soft); }
+
+.m-topology__picture { position: relative; display: block; transition: opacity var(--m-dur-fast) var(--m-ease-stiff); }
+.m-topology__object[data-state='offline'] .m-topology__picture { opacity: 0.45; }
+.m-topology__picture > svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.m-topology__fill, .m-topology__stroke { stroke: currentColor; stroke-width: 2.4; stroke-linejoin: round; stroke-linecap: round; }
+.m-topology__fill { fill: var(--m-accent-soft); }
+.m-topology__stroke { fill: none; }
+.m-topology__pictured { position: absolute; display: block; line-height: 1; color: var(--m-text); }
+.m-mark { display: block; width: 1em; height: 1em; font-size: inherit; fill: currentColor; }
+.m-topology__logo { display: block; border-radius: 24%; -webkit-user-drag: none; }
+.m-topology__system { position: absolute; left: -7%; bottom: -7%; width: 36%; height: 36%; display: grid; place-items: center; border-radius: 34%; background: var(--m-surface-overlay); box-shadow: 0 0 0 1px var(--m-border); color: var(--m-text); font-size: 14px; transition: opacity var(--m-dur-fast) var(--m-ease-stiff); }
+
+.m-topology__badge { position: absolute; right: -5px; bottom: -4px; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--m-surface); box-shadow: 0 0 0 1.5px var(--m-surface); font-size: 18px; line-height: 1; transition: color var(--m-dur-fast) var(--m-ease-stiff), transform var(--m-dur-fast) var(--m-ease-stiff), opacity var(--m-dur-fast) var(--m-ease-stiff); }
+:is(.m-topology__system, .m-topology__badge)[data-off] { opacity: 0; }
+@starting-style { .m-topology__system, .m-topology__badge { opacity: 0; } }
+.m-topology__name { display: block; margin-top: 7px; font-size: 13px; line-height: 17px; font-weight: 500; transform-origin: 50% 0; transition: color var(--m-dur-fast) var(--m-ease-stiff), opacity var(--m-dur-fast) var(--m-ease-stiff); }
+.m-topology__object[data-big] .m-topology__name { font-size: 15px; line-height: 19px; font-weight: 600; }
+.m-topology__object[aria-pressed='true'] .m-topology__name { color: var(--m-text-link); }
+.m-topology__line { font-size: 12px; line-height: 16px; color: var(--m-text-secondary); font-variant-numeric: tabular-nums; }
+.m-topology__line, .m-topology__title { transition: opacity var(--m-dur-fast) var(--m-ease-stiff); }
+
+/* A value and the one before it lie over each other while they cross-fade. */
+.m-topology__swap { display: grid; }
+.m-topology__swap.m-topology__title { position: absolute; }
+.m-topology__swap > * { grid-area: 1 / 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:is(.m-topology__drawn, .m-topology__system > .m-topology__swap) > * { overflow: visible; }
+.m-topology__ghost { animation: m-fade-out var(--m-dur-instant) var(--m-ease-exit) forwards; }
+.m-topology__fade { animation: m-fade-in var(--m-dur-fast) var(--m-ease-stiff); }
+.m-topology__fade[data-leaving] { animation: m-fade-out var(--m-dur-instant) var(--m-ease-exit) forwards; }
+
+/* The fold button: 24 px in the map, its face as wide as what it says. */
+.m-topology__fold { position: absolute; left: 0; top: 0; width: 24px; height: 24px; display: grid; place-items: center; margin: 0; padding: 0; border: 0; background: none; font-family: inherit; line-height: 1; cursor: pointer; }
+.m-topology__fold::before { content: ''; position: absolute; inset: -4px; }
+.m-topology__fold > .m-badge { --h: 24px; font-size: 12px; padding: 0 7px; transition: background var(--m-dur-fast) var(--m-ease-stiff); }
+.m-topology__fold:hover > .m-badge { background: var(--m-accent-hover); }
+.m-topology__fold:focus-visible { outline: none; }
+.m-topology__fold:focus-visible > .m-badge { outline: 2px solid var(--m-focus-ring); outline-offset: 2px; }
+.m-topology__fold .m-arrive { display: grid; place-items: center; min-width: 10px; min-height: 1em; }
+.m-topology__bar { width: 10px; height: 2px; border-radius: 1px; background: currentColor; }
+@media (pointer: coarse) { .m-topology__fold::before { inset: -10px; } }
+
+/* Far out, the small names and the trays' titles go; further, the small
+   pictures, as each badge takes its picture's place. */
+.m-topology__canvas[data-far] :is(.m-topology__object:not([data-big]) .m-topology__name, .m-topology__line, .m-topology__title) { opacity: 0; }
+.m-topology__canvas[data-farther] .m-topology__object:not([data-big]) .m-topology__picture { opacity: 0; }
+.m-topology__canvas[data-farther] .m-topology__object:not([data-big]) .m-topology__badge { transform: translate(-16px, -15px) scale(2); }
+
+/* Over the map. */
+.m-topology__tools { position: absolute; left: var(--m-space-5); bottom: var(--m-space-5); z-index: 1; display: flex; flex-direction: column; overflow: hidden; border-radius: calc(var(--m-target-min) / 2); background: var(--m-surface-overlay); box-shadow: var(--m-shadow-2), inset 0 0 0 1px var(--m-edge); }
+.m-topology__tools > .m-btn { width: var(--m-target-min); height: var(--m-target-min); }
+.m-topology__tools > .m-btn:focus-visible { outline-offset: -4px; }
+.m-topology__middle { position: absolute; inset: 0; display: grid; place-items: center; padding: var(--m-space-5); overflow: auto; }
+.m-topology__loading { display: flex; flex-direction: column; align-items: center; gap: var(--m-space-10); max-width: 100%; }
+.m-topology__row { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--m-space-8); }
+.m-topology__shape { display: flex; flex-direction: column; align-items: center; gap: var(--m-space-3); }
+.m-topology__empty { position: absolute; inset: auto 0 0; display: grid; place-items: center; pointer-events: none; }
+.m-topology__empty > div { padding-bottom: 12dvh; pointer-events: auto; }
+@media (max-width: 46.49em), (max-height: 31.24em) and (max-width: 79.99em) {
+  .m-topology__tools { left: var(--m-space-4); bottom: var(--m-space-4); }
+}

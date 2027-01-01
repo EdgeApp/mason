@@ -28,6 +28,7 @@ describe('The app’s routes', () => {
         '/projects/:slug/secrets',
         '/projects/:slug/apps/:appId',
         '/projects/:slug/apps/:appId/build-numbers',
+        '/topology',
         '/nodes',
         '/cloud',
         '/settings',

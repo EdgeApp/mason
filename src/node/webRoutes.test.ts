@@ -7,6 +7,7 @@ import path from 'node:path'
 import express from 'express'
 import { after, before, describe, it } from 'mocha'
 import { hostApp } from '../host/web.js'
+import type { Role } from '../shared/permissions.js'
 import {
   contentSecurityPolicy,
   masterContentSecurityPolicy,
@@ -270,7 +271,7 @@ describe('The React app on a node', () => {
   })
 
   it('M11 answers every page from one table: sign-in when signed out, 403 or 404 by permission, the node’s check, and 404 elsewhere', async () => {
-    let role: 'admin' | 'developer' | 'tester' | undefined
+    let role: Role | undefined
     const asked: string[] = []
     const node = (kind: 'master' | 'host'): PageNode => ({
       node: kind,
@@ -331,6 +332,12 @@ describe('The React app on a node', () => {
       (await get(onHost, '/elsewhere')).location,
       '/sign-in?return=%2Felsewhere',
     )
+    // The map is the master's, for whoever may read its nodes.
+    role = 'manager'
+    assert.equal((await get(onMaster, '/topology')).status, 200)
+    assert.equal((await get(onHost, '/topology')).status, 404)
+    role = 'developer'
+    assert.equal((await get(onMaster, '/topology')).status, 403)
     // A role without a page's permission: 403, or 404 where the page is hidden from it.
     role = 'tester'
     assert.equal((await get(onMaster, '/artifacts')).status, 403)
