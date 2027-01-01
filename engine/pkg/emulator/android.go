@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/execbound"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
@@ -87,7 +88,7 @@ func ListAVDs() ([]AVDInfo, error) {
 
 	// Run emulator -list-avds
 	cmd := execCommand(emulatorPath, "-list-avds")
-	output, err := cmd.Output()
+	output, err := execbound.Listing(cmd) // maestro-d: bounded
 	if err != nil {
 		return nil, fmt.Errorf("failed to list AVDs: %w", err)
 	}

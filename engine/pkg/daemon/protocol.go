@@ -567,6 +567,9 @@ type DeviceInfo struct {
 	// nor attached for a lease (an attachment no lease owns is detached by
 	// the next grant).
 	Available bool `json:"available,omitempty"`
+	// Stale, in a mesh-wide listing, marks an entry of the last good listing
+	// of a hub that did not answer this one (DevicesResult.Stale).
+	Stale bool `json:"stale,omitempty"`
 	// MaxSec, on a hub, is the longest lease window the device takes.
 	MaxSec int `json:"maxSec,omitempty"`
 	// Machine and Addresses, on a hub, name the machine the device is
@@ -944,6 +947,9 @@ type DevicesResult struct {
 	Devices []DeviceInfo `json:"devices"`
 	// Unreachable, on a hub, names the peers whose devices are missing.
 	Unreachable []UnreachablePeer `json:"unreachable,omitempty"`
+	// Stale, on a hub, names the linked peers that did not answer and whose
+	// devices are listed from their last good listing.
+	Stale []StalePeer `json:"stale,omitempty"`
 }
 
 // DataResult wraps an arbitrary JSON payload (state, info, hierarchy).

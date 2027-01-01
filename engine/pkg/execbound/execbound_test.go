@@ -63,3 +63,24 @@ func TestRunSucceedsWhenAChildOutlivesTheCommand(t *testing.T) {
 		t.Errorf("took %v; it waited for the child", d)
 	}
 }
+
+func TestListing(t *testing.T) {
+	prev, prevDelay := ListingTimeout, listingWaitDelay
+	t.Cleanup(func() { ListingTimeout, listingWaitDelay = prev, prevDelay })
+	// What a command left unread when it exited may be the rest of its list.
+	listingWaitDelay = 50 * time.Millisecond
+	if out, err := Listing(exec.Command("sh", "-c", "echo one; sleep 1 & exit 0")); !errors.Is(err, exec.ErrWaitDelay) {
+		t.Errorf("an output cut off: %q, %v", out, err)
+	}
+	if out, err := Listing(exec.Command("printf", "%s", "ok")); err != nil || string(out) != "ok" {
+		t.Errorf("Listing = %q, %v", out, err)
+	}
+	ListingTimeout = 50 * time.Millisecond
+	start := time.Now()
+	if _, err := Listing(exec.Command("sleep", "5")); !errors.Is(err, ErrTimeout) {
+		t.Errorf("a tool that hangs: %v", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("took %v", d)
+	}
+}

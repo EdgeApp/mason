@@ -33,7 +33,8 @@ func TestMesh_ReservationsByIDAndSelector(t *testing.T) {
 	a, b := twoHubs(t)
 	c := b.client()
 	ctx := context.Background()
-	start := time.Now().Add(2 * time.Second)
+	// Far enough ahead that none of them starts during the checks below.
+	start := time.Now().Add(time.Hour)
 	// By id, through the entry hub, on the other hub's device.
 	res, err := c.Reserve(ctx, daemon.ReservationRequest{Device: "a1@hub-a", StartAt: rfc(start), TTLSec: 60, Holder: "alice"})
 	if err != nil {
@@ -105,8 +106,14 @@ func TestMesh_ReservationsByIDAndSelector(t *testing.T) {
 	if s1 != http.StatusOK || s2 != http.StatusOK || string(d1) != string(d2) {
 		t.Fatalf("retry: %d %s / %d %s", s1, d1, s2, d2)
 	}
-	// After the start the reservation is a lease the entry hub routes.
-	time.Sleep(time.Until(start) + 1500*time.Millisecond)
+	// After its start a reservation is a lease the entry hub routes.
+	soon := time.Now().Add(2 * time.Second)
+	res, err = c.Reserve(ctx, daemon.ReservationRequest{Device: "a1@hub-a", StartAt: rfc(soon), TTLSec: 60, Holder: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l = res.Lease
+	time.Sleep(time.Until(soon) + 1500*time.Millisecond)
 	got1, err := c.Lease(ctx, l.ID)
 	if err != nil || got1.Lease.State != daemon.LeaseActive {
 		t.Fatalf("after the start: %+v %v", got1, err)

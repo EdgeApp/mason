@@ -283,7 +283,11 @@ function splitId(
   return typeof hub === 'string' && hub !== '' ? { local: id, hub } : undefined
 }
 
-/** An engine listing's items and the hubs it could not reach. */
+/**
+ * An engine listing's items and the hubs that did not answer it. A hub the
+ * engine lists from its last good answer (`stale`) did not answer either:
+ * it is unreachable here, and none of its stale items is listed.
+ */
 type Listing = { items: Array<Record<string, unknown>>; unreachable: string[] }
 
 /** A listing's body, if it is the engine's envelope with its array. */
@@ -296,17 +300,18 @@ function listing(
   const body = JSON.parse(answer.body) as Record<string, unknown>
   const items = body[field]
   if (!Array.isArray(items)) throw new Error(`the answer has no ${field}`)
-  const unreachable = Array.isArray(body.unreachable)
-    ? body.unreachable
-        .map((peer) => (peer as { hub?: unknown } | null)?.hub)
-        .filter((hub): hub is string => typeof hub === 'string')
-    : []
+  const hubs = (peers: unknown): string[] =>
+    Array.isArray(peers)
+      ? peers
+          .map((peer) => (peer as { hub?: unknown } | null)?.hub)
+          .filter((hub): hub is string => typeof hub === 'string')
+      : []
   return {
     items: items.filter(
       (item): item is Record<string, unknown> =>
-        item != null && typeof item === 'object',
+        item != null && typeof item === 'object' && item.stale !== true,
     ),
-    unreachable,
+    unreachable: [...hubs(body.unreachable), ...hubs(body.stale)],
   }
 }
 

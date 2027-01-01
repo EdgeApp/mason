@@ -19,6 +19,7 @@ func withAndroidDevices(t *testing.T, devs []device.DeviceWithProps, err error) 
 	t.Helper()
 	prev := listAndroidDevices
 	t.Cleanup(func() { listAndroidDevices = prev })
+	forgetDiscovery(t)
 	calls := 0
 	listAndroidDevices = func() ([]device.DeviceWithProps, error) { calls++; return devs, err }
 	return &calls
@@ -44,7 +45,8 @@ func entriesByID(entries []DeviceEntry) map[string]DeviceEntry {
 
 func TestAndroidEntriesCarryProps(t *testing.T) {
 	withAndroidDevices(t, androidFixture(), nil)
-	m := entriesByID(androidEntries())
+	entries, _ := androidEntries()
+	m := entriesByID(entries)
 	if p := m["FAKEPIXEL0001"]; p.Name != "Lab Pixel" || p.Model != "Pixel 8" || p.OSVersion != "16" || !p.Ready || p.Kind != "device" || p.Platform != "android" {
 		t.Errorf("phone %+v", p)
 	}
@@ -56,10 +58,11 @@ func TestAndroidEntriesCarryProps(t *testing.T) {
 	}
 }
 
+// With no earlier answer to stand in, a failing adb lists nothing.
 func TestAndroidEntriesListingFails(t *testing.T) {
 	withAndroidDevices(t, nil, errors.New("adb not found"))
-	if got := androidEntries(); got != nil {
-		t.Errorf("entries %+v", got)
+	if got, confirmed := androidEntries(); got != nil || confirmed {
+		t.Errorf("entries %+v, confirmed %v", got, confirmed)
 	}
 }
 
@@ -186,6 +189,7 @@ func TestCollectDevicesListsAndroidBesideIOS(t *testing.T) {
 // A panic in the Android listing loses only the Android entries.
 func TestCollectDevicesRecoversAnAndroidPanic(t *testing.T) {
 	prev := listAndroidDevices
+	forgetDiscovery(t)
 	t.Cleanup(func() { listAndroidDevices = prev })
 	listAndroidDevices = func() ([]device.DeviceWithProps, error) { panic("boom") }
 	for _, e := range collectDevices("android", false) {
@@ -209,6 +213,7 @@ esac
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	withAVDs(t, nil, nil)
+	forgetDiscovery(t)
 	r := daemon.NewRegistry("lookup-test", daemonListDevices)
 	if got := r.List("android"); len(got) != 1 || got[0].Model != "Pixel 8" {
 		t.Fatalf("List = %+v", got)

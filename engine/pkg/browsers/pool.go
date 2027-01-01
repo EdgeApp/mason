@@ -3,17 +3,22 @@
 // can do. The pool keeps the last probe (the cdp driver's Probe) in
 // <home>/browser-probe.json and probes again only at the hub's start, on a
 // Re-check, and when a lease sees another browser version or GPU driver
-// than the probe did. It never probes on a timer.
+// than the probe did. It never probes on a timer. A probe that timed out
+// (cdp's Inconclusive) replaces no probe that found a browser: a loaded host
+// keeps the sets it offered.
 package browsers
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/driver/browser/cdp"
@@ -40,6 +45,22 @@ const (
 	TriggerStart       = "start"
 	TriggerRecheck     = "recheck"
 	TriggerFingerprint = "fingerprint"
+)
+
+// inconclusiveBackoff is how long a fingerprint whose probe was
+// inconclusive starts no other: the host is loaded, and each lease's
+// browser reports the same fingerprint again.
+const inconclusiveBackoff = 5 * time.Minute
+
+// believeTimeouts inconclusive probes of the start and Re-check in a row,
+// over believeTimeoutsAfter at least, are believed: a loaded host answers one
+// in that time, and a browser that hangs, as after a driver update, never
+// does. A run ends with a conclusive probe, with a lease's GPU browser that
+// reports in, which does not hang, and after timeoutsApart without another.
+const (
+	believeTimeouts      = 3
+	believeTimeoutsAfter = time.Hour
+	timeoutsApart        = 24 * time.Hour
 )
 
 // Set is a capability set: its name, the prefix of its devices' ids, and
@@ -104,6 +125,22 @@ type Options struct {
 	Changed func()
 	// Logf is the engine log (logger.Info when nil).
 	Logf func(format string, args ...any)
+	// Now is the clock (time.Now when nil).
+	Now func() time.Time
+}
+
+// observed is what a lease's browser reported: its fingerprint and that
+// one's version, or for a GPU-off browser its version alone. The zero value
+// is a probe no browser asked for.
+type observed struct {
+	fingerprint, version string
+}
+
+// inconclusive is the last inconclusive probe a browser's report started,
+// and when it ended.
+type inconclusive struct {
+	observed
+	at time.Time
 }
 
 // Pool is a hub's browser pool. Every probe belongs to the pool's
@@ -125,6 +162,15 @@ type Pool struct {
 	// lastGPU is the last ok probe that found the GPU: a held browser of
 	// a GPU set keeps its backend after a later probe did not find it.
 	lastGPU *cdp.ProbeResult
+	// inconclusive holds off another probe for the same report; a
+	// conclusive probe clears it.
+	inconclusive inconclusive
+	// timeouts is the run of inconclusive probes that believeTimeouts
+	// counts.
+	timeouts struct {
+		n           int
+		since, last time.Time
+	}
 	running bool
 	closed  bool
 	held    func(id string) bool // Bind's; nil until then
@@ -137,6 +183,9 @@ func New(o Options) *Pool {
 	}
 	if o.Counts == nil {
 		o.Counts = func() netshape.Browsers { return netshape.Browsers{} }
+	}
+	if o.Now == nil {
+		o.Now = time.Now
 	}
 	p := &Pool{o: o}
 	p.ctx, p.cancel = context.WithCancel(context.Background())
@@ -200,7 +249,7 @@ func (p *Pool) Ready() {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.startLocked(TriggerStart)
+	p.startLocked(TriggerStart, observed{})
 }
 
 // Check starts a probe unless one runs (Re-check), and answers the state.
@@ -208,40 +257,56 @@ func (p *Pool) Check() daemon.BrowsersState {
 	counts := p.o.Counts()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.startLocked(TriggerRecheck)
+	p.startLocked(TriggerRecheck, observed{})
 	return p.stateLocked(counts)
 }
 
 // Observe starts a probe when fingerprint, which a lease's browser
-// reported, differs from the last probe's. An empty one, or the same one,
-// starts nothing; so does any while a probe runs.
+// reported, differs from the last probe's, or that probe was inconclusive.
+// An empty one, or the same one, starts nothing; so does any while a probe
+// runs, and one whose probe was inconclusive less than inconclusiveBackoff
+// ago.
 func (p *Pool) Observe(fingerprint string) {
 	if fingerprint == "" {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.last != nil && p.last.Fingerprint == fingerprint {
+	p.timeouts.n = 0
+	if p.last != nil && !p.last.Inconclusive && p.last.Fingerprint == fingerprint {
 		return
 	}
-	p.startLocked(TriggerFingerprint)
+	if p.inconclusive.fingerprint == fingerprint && p.heldOffLocked() {
+		return
+	}
+	p.startLocked(TriggerFingerprint, observed{fingerprint: fingerprint, version: cdp.FingerprintVersion(fingerprint)})
 }
 
 // ObserveVersion starts a probe when version, which a GPU-off lease's
-// browser reported, differs from the last probe's browser version. Such a
-// browser's GPU drivers are never the probe's, so they are not compared.
-// An empty one, or the same one, starts nothing; so does any while a probe
-// runs.
+// browser reported, differs from the last probe's browser version, or that
+// probe was inconclusive. Such a browser's GPU drivers are never the
+// probe's, so they are not compared. An empty one, or the same one, starts
+// nothing; so does any while a probe runs, and one whose probe was
+// inconclusive less than inconclusiveBackoff ago.
 func (p *Pool) ObserveVersion(version string) {
 	if version == "" {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.last != nil && cdp.FingerprintVersion(p.last.Fingerprint) == version {
+	if p.last != nil && !p.last.Inconclusive && cdp.FingerprintVersion(p.last.Fingerprint) == version {
 		return
 	}
-	p.startLocked(TriggerFingerprint)
+	if p.inconclusive.version == version && p.heldOffLocked() {
+		return
+	}
+	p.startLocked(TriggerFingerprint, observed{version: version})
+}
+
+// heldOffLocked reports whether the recorded inconclusive probe ended less
+// than inconclusiveBackoff ago.
+func (p *Pool) heldOffLocked() bool {
+	return p.o.Now().Sub(p.inconclusive.at) < inconclusiveBackoff
 }
 
 // State answers at once: the last probe (checking while one runs), the
@@ -277,19 +342,62 @@ func (p *Pool) stateLocked(counts netshape.Browsers) daemon.BrowsersState {
 	return st
 }
 
-// startLocked starts a probe for trigger unless one runs or the pool is
-// closed.
-func (p *Pool) startLocked(trigger string) {
+// startLocked starts a probe for trigger, and for what a browser reported
+// (none for the start and Re-check), unless one runs or the pool is closed.
+func (p *Pool) startLocked(trigger string, o observed) {
 	if p.running || p.closed || p.ctx.Err() != nil {
 		return
 	}
 	p.running = true
 	p.wg.Add(1)
-	go p.run(trigger)
+	go p.run(trigger, o)
 }
 
-// run is one probe. A cancelled probe is dropped: nothing is stored.
-func (p *Pool) run(trigger string) {
+// conclusive reports whether r says what the computer can do. A probe
+// stored before Inconclusive existed that failed on a deadline does not.
+func conclusive(r *cdp.ProbeResult) bool {
+	return r != nil && !r.Inconclusive &&
+		(r.State != cdp.ProbeFailed || !strings.Contains(r.Error, context.DeadlineExceeded.Error()))
+}
+
+// sameBinary reports whether both probes ran the same browser, as far as they
+// say: what one browser can do is nothing another's timeout leaves standing.
+func sameBinary(a, b *cdp.ProbeResult) bool {
+	return a.Binary == "" || b.Binary == "" || a.Binary == b.Binary
+}
+
+// countLocked counts probe r toward believeTimeouts when no browser asked
+// for it, and settles it once it is to be believed: from then on it is a
+// conclusive probe like any other, after a restart too.
+func (p *Pool) countLocked(r *cdp.ProbeResult, o observed) {
+	run := &p.timeouts
+	if !r.Inconclusive {
+		run.n = 0
+		return
+	}
+	if o != (observed{}) {
+		return
+	}
+	now := p.o.Now()
+	if run.n == 0 || now.Sub(run.last) > timeoutsApart {
+		run.n, run.since = 0, now
+	}
+	run.n++
+	run.last = now
+	if over := now.Sub(run.since); run.n >= believeTimeouts && over >= believeTimeoutsAfter {
+		r.Inconclusive = false
+		// Without the deadline's own words, which mark an older engine's
+		// timeout (conclusive).
+		r.Error = fmt.Sprintf("no answer to %d probes in a row over %v: %s", run.n, over.Round(time.Second),
+			strings.ReplaceAll(r.Error, context.DeadlineExceeded.Error(), "timed out"))
+	}
+}
+
+// run is one probe. A cancelled probe is dropped: nothing is stored. An
+// inconclusive one is dropped too once a probe has found the same browser: a
+// conclusive last probe stays, and any other gives way to the last ok one, as
+// does one that found no browser where this one did.
+func (p *Pool) run(trigger string, o observed) {
 	defer p.wg.Done()
 	p.o.Logf("browser probe started (trigger: %s)", trigger)
 	r := p.o.Probe(p.ctx, cdp.ProbeOptions{})
@@ -300,29 +408,59 @@ func (p *Pool) run(trigger string) {
 		p.o.Logf("browser probe cancelled (trigger: %s)", trigger)
 		return
 	}
-	before := Supported(p.last)
-	p.last = &r
-	err := p.save(p.path(), r)
-	if r.State == cdp.ProbeOK {
-		p.lastOK = &r
-		if r.GPU {
-			p.lastGPU = &r
-		}
-		if okErr := p.save(p.okPath(), r); err == nil {
-			err = okErr
-		}
+	p.countLocked(&r, o)
+	switch {
+	case !r.Inconclusive:
+		p.inconclusive = inconclusive{}
+	case o != observed{}:
+		p.inconclusive = inconclusive{observed: o, at: p.o.Now()}
 	}
+	before := Supported(p.last)
+	var err error
+	keep := r.Inconclusive && p.lastOK != nil && sameBinary(&r, p.lastOK)
+	if keep {
+		if !conclusive(p.last) || r.State == cdp.ProbeOK && p.last.State != cdp.ProbeOK {
+			p.last = p.lastOK
+			err = p.save(p.path(), *p.last)
+		}
+	} else {
+		err = p.store(&r)
+	}
+	kept := p.last
 	changed := !slices.Equal(before, Supported(p.last))
 	notify := p.o.Changed
 	p.mu.Unlock()
 	if err != nil {
 		p.o.Logf("browser probe: cannot store: %v", err)
 	}
-	p.o.Logf("browser probe ended (trigger: %s): state %s, gpu %t, videoDecode %t, hevc %t%s",
-		trigger, r.State, r.GPU, r.VideoDecode, r.HEVC, errorNote(r.Error))
+	if keep {
+		p.o.Logf("browser probe inconclusive (trigger: %s): %s; keeping the sets of the probe from %s",
+			trigger, r.Error, kept.CheckedAt.Format(time.RFC3339))
+	} else {
+		p.o.Logf("browser probe ended (trigger: %s): state %s, gpu %t, videoDecode %t, hevc %t%s",
+			trigger, r.State, r.GPU, r.VideoDecode, r.HEVC, errorNote(r.Error))
+	}
 	if changed && notify != nil {
 		notify()
 	}
+}
+
+// store makes r the last probe, and the last ok one when it found a
+// browser, in memory and on disk. Call it with mu held.
+func (p *Pool) store(r *cdp.ProbeResult) error {
+	p.last = r
+	err := p.save(p.path(), *r)
+	if r.State != cdp.ProbeOK {
+		return err
+	}
+	p.lastOK = r
+	if r.GPU {
+		p.lastGPU = r
+	}
+	if okErr := p.save(p.okPath(), *r); err == nil {
+		err = okErr
+	}
+	return err
 }
 
 func errorNote(e string) string {

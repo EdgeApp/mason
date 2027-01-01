@@ -2,10 +2,13 @@ package simulator
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 
+	"github.com/devicelab-dev/maestro-runner/pkg/execbound"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
@@ -49,7 +52,7 @@ func ListSimulators() ([]SimulatorDevice, error) {
 	}
 
 	cmd := execCommand("xcrun", "simctl", "list", "devices", "available", "-j")
-	output, err := cmd.Output()
+	output, err := execbound.Listing(cmd) // maestro-d: bounded
 	if err != nil {
 		return nil, fmt.Errorf("failed to list simulators: %w", err)
 	}
@@ -233,7 +236,8 @@ func ShutdownSimulator(udid string, timeout time.Duration) error {
 
 	for time.Now().Before(deadline) {
 		status, err := CheckBootStatus(udid)
-		if err != nil || !status.Booted {
+		// maestro-d: a simctl that hangs says nothing of the simulator.
+		if hung := errors.Is(err, execbound.ErrTimeout) || errors.Is(err, exec.ErrWaitDelay); !hung && (err != nil || !status.Booted) {
 			logger.Info("Simulator shutdown confirmed: %s", udid)
 			return nil
 		}

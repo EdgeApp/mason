@@ -1206,6 +1206,63 @@ describe('Test devices', () => {
       )
     })
 
+    it('U23 lists a stale hub’s devices as ordinary rows: a free one with Lease, a leased one with its holder and time left, your own with no View or Release', async () => {
+      const stale = (id: string, name: string, rest: object): object => ({
+        id: `${id}@w1`,
+        hub: 'w1',
+        localId: id,
+        platform: 'ios',
+        kind: 'device',
+        name,
+        ready: true,
+        available: false,
+        stale: true,
+        ...rest,
+      })
+      open('developer', 'master', {
+        [`${API}/devices`]: {
+          ok: true,
+          devices: [
+            stale('s-1', 'Free phone', { available: true }),
+            stale('s-2', 'Taken phone', {
+              lease: { holder: 'account:7', expiresAt: inAnHour() },
+            }),
+            stale('s-3', 'My phone', {
+              lease: { holder: 'account:1', expiresAt: inAnHour() },
+            }),
+          ],
+          stale: [
+            {
+              hub: 'w1',
+              error: 'no answer within 3s',
+              listedAt: new Date().toISOString(),
+            },
+          ],
+        },
+        // The lease listing takes fresh answers only.
+        [`${API}/leases`]: {
+          ok: true,
+          leases: [],
+          unreachable: [{ hub: 'w1', error: 'no answer within 3s' }],
+        },
+      })
+      await table()
+      await until(
+        () => row('s-2@w1').textContent!.includes('Devon Developer'),
+        'the holder’s name',
+      )
+      const buttons = (id: string): string[] =>
+        [...row(id).querySelectorAll('button')].map(
+          (button) => button.getAttribute('aria-label') ?? button.textContent!,
+        )
+      assert.match(row('s-1@w1').textContent!, /Free/)
+      assert.deepEqual(buttons('s-1@w1'), ['Lease Free phone'])
+      assert.match(row('s-2@w1').textContent!, /(59 m|1 h) left/)
+      assert.deepEqual(buttons('s-2@w1'), [])
+      assert.match(row('s-3@w1').textContent!, /(59 m|1 h) left/)
+      assert.deepEqual(buttons('s-3@w1'), [])
+    })
+
     it('shows an unknown holder as its raw id', async () => {
       open('tester', 'master', { '/api/v2/principals': {} })
       await table()
@@ -1796,6 +1853,99 @@ describe('Test devices', () => {
         assert.equal(reads, settled, 'no quick poll once it is ready')
       } finally {
         Object.assign(prepTiming, saved)
+      }
+    })
+
+    it('lets each read land before it waits for the next, however slow the listing', async () => {
+      const saved = { ...prepTiming }
+      prepTiming.preparingMs = 40
+      prepTiming.preparedMs = 60_000
+      let reads = 0
+      try {
+        open('manager', 'master', {
+          [`${API}/devices`]: async () => {
+            const first = reads++ === 0
+            // A hub that does not answer holds the listing up for longer
+            // than the tab waits between two reads.
+            if (!first) await new Promise((resolve) => setTimeout(resolve, 150))
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                devices: [
+                  {
+                    id: 'ip@k',
+                    hub: 'k',
+                    platform: 'ios',
+                    kind: 'device',
+                    name: 'iPhone 13 Pro',
+                    prep: { state: 'preparing', step: 'webdriveragent' },
+                  },
+                  ...(first
+                    ? []
+                    : [
+                        {
+                          id: 'px@n',
+                          hub: 'n',
+                          platform: 'android',
+                          kind: 'device',
+                          name: 'Pixel 8',
+                        },
+                      ]),
+                ],
+              }),
+            )
+          },
+          [`${API}/leases`]: { ok: true, leases: [] },
+        })
+        await table()
+        await until(() => row('ip@k').textContent!.includes('Preparing'))
+        await until(() => screen.queryByText('Pixel 8') != null)
+        const seen = reads
+        await until(() => reads > seen)
+      } finally {
+        Object.assign(prepTiming, saved)
+      }
+    })
+
+    it('reads the devices again when a read never answers', async () => {
+      const saved = { ...prepTiming }
+      const was = { ...settling }
+      prepTiming.preparingMs = 20
+      settling.stalledMs = 100
+      let reads = 0
+      try {
+        open('manager', 'master', {
+          [`${API}/devices`]: async () => {
+            reads++
+            // The second and third reads hang, as on a connection gone dead.
+            if (reads === 2 || reads === 3) return await new Promise(() => {})
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                devices: [
+                  {
+                    id: 'ip@k',
+                    hub: 'k',
+                    platform: 'ios',
+                    kind: 'device',
+                    name: 'iPhone 13 Pro',
+                    prep: { state: reads === 1 ? 'preparing' : 'ready' },
+                  },
+                ],
+              }),
+            )
+          },
+          [`${API}/leases`]: { ok: true, leases: [] },
+        })
+        await table()
+        await until(() => row('ip@k').textContent!.includes('Preparing'))
+        await until(
+          () => !row('ip@k').textContent!.includes('Preparing'),
+          'the answer after two reads that hang',
+        )
+      } finally {
+        Object.assign(prepTiming, saved)
+        Object.assign(settling, was)
       }
     })
 

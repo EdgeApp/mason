@@ -8,6 +8,13 @@
 - changed: git repacks a checkout at the end of a checkout, about once in 50, not in the background after it. A pack over 256 MB is left as it is.
 - fixed: A power cut soon after a checkout no longer leaves the objects it fetched, or its index, as empty files: git waits until they are on the disk, about 15 ms for a small fetch.
 - fixed: On a browser, a page or frame that crashes is reported as crashed at once on Linux. Chromium first looked up the names for a stack trace, for half a second, or 10 on a busy machine, and a step on the page waited meanwhile. When a remote browser dies while it starts, the error now says how it ended, such as `signal: segmentation fault`.
+- fixed: A lease by selector is granted when the iPhone it matches stops being woken, or having its address read, just as the request looks at it. It used to answer `DEVICE_IN_USE` for a free phone, more often on a busy computer.
+- fixed: A connected but busy node no longer drops out of the mesh's device listing. A node answers from its last discovery and waits at most 1 s for a newer one, so it answers within the 3 s the master gives it (EdgeApp/mason#108).
+- added: When a connected node still does not answer, its devices stay listed from its last good listing, for up to 10 minutes, with `"stale": true`. The listing names the node in `stale: [{hub, error, listedAt}]` instead of `unreachable`, and `mason devices list` prints `stale: hub <node> (listed <age> ago; <error>)` on stderr. When the node's link drops it is `unreachable` at once. A client that has not listed the devices in those 10 minutes still sees it as `unreachable` (EdgeApp/mason#108).
+- fixed: On Test devices, the Devices tab keeps up to date while a phone is being prepared and a node does not answer. Each read of the list was dropped for the next before it could finish (EdgeApp/mason#108).
+- fixed: When adb, simctl, usbmuxd or devicectl fails, as on a loaded machine, its devices stay listed for up to 10 minutes instead of disappearing. One that hangs counts as failing after 30 s; it used to hold up the listing for as long as it hung (EdgeApp/mason#108).
+- fixed: A browser probe that times out no longer withdraws the browser sets an earlier probe found, which made a lease that asks for `hevc` fail with `DEVICE_NOT_FOUND` on a busy node. The same browser is not probed again for 5 minutes; Re-check always probes. One that only times out, at the start and on Re-check, for over an hour loses its sets as before (EdgeApp/mason#108).
+- added: `@edge.app/mason-types`: `DeviceInfo.stale` (EdgeApp/mason#108).
 
 ## 2.19.0 (2026-12-31)
 

@@ -405,6 +405,7 @@ listed once, as `avd:<name>`; booting it returns the emulator's serial.
 | `maxSec` | hub only: the longest lease window the device takes (`--lease-max`; default 28800, 8 hours) |
 | `available` | on a plain daemon: `true` for a ready device that is attached by no daemon (an AVD that is not running is never available) |
 | `machine` | the machine the device is attached to: its host name (`os.Hostname()`). For a cloud device, the machine whose daemon or hub holds its session |
+| `stale` | hub only: `true` for a device of a hub that did not answer, listed from its last good listing; omitted otherwise |
 | `addresses` | hub only: the owning hub's `--advertise` address (when set) followed by the machine's non-loopback IPs, carried through the mesh |
 | `location` | `local` (attached to or running on the caller's computer), `mesh` (on another computer in the hub mesh, named by `machine`) or `cloud` (held by a cloud provider) |
 | `provider` | the cloud provider of a cloud device (`devicefarm`); absent otherwise |
@@ -438,7 +439,23 @@ is not digits and dots is `USAGE`. On a hub the peers get every filter but
 
 On a hub, ids are qualified (`<localId>@<hub>`, with `hub` and `localId`)
 and the list covers every hub of the mesh, with `unreachable` naming a hub
-that did not answer; see [The hub mesh](#the-hub-mesh).
+that did not answer, and `stale` one listed from its last good answer; see
+[The hub mesh](#the-hub-mesh).
+
+**How old the answer is.** The devices come from the last discovery (adb,
+simctl, usbmuxd, devicectl), kept in memory; leases, attachments, browsers and
+the config are read for each request. A discovery under 2 s old answers at
+once. After that a request starts the next one, or joins the one running, and
+waits for it up to 1 s before it answers with the last. So the list is at most
+about 3 s old while a discovery takes under a second, and otherwise about 3 s
+plus as long as the last one took. The first request, one after a spell of 10 s
+without a discovery, and one after this daemon or hub booted, stopped, created
+or deleted a device, waits for a new one. A request with `?scope=local`, as a
+mesh peer sends, waits 1 s for that one too when there is an earlier discovery,
+up to 10 minutes old, to answer with. With `?platform=android` or `ios` only
+that platform's tools run, so neither waits for the other's. `Cache-Control:
+no-cache` always waits for a discovery that starts after the request, on the
+hub that is asked: its peers answer from their own last one.
 
 Remote callers see the configured shared devices and cloud devices the hub
 launched for a lease. After a hand edit removes a device, its holder can
@@ -757,13 +774,22 @@ same.
   tried here first, then on the peers by RTT, ready devices before booted
   ones); `GET /v1/events?device=` by the id; `POST /v1/devices` and
   `GET /v1/catalog` by `hub` in the body or query (or a qualified `name`).
-- **Mesh-wide lists.** `GET /v1/devices`, `GET /v1/leases` and
-  `GET /v1/events` without `device` include every linked hub (each asked
-  within 3 s, answers cached 2 s, but never those of `GET /v1/leases?mine=1`); `unreachable: [{hub, error}]` names a hub
-  that did not answer or whose link is down. `?scope=local` limits a list
-  to this hub. The merged event stream adds a hub as it links and
-  resubscribes one that restarts; it carries no `id:` lines, and `after` or
-  `Last-Event-ID` on it is `USAGE` (each hub numbers its own events).
+- **Mesh-wide lists.** `GET /v1/devices`, `GET /v1/leases` and `GET /v1/events`
+  without `device` include every linked hub (each asked within 3 s, answers
+  cached 2 s, but never those of `GET /v1/leases?mine=1`); `unreachable: [{hub,
+  error}]` names a hub that did not answer or whose link is down. A linked hub
+  whose device listing fails is not `unreachable` while its last good one is at
+  most 10 minutes old: that one's devices are listed with `"stale": true`, and
+  `stale: [{hub, error, listedAt}]` names the hub, why it did not answer and
+  when it gave the listing (RFC 3339, UTC). When its link drops, the hub is
+  `unreachable` at once. The last good listing is the newest given to the same
+  caller, for the same query or for the whole list; one asked with the
+  credential of a lease on that hub stands in for that lease alone. A hub that
+  answers with a 4xx is `unreachable`, and what it gave that caller before is
+  forgotten; a lease listing is never stale. `?scope=local` limits a list to
+  this hub. The merged event stream adds a hub as it links and resubscribes one
+  that restarts; it carries no `id:` lines, and `after` or `Last-Event-ID` on
+  it is `USAGE` (each hub numbers its own events).
 - **Failures.** A request for a hub that is not linked, or whose link drops
   while it runs, fails `PEER_UNAVAILABLE` (503) with `details.hub`.
 
@@ -2258,18 +2284,29 @@ lease uses, for three capabilities:
 | `hevc` | `videoDecode`, WebCodecs has a hardware HEVC decoder, and media capabilities decode an HEVC file power-efficiently |
 
 A capability the probe cannot confirm stays off. On a Mac the GPU runs ANGLE
-over Metal; on Linux the probe tries ANGLE over Vulkan, then EGL, and keeps
-the first that confirms the GPU. The probe runs when the hub starts, on
-`POST /v1/host/browsers/check` (Re-check), and when a browser lease's
-browser reports another browser version or GPU driver than the probe's
-`fingerprint` (a Generic browser, which runs with the GPU off, only another
-browser version); never on a timer. The last result is kept in
-`<home>/browser-probe.json` (mode 0600) and loaded at the next start, and
-the last one that found a browser in `<home>/browser-probe-ok.json`: a
-browser a lease holds attaches with it after a later probe failed, across a
-restart too. Each
-probe logs `browser probe started (trigger: start|recheck|fingerprint)` and
-`browser probe ended (…)` with what it found in `daemon.log`.
+over Metal; on Linux the probe tries ANGLE over Vulkan, then EGL, and keeps the
+first that confirms the GPU. The probe runs when the hub starts, on `POST
+/v1/host/browsers/check` (Re-check), and when a browser lease's browser reports
+another browser version or GPU driver than the probe's `fingerprint` (a Generic
+browser, which runs with the GPU off, only another browser version); never on a
+timer. The last result is kept in `<home>/browser-probe.json` (mode 0600) and
+loaded at the next start, and the last one that found a browser in
+`<home>/browser-probe-ok.json`: a browser a lease holds attaches with it after
+a later probe failed, across a restart too. A probe that timed out before it
+confirmed the GPU, as on a loaded host, is inconclusive. Once a probe has found
+a browser, an inconclusive one of the same browser replaces neither file: the
+sets stay those of the earlier probe, or of the last one that found a browser
+when the earlier one timed out too, and `daemon.log` has `browser probe
+inconclusive (trigger: …): …; keeping the sets of the probe from <time>`. A
+browser that reports the same version and driver again starts no other probe
+for 5 minutes; Re-check always does. An inconclusive probe that found the
+browser again after one that found none brings the last sets back. Three
+inconclusive probes or more of the start and Re-check in a row, over an hour or
+more, with no lease's GPU browser reporting between them, are taken as the
+browser's own fault: the result is kept as a conclusive one, whose `error` says
+so, and replaces the first file, and the second too when it found a browser.
+Each probe logs `browser probe started (trigger: start|recheck|fingerprint)`
+and `browser probe ended (…)` with what it found in `daemon.log`.
 
 `GET` answers at once on any listener, during a probe too. `POST` starts a
 probe unless one runs, and answers the state with `probe.state`
@@ -2311,6 +2348,7 @@ curl -s --unix-socket <admin.sock> -X POST http://x/v1/host/browsers/check
 | `probe.renderer` | WebGL's unmasked renderer |
 | `probe.gpu`, `probe.videoDecode`, `probe.hevc` | The capabilities |
 | `probe.fingerprint` | The browser's version and each GPU's vendor, device and driver version |
+| `probe.inconclusive` | `true` when the probe timed out before it confirmed the GPU, and no earlier probe had found the same browser; absent otherwise |
 | `probe.checkedAt` | When the probe ended |
 | `probe.error` | Why the probe failed, or the probe page's error |
 | `supported` | The capability sets the probe supports: `generic` when it found a browser, then `gpu`, `videoDecode` and `hevc` when every capability of the set was detected |

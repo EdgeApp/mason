@@ -647,9 +647,10 @@ touch ${asked}
     const { root } = new Fixture()
     const mark = path.join(root, 'left')
     // A child of its own group, as a filter that starts a daemon leaves it.
+    // `exec`, as a shell that is stopped while it forks can leave its new child.
     const daemon = `${JSON.stringify(process.execPath)} -e "require('child_process').spawn('sleep',['20'],{detached:true,stdio:'inherit'}).unref()"`
     const run = stoppableGit(
-      ['-c', `alias.d=!${daemon}; touch ${mark}; sleep 60`, 'd'],
+      ['-c', `alias.d=!${daemon}; touch ${mark}; exec sleep 60`, 'd'],
       {
         cwd: root,
         env: checkoutEnvironment(),

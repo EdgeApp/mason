@@ -65,6 +65,10 @@ type ProbeResult struct {
 	Fingerprint string    `json:"fingerprint,omitempty"`
 	CheckedAt   time.Time `json:"checkedAt,omitzero"`
 	Error       string    `json:"error,omitempty"`
+	// Inconclusive is set when no backend confirmed the GPU and a launch,
+	// connect or read timed out: what the probe did not find may still be
+	// there (a loaded host), so it withdraws nothing (pkg/browsers).
+	Inconclusive bool `json:"inconclusive,omitempty"`
 }
 
 // Capabilities are what decide confirmed.
@@ -109,6 +113,8 @@ type probePage struct {
 	HEVCSupported      bool   `json:"hevcSupported"`
 	HEVCPowerEfficient bool   `json:"hevcPowerEfficient"`
 	Error              string `json:"error"`
+	// timedOut is set when reading the page ran past its deadline.
+	timedOut bool
 }
 
 // softwareRenderer matches a WebGL renderer that draws on the CPU.
@@ -188,8 +194,9 @@ func Probe(ctx context.Context, o ProbeOptions) ProbeResult {
 		r.Binary = bin
 	}
 	var (
-		first   *ProbeResult
-		lastErr error
+		first    *ProbeResult
+		lastErr  error
+		timedOut string // the error of a backend's attempt that timed out
 	)
 	for _, backend := range gpuBackends(probeGOOS) {
 		if ctx.Err() != nil {
@@ -199,6 +206,9 @@ func Probe(ctx context.Context, o ProbeOptions) ProbeResult {
 		info, page, err := launchProbe(ctx, r.Binary, backend)
 		if err != nil {
 			lastErr = err
+			if errors.Is(err, context.DeadlineExceeded) {
+				timedOut = err.Error()
+			}
 			continue
 		}
 		got := r
@@ -207,6 +217,9 @@ func Probe(ctx context.Context, o ProbeOptions) ProbeResult {
 		got.GPU, got.VideoDecode, got.HEVC = caps.GPU, caps.VideoDecode, caps.HEVC
 		if page.Error != "" {
 			got.Error = "the probe page failed: " + page.Error
+		}
+		if page.timedOut {
+			timedOut = got.Error
 		}
 		if caps.GPU {
 			got.GPUBackend = append([]string(nil), backend...)
@@ -218,10 +231,13 @@ func Probe(ctx context.Context, o ProbeOptions) ProbeResult {
 		}
 	}
 	if first != nil {
-		first.CheckedAt = probeNow()
+		first.CheckedAt, first.Inconclusive = probeNow(), timedOut != ""
+		if first.Error == "" {
+			first.Error = timedOut
+		}
 		return *first
 	}
-	r.State, r.CheckedAt = ProbeFailed, probeNow()
+	r.State, r.CheckedAt, r.Inconclusive = ProbeFailed, probeNow(), timedOut != ""
 	if lastErr != nil {
 		r.Error = lastErr.Error()
 	}
@@ -266,7 +282,7 @@ func probeSession(ctx context.Context, bin string, backend []string, profile str
 	if err != nil {
 		// The browser answered: it is found, with every capability the
 		// page would have confirmed left off (decide), so Generic stays.
-		return info, probePage{Error: err.Error()}, nil
+		return info, probePage{Error: err.Error(), timedOut: errors.Is(err, context.DeadlineExceeded)}, nil
 	}
 	return info, page, nil
 }

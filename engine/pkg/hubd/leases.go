@@ -1207,14 +1207,22 @@ func (s *Server) remoteEvent(ev daemon.Event) (daemon.Event, bool) {
 	return ev, true
 }
 
+// Discovered shows the preparer what a live discovery found: a phone that
+// appeared and, in a complete one, the phones that went.
+func (s *Server) Discovered(devs []daemon.DeviceInfo, complete bool) {
+	if s.prep != nil {
+		s.prep.observe(devs, complete)
+	}
+}
+
 // visible filters and annotates a device list for the request's caller:
 // a remote caller sees only the shared pool, and on a hub every entry
 // carries its lease state.
 func (s *Server) Visible(r *http.Request, devs []daemon.DeviceInfo) []daemon.DeviceInfo {
-	if s.prep != nil {
-		// Every listing shows a phone that appeared; a whole one (no
-		// platform) also shows the ones that went.
-		s.prep.observe(devs, r.URL.Path == "/v1/devices" && r.URL.Query().Get("platform") == "")
+	// GET /v1/devices may answer from an earlier discovery, which says
+	// nothing about the phones now: Discovered has the live ones.
+	if s.prep != nil && r.URL.Path != "/v1/devices" {
+		s.prep.observe(devs, false)
 	}
 	c := daemon.CallerFrom(r.Context())
 	return s.visible(devs, c.Remote, r.Header.Get(daemon.HeaderLease), c.Principal)
@@ -1348,6 +1356,15 @@ func (s *Server) holdOnly(d daemon.DeviceInfo, reserved bool) <-chan struct{} {
 		return nil
 	}
 	return s.prep.hold(d.ID)
+}
+
+// freeSinceListed reports whether device d, listed as not available, is
+// idle by now: the attachment or probe hold its listing saw ended before
+// the caller took the lock, so there is no hold left to wait for. Whether
+// it may be leased is still leaseDeviceLocked's to say. The caller holds
+// s.leaseMu.
+func (s *Server) freeSinceListed(d daemon.DeviceInfo) bool {
+	return freeButAttached(d) && (s.prep == nil || s.prep.hold(d.ID) == nil) && s.idleLocked(d.ID)
 }
 
 // dev guards a /v1/devices/{id} route: an unshared device is not found for
@@ -2216,7 +2233,7 @@ list:
 			s.leases.mu.Lock()
 			reserved := s.leases.reservedLocked(d)
 			s.leases.mu.Unlock()
-			if !d.Available || reserved {
+			if reserved || !d.Available && !s.freeSinceListed(d) {
 				if h := s.holdOnly(d, reserved); held == nil && h != nil {
 					held, heldID = h, d.ID
 				}

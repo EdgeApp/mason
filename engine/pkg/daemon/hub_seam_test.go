@@ -46,6 +46,7 @@ func (h *recordingHub) Gate(mode LeaseMode, next http.HandlerFunc) http.HandlerF
 		h.completed++
 	}
 }
+func (h *recordingHub) Discovered([]DeviceInfo, bool) {}
 func (h *recordingHub) Visible(r *http.Request, devices []DeviceInfo) []DeviceInfo {
 	h.visible++
 	if !CallerFrom(r.Context()).Remote {

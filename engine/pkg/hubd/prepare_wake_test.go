@@ -111,8 +111,13 @@ func (e *wakeEnv) set(delay time.Duration, gate chan struct{}, started chan stri
 	e.mu.Unlock()
 }
 
+// settled waits until no preparation, read or wake runs. The end of a lease
+// starts its own from a teardown that outlasts the release's answer.
 func (e *wakeEnv) settled() {
 	e.t.Helper()
+	if !e.s.teardowns.wait(20 * time.Second) {
+		e.t.Fatal("a teardown still runs")
+	}
 	if !e.s.prep.runs.wait(20 * time.Second) {
 		e.t.Fatal("reads still run")
 	}
@@ -598,6 +603,44 @@ func TestWake_SelectorLeaseWaitsForTheTicksWake(t *testing.T) {
 	env.settled()
 	if err == nil || codeOf(t, err) != daemon.CodeDeviceInUse || took < 200*time.Millisecond {
 		t.Fatalf("selector lease past the wait: %v after %v", err, took)
+	}
+}
+
+// A selector lease whose listing showed the iPhone busy with a wake that
+// ended before the lease looked at its hold is granted: there is nothing
+// left to wait for, and the phone is free. Here the test holds the lease
+// lock while the wake ends, as a slow listing or another lease call does.
+func TestWake_SelectorLeaseAfterAWakeThatEndedSinceItsListing(t *testing.T) {
+	env := newWakeEnv(t, 1, true)
+	inner := env.s.prep.iosStatus
+	env.s.prep.iosStatus = func(ctx context.Context, id string, attached func()) (map[string]any, error) {
+		env.s.Registry().MarkAttached(daemon.DeviceInfo{ID: id, Platform: "ios", Kind: "device"})
+		defer env.s.Registry().MarkDetached(id)
+		return inner(ctx, id, attached)
+	}
+	gate, started := make(chan struct{}), make(chan string, 1)
+	env.set(0, gate, started)
+	env.s.prep.tick()
+	<-started
+	for !env.s.leaseMu.TryLock() {
+		time.Sleep(time.Millisecond)
+	}
+	got := make(chan error, 1)
+	go func() {
+		l, err := env.remote.AcquireLease(context.Background(), daemon.LeaseRequest{Select: &daemon.LeaseSelector{Platform: "ios"}, TTLSec: 600})
+		if err == nil && l.Lease.Device != "IPHONE-1" {
+			err = fmt.Errorf("leased %s", l.Lease.Device)
+		}
+		got <- err
+	}()
+	// The request lists the devices and then waits for the lock. Were this
+	// too short, it would list the phone free, which is granted as well.
+	time.Sleep(300 * time.Millisecond)
+	close(gate)
+	env.settled()
+	env.s.leaseMu.Unlock()
+	if err := <-got; err != nil {
+		t.Fatalf("selector lease after the wake: %v", err)
 	}
 }
 

@@ -927,6 +927,11 @@ capability set as its `config.json`'s `browsers` block asks for
 - A launch whose browser version or GPU driver differs from the probe's
   starts a new probe. A Generic browser runs with the GPU off, so only its
   browser version is compared.
+- A probe that times out, as on a loaded host, withdraws nothing once an
+  earlier one has found a browser: the sets stay as they were, and a browser
+  that reports the same version and driver starts no other probe for 5 minutes
+  ([rest.md](rest.md)). Re-check always probes. One that does nothing but time
+  out at the start and Re-check for over an hour loses its sets.
 - **Driving it.** A leased browser takes flows, steps, screenshots and
   recordings like any web attach, and streams live through `GET
   /v1/devices/{id}/stream` from any hub of the mesh: the page's screencast
@@ -1138,6 +1143,31 @@ At the forward's local address:
   or a known hub whose link is down, is listed under `unreachable`
   (`device list` prints it on stderr). `?scope=local` lists the entry hub
   only.
+- A linked peer whose device listing fails is listed from its last good one, up
+  to 10 minutes old, instead: its devices carry `"stale": true`, and `stale`
+  names the hub, the error and `listedAt`. When its link drops, the peer is
+  `unreachable` at once. A stale device can be leased as any other: the hub it
+  is attached to grants the lease or refuses it. The last good listing is the
+  newest the same caller was given, with the same filters or none; what the
+  peer lists for a lease's holder is kept for that lease alone. A caller with
+  none from the last 10 minutes gets the peer as `unreachable`, as does
+  everyone when the peer answers and refuses (a 4xx).
+- A hub answers its own part from its last discovery, so a loaded one still
+  answers in time: a listing waits at most 1 s for a newer discovery while an
+  earlier one can answer. The answer is about 3 s old at the most, or about 3 s
+  plus as long as the last discovery took when that is over a second. An idle
+  hub discovers nothing, so after a spell without listings a peer's first one
+  may be up to 10 minutes old. An unqualified id that no hub lists is looked
+  for in a new discovery on every peer before it is `DEVICE_NOT_FOUND`.
+- When adb, simctl, usbmuxd or devicectl (Apple TVs) fails, the devices it
+  listed last stay listed for up to 10 minutes. One that gives no answer counts
+  as failing: devicectl after 1.5 s, the others after 30 s. A read of usbmuxd
+  that hangs is left alone, and another is tried after 5 minutes, then after
+  10, up to an hour. A tool that answers with no devices is believed at once. A
+  simulator or AVD last listed shut down is listed `Unknown` meanwhile, and one
+  booted, stopped, created or deleted here since is not listed. `daemon.log`
+  has `discovery: <tool> failed (…); listing its result from <time>` and
+  `discovery: <tool> answers again` for the first three.
 - `POST /v1/leases` and `POST /v1/reservations` route by their body's
   `device`, resolved as on the device
   routes. An id that neither the entry hub nor any peer lists is
@@ -1353,6 +1383,7 @@ launchd's behaviour: a clean `hub stop` stays stopped.
 | `hub start` exits 2, "missing or wrong peer token" | The hubs' peer tokens differ |
 | `hub status` shows no peers on a LAN | mDNS is blocked (a firewall, a VPN, a container network): use `--peer` |
 | A peer shows `down` | It hangs, exited, or the network dropped; its devices are listed under `unreachable` and their requests fail `PEER_UNAVAILABLE` until it is back (the dialing side redials) |
+| `device list` prints `stale: hub <hub> (listed … ago; no answer within 3s)` | The hub is linked but too busy to answer. Its devices are those of its last good listing, for up to 10 minutes |
 | Forwarded requests fail 401 | The hubs' client tokens differ |
 | The default name is odd | A hub's default name is the short host name, lowercased; anything outside `a-z0-9-` becomes `-`. Give `--name` |
 | The service's hub cannot reach LAN peers ("no route to host") while the same hub started from a terminal can | macOS Local Network privacy: allow maestro-d under System Settings › Privacy & Security › Local Network |

@@ -44,6 +44,11 @@ func (f *fixture) bind(t *testing.T, cfg daemon.Config, deps daemon.Deps) {
 	// An empty provider map is shared with tests which enable a cloud provider.
 	deps.Providers = make(map[string]func() (cloudprov.RemoteProvider, error))
 	host.Providers = deps.Providers
+	// Tests change the discovered devices and list them at once: no listing
+	// may join a discovery that began before the change.
+	if cfg.InventoryFresh == 0 {
+		cfg.InventoryFresh = -1
+	}
 	server := daemon.New(cfg, host)
 	f.Server.Server = server
 	f.deps = deps

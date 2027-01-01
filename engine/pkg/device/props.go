@@ -85,13 +85,11 @@ func ListDevicesWithProps() ([]DeviceWithProps, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd := execCommand(adbPath, "devices", "-l")
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	if err := cmd.Run(); err != nil {
+	stdout, err := execbound.Listing(execCommand(adbPath, "devices", "-l"))
+	if err != nil {
 		return nil, err
 	}
-	out := stdout.String()
+	out := string(stdout)
 	transports := parseTransportIDs(out)
 	connected := parseDeviceList(out)
 	devices := make([]DeviceWithProps, len(connected))

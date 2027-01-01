@@ -1402,19 +1402,20 @@ func TestLeases_ShareDeviceLooksASerialUpOnce(t *testing.T) {
 	env.mu.Unlock()
 	env.lease(env.remote, daemon.LeaseRequest{Device: "emulator-5554", Attach: &daemon.AttachConfig{Platform: "mock"}})
 	before := env.lists.Load()
-	steps := make(chan struct{})
+	// The stream has a server of its own, whose Close waits for it to end:
+	// it looks the serial up for each event it still gets.
+	streamed := httptest.NewServer(fromAddr("192.0.2.20:40000", env.s.TCPHandler()))
+	defer streamed.Close()
+	steps := make(chan int, 1)
 	go func() {
 		n := 0
-		_ = env.remote.Events(ctx, "emulator-5554", 0, func(ev daemon.Event) bool {
+		_ = daemon.NewHTTPClient(streamed.URL, "t", nil).Events(ctx, "emulator-5554", 0, func(ev daemon.Event) bool {
 			if ev.Type == "step" {
 				n++
 			}
-			if n == 5 {
-				close(steps)
-				return false
-			}
-			return true
+			return n < 5
 		})
+		steps <- n
 	}()
 	time.Sleep(100 * time.Millisecond)
 	for range 5 {
@@ -1422,11 +1423,10 @@ func TestLeases_ShareDeviceLooksASerialUpOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	select {
-	case <-steps:
-	case <-ctx.Done():
-		t.Fatal("the remote stream did not see the five steps")
+	if n := <-steps; n != 5 {
+		t.Fatalf("the remote stream saw %d of the five steps", n)
 	}
+	streamed.Close()
 	if n := env.lists.Load() - before; n > 1 {
 		t.Fatalf("five steps and their events ran %d discoveries", n)
 	}
