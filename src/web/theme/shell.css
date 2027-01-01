@@ -87,3 +87,23 @@ button.m-tabbar__item { border: 0; background: transparent; font-family: inherit
 .m-runchip__num--build { color: var(--m-text); }
 .m-runchip--more { color: var(--m-text-link); }
 .m-runchip--more:hover { color: var(--m-text-link); }
+
+/* A page that fills the room under the top bar (Topology): the frame takes
+   the window's height only while one shows, and nothing scrolls but what
+   the page scrolls itself. */
+.m-app:has(> .m-app__main > .m-fill) { height: 100dvh; min-height: 0; }
+.m-app__main:has(> .m-fill) { position: relative; min-height: 0; overflow: hidden; }
+.m-fill { position: absolute; inset: 0; overflow: hidden; }
+/* The banners lie over the content, which stays usable beside them. */
+.m-fill__over { position: absolute; inset: var(--m-space-4) var(--m-space-5) auto; z-index: 2; pointer-events: none; }
+.m-banners--overlay { gap: 0; }
+.m-banners--overlay :is(.m-banner, .m-banners__more) { pointer-events: auto; }
+/* Their tones are see-through: each lies on a surface of its own. */
+.m-banners--overlay .m-banner { background: linear-gradient(var(--soft), var(--soft)), var(--m-surface-overlay); box-shadow: inset 3px 0 0 var(--solid), var(--m-shadow-2); }
+.m-banners--overlay .m-banners__more { background: var(--m-surface-overlay); box-shadow: var(--m-shadow-2); }
+.m-banners--overlay > .m-grow > .m-grow__clip > .m-grow__pad { padding-bottom: var(--m-space-3); }
+.m-banners--overlay > .m-grow > .m-grow__clip { opacity: 0; transition: opacity var(--m-dur-instant) var(--m-ease-exit); }
+.m-banners--overlay > .m-grow[data-open] > .m-grow__clip { opacity: 1; transition: opacity var(--m-dur-fast) var(--m-ease-stiff), overflow-y 0s linear var(--m-dur-base) allow-discrete; }
+@media (max-width: 46.49em), (max-height: 31.24em) and (max-width: 79.99em) {
+  .m-fill__over { inset: var(--m-space-3) var(--m-space-4) auto; }
+}

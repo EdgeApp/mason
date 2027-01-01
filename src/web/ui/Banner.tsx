@@ -1,6 +1,7 @@
 import { useState, type JSX, type ReactNode } from 'react'
 import { Button } from './Button.js'
 import { cx } from './cx.js'
+import { Resize, Reveal, useLeaving } from './Grow.js'
 import { Icon } from './Icon.js'
 import type { IconName } from './icons.js'
 
@@ -86,16 +87,99 @@ export const bySeverity = (items: BannerItem[]): BannerItem[] =>
 /** How many banners show before the rest collapse. */
 export const SHOWN_BANNERS = 2
 
+interface Expanding {
+  expanded: boolean
+  setExpanded: (change: (was: boolean) => boolean) => void
+}
+
+/** Shows the banners past the first two, or hides them again. */
+function MoreNotices({
+  hidden,
+  expanded,
+  setExpanded,
+}: Expanding & { hidden: number }): JSX.Element {
+  const words = expanded
+    ? 'Show fewer notices'
+    : `+${hidden} more ${hidden === 1 ? 'notice' : 'notices'}`
+  return (
+    <Button
+      variant="plain"
+      size="sm"
+      className="m-banners__more"
+      aria-expanded={expanded}
+      onClick={() => setExpanded((was) => !was)}
+    >
+      <Resize axis="width">
+        <span key={words} className="m-arrive">
+          {words}
+        </span>
+      </Resize>
+    </Button>
+  )
+}
+
+/** The banners over a page's content: each comes, goes and is collapsed in a `Reveal`. */
+function OverlayBanners({
+  items,
+  expanded,
+  setExpanded,
+}: Expanding & { items: BannerItem[] }): JSX.Element | null {
+  const sorted = bySeverity(items)
+  const rows = useLeaving(sorted, (item) => item.key)
+  const hidden = sorted.length - SHOWN_BANNERS
+  const shown = new Set(
+    (expanded ? sorted : sorted.slice(0, SHOWN_BANNERS)).map(({ key }) => key),
+  )
+  // The last count stays on the button while it leaves.
+  const more = useLeaving(hidden > 0 ? [hidden] : [], () => 'more')
+  if (rows.length === 0) return null
+  return (
+    <section className="m-banners m-banners--overlay" aria-label="Notices">
+      {rows.map(({ key, item, present, onClosed }) => (
+        <Reveal
+          key={key}
+          open={present && shown.has(item.key)}
+          onClosed={onClosed}
+          unclipped
+        >
+          {item.node}
+        </Reveal>
+      ))}
+      {more.map(({ key, item, present, onClosed }) => (
+        <Reveal key={key} open={present} onClosed={onClosed} unclipped>
+          <MoreNotices
+            hidden={item}
+            expanded={expanded}
+            setExpanded={setExpanded}
+          />
+        </Reveal>
+      ))}
+    </section>
+  )
+}
+
 /**
  * The page's banners: up to two, most severe first; any more collapse into
- * "+N more notices", which shows them.
+ * "+N more notices", which shows them. With `overlay` they lie over the
+ * page's content, on a surface of their own: each fades in and out in place,
+ * what is below it moving by its height.
  */
 export function Banners({
   items,
+  overlay = false,
 }: {
   items: BannerItem[]
+  overlay?: boolean
 }): JSX.Element | null {
   const [expanded, setExpanded] = useState(false)
+  if (overlay)
+    return (
+      <OverlayBanners
+        items={items}
+        expanded={expanded}
+        setExpanded={setExpanded}
+      />
+    )
   if (items.length === 0) return null
   const sorted = bySeverity(items)
   const hidden = sorted.length - SHOWN_BANNERS
@@ -109,17 +193,11 @@ export function Banners({
         </div>
       ))}
       {hidden > 0 && (
-        <Button
-          variant="plain"
-          size="sm"
-          className="m-banners__more"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((was) => !was)}
-        >
-          {expanded
-            ? 'Show fewer notices'
-            : `+${hidden} more ${hidden === 1 ? 'notice' : 'notices'}`}
-        </Button>
+        <MoreNotices
+          hidden={hidden}
+          expanded={expanded}
+          setExpanded={setExpanded}
+        />
       )}
     </section>
   )

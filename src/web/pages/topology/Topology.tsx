@@ -1,0 +1,333 @@
+// Topology, on the master for managers and administrators: the whole
+// cluster as a map, live. The page fills the window; the map's buttons, the
+// banners and what stands for an empty or failed read lie over it.
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+} from 'react'
+import { asNodeInfo, NODE_PATH } from '../../../shared/api/node.js'
+import { useResource } from '../../hooks/useResource.js'
+import { Page } from '../../layout/Page.js'
+import { useShell } from '../../layout/ShellContext.js'
+import { Banner, type BannerItem } from '../../ui/Banner.js'
+import { Button } from '../../ui/Button.js'
+import { EmptyState } from '../../ui/EmptyState.js'
+import { Skeleton } from '../../ui/Skeleton.js'
+import { PairNodeSheet } from '../admin/nodes/nodeCards.js'
+import { CardError } from '../admin/nodes/parts.js'
+import { roomier } from './camera.js'
+import { Canvas, zoomIn, zoomOut } from './Canvas.js'
+import { Fade } from './Fade.js'
+import { layOut, type Direction } from './layout.js'
+import { mapObjects, sameObject, type MapObject } from './model.js'
+import { Stage, type Limit } from './stage.js'
+import { useTopology } from './useTopology.js'
+
+/** Where the viewer's direction is kept. */
+export const DIRECTION_KEY = 'mason-topology-direction'
+
+/** The viewer's own choice, when they have made one. */
+function keptDirection(): Direction | undefined {
+  try {
+    const kept = localStorage.getItem(DIRECTION_KEY)
+    return kept === 'down' || kept === 'across' ? kept : undefined
+  } catch {
+    // Storage is closed to the page: the choice lasts as long as it does.
+    return undefined
+  }
+}
+
+function keepDirection(direction: Direction): void {
+  try {
+    localStorage.setItem(DIRECTION_KEY, direction)
+  } catch {
+    // As above.
+  }
+}
+
+/** The objects, each as it was while it draws the same, and all of them while none changed. */
+function useSteady(objects: readonly MapObject[]): readonly MapObject[] {
+  const last = useRef(objects)
+  const steady = useMemo(() => {
+    const was = new Map(last.current.map((object) => [object.id, object]))
+    const next = objects.map((object) => {
+      const old = was.get(object.id)
+      return old != null && sameObject(old, object) ? old : object
+    })
+    return next.length === last.current.length &&
+      next.every((object, n) => object === last.current[n])
+      ? last.current
+      : next
+  }, [objects])
+  useEffect(() => {
+    last.current = steady
+  }, [steady])
+  return steady
+}
+
+/** The map's floating buttons. */
+const Tools = memo(function Tools({
+  stage,
+  direction,
+  onTurn,
+}: {
+  stage: Stage
+  direction: Direction
+  onTurn: () => void
+}): JSX.Element {
+  const [limit, setLimit] = useState<Limit>()
+  useLayoutEffect(() => {
+    stage.onLimit = setLimit
+  }, [stage])
+  return (
+    <div className="m-topology__tools" role="group" aria-label="Map view">
+      <Button
+        variant="plain"
+        iconOnly
+        icon="add"
+        label="Zoom in"
+        // Not `disabled`, which would drop the focus of whoever pressed it.
+        aria-disabled={limit === 'in' || undefined}
+        onClick={() => zoomIn(stage)}
+      />
+      <Button
+        variant="plain"
+        iconOnly
+        icon="remove"
+        label="Zoom out"
+        aria-disabled={limit === 'out' || undefined}
+        onClick={() => zoomOut(stage)}
+      />
+      <Button
+        variant="plain"
+        iconOnly
+        icon="fit_screen"
+        label="Fit the whole map"
+        onClick={() => stage.fit()}
+      />
+      <Button
+        variant="plain"
+        iconOnly
+        icon="rotate_90_degrees_ccw"
+        label={
+          direction === 'down'
+            ? 'Turn the map left to right'
+            : 'Turn the map top to bottom'
+        }
+        data-across={direction === 'across' ? '' : undefined}
+        onClick={onTurn}
+      />
+    </div>
+  )
+})
+
+/** The map's shape while its first read is under way: a master and a row under it. */
+function MapLoading(): JSX.Element {
+  return (
+    <div
+      className="m-topology__loading"
+      role="status"
+      aria-label="Loading the topology"
+    >
+      <Skeleton width="4.5rem" height="4.5rem" />
+      <div className="m-topology__row">
+        {Array.from({ length: 4 }, (_, n) => (
+          <div key={n} className="m-topology__shape">
+            <Skeleton width="3.5rem" height="3.5rem" />
+            <Skeleton width="5.5rem" height="0.875rem" />
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+/** A warning over the map, with a way to read again. */
+const warning = (
+  key: string,
+  title: string,
+  retry: () => void,
+): BannerItem => ({
+  key,
+  tone: 'warning',
+  node: (
+    <Banner
+      tone="warning"
+      announce
+      title={title}
+      actions={
+        <Button variant="secondary" size="sm" icon="refresh" onClick={retry}>
+          Retry
+        </Button>
+      }
+    />
+  ),
+})
+
+/** Pairs a node from an empty map. */
+function PairFirst({ onPaired }: { onPaired: () => void }): JSX.Element {
+  const [open, setOpen] = useState(false)
+  const node = useResource(NODE_PATH, asNodeInfo)
+  return (
+    <>
+      <Button
+        variant="primary"
+        icon="lan"
+        aria-haspopup="dialog"
+        onClick={() => setOpen(true)}
+      >
+        Pair a node
+      </Button>
+      <PairNodeSheet
+        open={open}
+        release={node.data?.release}
+        onClose={() => setOpen(false)}
+        onPaired={onPaired}
+      />
+    </>
+  )
+}
+
+/** `/topology`, the master only. */
+export function TopologyPage(): JSX.Element {
+  const { session } = useShell()
+  const read = useTopology()
+  const { topology, devices, budget, names, ready } = read
+  const objects = useSteady(
+    useMemo(
+      () =>
+        topology == null
+          ? []
+          : mapObjects({ topology, devices, budget, names }),
+      [topology, devices, budget, names],
+    ),
+  )
+  const [stage] = useState(() => new Stage())
+  const room = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    stage.bannersReach = (): number => {
+      const map = room.current
+      const banners = map?.parentElement?.querySelector('.m-banners')
+      return map == null || banners == null
+        ? 0
+        : banners.getBoundingClientRect().bottom -
+            map.getBoundingClientRect().top
+    }
+  }, [stage])
+  const [direction, setDirection] = useState(keptDirection)
+  // The first opening draws the map whichever way shows it larger.
+  useLayoutEffect(() => {
+    if (!ready || direction != null || room.current == null) return
+    const { clientWidth: w, clientHeight: h } = room.current
+    const none = new Set<string>()
+    setDirection(
+      roomier(
+        layOut(objects, none, 'down').bounds,
+        layOut(objects, none, 'across').bounds,
+        { w, h },
+      ),
+    )
+  }, [ready, direction, objects])
+  const turn = useCallback(() => {
+    const next = direction === 'across' ? 'down' : 'across'
+    keepDirection(next)
+    setDirection(next)
+  }, [direction])
+
+  const [folded, setFolded] = useState<ReadonlySet<string>>(new Set())
+  const fold = useCallback((id: string) => {
+    setFolded((was) => {
+      const next = new Set(was)
+      if (!next.delete(id)) next.add(id)
+      return next
+    })
+  }, [])
+  const [picked, setPicked] = useState<string | undefined>()
+  // One that has left the cluster is selected no more.
+  const selected = objects.some(({ id }) => id === picked) ? picked : undefined
+
+  const drawn = ready && direction != null
+  const alone = drawn && objects.length === 1
+  const empty = useRef<HTMLDivElement>(null)
+  // The empty state lies under the master, which the map shows above it.
+  useLayoutEffect(() => {
+    stage.cover({
+      top: 0,
+      right: 0,
+      bottom: alone ? (empty.current?.offsetHeight ?? 0) : 0,
+      left: 0,
+    })
+  }, [stage, alone])
+
+  const failed = topology == null ? read.topologyError : undefined
+  const notices: BannerItem[] = []
+  if (topology != null && read.topologyError != null)
+    notices.push(
+      warning(
+        'topology',
+        'The topology could not be read again.',
+        read.reloadTopology,
+      ),
+    )
+  if (topology != null && read.devicesError != null)
+    notices.push(
+      warning('devices', 'Test devices could not be read.', read.reloadDevices),
+    )
+  return (
+    <Page
+      crumbs={[{ label: 'Topology' }]}
+      title="Topology"
+      fill
+      notices={notices}
+    >
+      <div ref={room} className="m-topology">
+        {drawn && (
+          <div className="m-topology__map">
+            <Canvas
+              stage={stage}
+              objects={objects}
+              direction={direction}
+              folded={folded}
+              onFold={fold}
+              selected={selected}
+              onSelect={setPicked}
+              scrolling="auto"
+            />
+            <Tools stage={stage} direction={direction} onTurn={turn} />
+          </div>
+        )}
+        <Fade show={!drawn && failed == null} className="m-topology__middle">
+          <MapLoading />
+        </Fade>
+        <Fade show={failed != null} className="m-topology__middle">
+          <CardError
+            what="The topology"
+            message={failed?.message ?? ''}
+            retry={read.reloadTopology}
+          />
+        </Fade>
+        <Fade show={alone} className="m-topology__empty">
+          <div ref={empty}>
+            <EmptyState
+              title="Only the master so far"
+              actions={
+                session.permissions.includes('nodes.change') && (
+                  <PairFirst onPaired={read.reloadTopology} />
+                )
+              }
+            >
+              Pair a computer with it, and it shows here with its devices and
+              the VMs it runs.
+            </EmptyState>
+          </div>
+        </Fade>
+      </div>
+    </Page>
+  )
+}
