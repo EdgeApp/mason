@@ -70,6 +70,8 @@ export const isBig = (kind: Kind): boolean => BIG.has(kind)
 export type StateGroup = 'free' | 'use' | 'changing' | 'attention' | 'offline'
 
 export interface MapState extends Treatment {
+  /** Its key in the status table, which a `StatePill` takes. */
+  status: string
   group: StateGroup
 }
 
@@ -116,6 +118,7 @@ export const sameObject = (a: MapObject, b: MapObject): boolean =>
 /** A state: its treatment in the status table, the word when it is another, and its group. */
 const state = (key: string, group: StateGroup, word?: string): MapState => ({
   ...statusOf(key),
+  status: key,
   ...(word == null ? {} : { word }),
   group,
 })
@@ -169,7 +172,7 @@ const systemMark = (os: string | undefined): PlatformMarkName | undefined =>
         : 'linux'
 
 /** `macOS 26.1 arm64`: a system, its version and its architecture. */
-const systemLine = (
+export const systemLine = (
   os: string | undefined,
   version: string | undefined,
   arch: string | undefined,
@@ -197,7 +200,7 @@ function given<T extends object>(fields: {
 }
 
 /** A VM's size: the provider's name for it, else its processors and memory. */
-const sizeLine = (
+export const sizeLine = (
   size: string,
   cores: number | undefined,
   memoryGb: number | undefined,
@@ -247,6 +250,9 @@ export interface MapInput {
   /** The holders' names known so far, by their `sub`. */
   names?: Readonly<Record<string, string>> | undefined
 }
+
+/** What an object is, as its details have it: the part of its id that says which, without its kind. */
+export const keyOf = (id: string): string => id.slice(id.indexOf(':') + 1)
 
 /** The names of the holders whose browsers are on the map, once each, in order. */
 export const browserHolders = (
@@ -511,7 +517,11 @@ export function mapObjects({
   for (const device of sorted) {
     const place = places.get(nodeOf(device))
     if (!isBrowser(device) || place == null || place.pool != null) continue
-    const count = offered.get(place.key) ?? { place: place.id, all: 0, used: 0 }
+    const count = offered.get(place.key) ?? {
+      place: place.id,
+      all: 0,
+      used: 0,
+    }
     count.all += 1
     if (device.lease != null) count.used += 1
     offered.set(place.key, count)
