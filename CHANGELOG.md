@@ -3,6 +3,7 @@
 ## Unreleased
 
 - added: On the Nodes page each node's card draws its last hour of load in one graph: CPU and memory against the left scale, upload and download against the right, which follows the bandwidth used from 100 Mbps up. A pointer, a finger or the arrow keys read a moment. CPU, Memory and Network switches over the cards turn lines on and off in every graph.
+- added: The Topology page, first under Cluster, draws the whole cluster as a live map for managers and administrators: the master, its nodes and host, cloud accounts and their pools, VMs, test devices and the browsers in use. It pans, zooms, turns and folds. Selecting an object opens its details beside the map, or in a sheet over its lower part on a phone: its state, lease, last hour of load, facts, what is under it, and a link to the page that has more. Managers see every temporary VM's state, size, load and time left, and what it is for only on their own.
 
 ## 2.19.0 (2026-12-31)
 
