@@ -164,11 +164,29 @@ func (f *fakeDisplay) to(r startRequest) *net.UDPAddr {
 // replay sends the recording's datagrams to r's socket, in order, without
 // its delays. It stops when the test closes the device's socket.
 func (f *fakeDisplay) replay(r startRequest, recs []rtpRecord) {
+	f.replayPaced(r, recs, func(int) bool { return true })
+}
+
+// replayPaced is replay for a test that needs every unit: after the nth
+// unit's last datagram it waits until got(n), so a source that the computer
+// runs late loses none to a full socket buffer. It stops when the test ends.
+func (f *fakeDisplay) replayPaced(r startRequest, recs []rtpRecord, got func(units int) bool) {
+	units := 0
 	for _, rec := range recs {
 		if _, err := f.dev.WriteToUDP(rec.Data, f.to(r)); err != nil {
 			return
 		}
 		time.Sleep(50 * time.Microsecond) // stay inside the socket buffer
+		if isRTCP(rec.Data) || rec.Data[1]&0x80 == 0 {
+			continue
+		}
+		units++
+		for !got(units) {
+			if f.t.Context().Err() != nil {
+				return
+			}
+			time.Sleep(50 * time.Microsecond)
+		}
 	}
 }
 
@@ -306,7 +324,7 @@ func TestSourceReplay(t *testing.T) {
 	if req.DisplayID != 1 || req.ReceiverIP != "127.0.0.1" || req.SenderIP != "127.0.0.1" || req.Audio {
 		t.Fatalf("start %+v", req)
 	}
-	go f.replay(req, recs)
+	go f.replayPaced(req, recs, func(units int) bool { return p.count(capture.Video) >= units })
 	waitFor(t, fmt.Sprintf("every unit (%d)", markers), func() bool {
 		return p.count(capture.Video) == markers
 	})
