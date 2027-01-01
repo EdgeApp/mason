@@ -60,7 +60,8 @@ type Wait = 'transition' | 'animation'
  * `unclipped` it clips only while it moves or is closed, so the shadow of a
  * card in it shows. With `keep` it holds its children while closed too, inert
  * and hidden from assistive tech, for a table whose columns are as wide as
- * what their cells hold.
+ * what their cells hold. With `still`, what it holds as it mounts is drawn at
+ * once under Reduce Motion too, where anything else fades in.
  */
 export function Reveal({
   open,
@@ -68,6 +69,7 @@ export function Reveal({
   reach = false,
   unclipped = false,
   keep = false,
+  still = false,
   children,
 }: {
   open: boolean
@@ -78,12 +80,17 @@ export function Reveal({
   unclipped?: boolean
   /** Holds its children once closed, out of reach. */
   keep?: boolean
+  /** For what a page opens with: no fade until it has been closed. */
+  still?: boolean
   children?: ReactNode
 }): JSX.Element {
   const wrapper = useRef<HTMLDivElement>(null)
   const pad = useRef<HTMLDivElement>(null)
   const last = useRef<ReactNode>(children)
   if (open) last.current = children
+  /** Open ever since it mounted. */
+  const first = useRef(open)
+  if (!open) first.current = false
   const [held, setHeld] = useState(open)
   const wait = useRef<Wait | null>(null)
   const leaving = !open && held
@@ -140,6 +147,7 @@ export function Reveal({
       )}
       data-open={open ? '' : undefined}
       data-leaving={leaving ? '' : undefined}
+      data-still={still && first.current ? '' : undefined}
       onTransitionEnd={onTransitionEnd}
       onAnimationEnd={onAnimationEnd}
     >

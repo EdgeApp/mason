@@ -1,0 +1,913 @@
+// The Topology page in a real browser, on a real master: Chrome driven by
+// Mason's web driver, as src/master/uiAcceptance.test.ts is, with its
+// environment. Skipped unless MASON_WEB_E2E=1. Every machine, device and
+// person in it is made up, and each scenario writes the screenshots and
+// recordings that prove it into MASON_ARTIFACTS.
+//
+// Motion is judged by the page's own clock, slowed to a tenth from here, so
+// that a machine that draws few frames still shows each move's way.
+import assert from 'node:assert/strict'
+import { mkdtempSync, realpathSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import os from 'node:os'
+import path from 'node:path'
+import { after, before, describe, it } from 'mocha'
+import { NODE_MONITOR } from '../node/nodeMonitor.js'
+import { startNode, type RunningNode } from '../node/serve.js'
+import { cluster, type Cluster } from '../test/cluster.js'
+import {
+  fakeEngineBinary,
+  sendFakeFrontEvent,
+  setFakeFrontListing,
+} from '../test/fakeEngine.js'
+import { quietMac } from '../test/fakeMac.js'
+import {
+  connectMason,
+  type MasonDaemon as Daemon,
+} from '../test/masonBrowser.js'
+import { TestCloud } from '../test/testerRig.js'
+import {
+  browser as openBrowser,
+  collectFrames,
+  fill,
+  holds,
+  keepRecording,
+  masterSignIn,
+  pause,
+  press,
+  startFrames,
+  trust,
+  value,
+  type Browser,
+} from '../test/uiBrowser.test.js'
+import { version } from '../version.js'
+import { localOperator } from './roles.js'
+import type { Master } from './runtime.js'
+
+// Replies and frames are read field by field.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Json = any
+
+/** Gives this computer a made-up name, which every node started here says is its own; the answer puts the real one back. */
+const named = (name: string): (() => void) => {
+  const { hostname } = os
+  os.hostname = (): string => name
+  syncBuiltinESMExports()
+  return (): void => {
+    os.hostname = hostname
+    syncBuiltinESMExports()
+  }
+}
+
+const PASSWORD = 'Correct-Horse-9'
+const MAP = "document.querySelector('.m-topology__canvas')"
+const HOUR = 3_600_000
+
+/** An object's button. */
+const object = (id: string): string =>
+  `document.querySelector('[data-object=${JSON.stringify(id)}]')`
+/** Every object's and tray's place on the map, as its style says it, and how much it shows. */
+const PLACES = `
+  const frame = {}
+  for (const e of document.querySelectorAll('[data-object], [data-tray]')) {
+    const [, x, y] = /translate\\((-?[\\d.e-]+)px, (-?[\\d.e-]+)px\\)/.exec(e.style.transform) ?? []
+    frame[e.dataset.object ?? e.dataset.tray] = [Number(x), Number(y), Number(e.style.opacity)]
+  }
+  return frame`
+/** The middle of an object's picture, in the window. */
+const middle = async (
+  b: Browser,
+  id: string,
+): Promise<{ x: number; y: number }> =>
+  JSON.parse(
+    await value(
+      b,
+      `(() => { const r = ${object(id)}.querySelector('.m-topology__plate').getBoundingClientRect(); return JSON.stringify({ x: r.x + r.width / 2, y: r.y + r.height / 2 }) })()`,
+    ),
+  ) as { x: number; y: number }
+
+/** Slows the page's clock to a tenth, for its own frames and moves. */
+const slow = async (b: Browser): Promise<void> => {
+  await b.script(`
+    if (window.masonClock != null) return
+    const real = performance.now.bind(performance)
+    const from = real()
+    window.masonClock = real
+    performance.now = () => from + (real() - from) / 10`)
+}
+const fullSpeed = async (b: Browser): Promise<void> => {
+  await b.script(`
+    if (window.masonClock == null) return
+    performance.now = window.masonClock
+    delete window.masonClock`)
+  await pause(500)
+}
+
+/** The frames of what `act` starts, on the slowed clock: \`ms\` of the page's own time. */
+const slowed = async (
+  b: Browser,
+  act: () => Promise<void>,
+  read = PLACES,
+  ms = 800,
+): Promise<Json[]> => {
+  await slow(b)
+  await startFrames(b, read, ms)
+  await act()
+  const frames = await collectFrames(b)
+  await fullSpeed(b)
+  return frames
+}
+
+/** An object's coordinate went from its first place to its last, further each time, through places between, and never past it. */
+function travels(frames: Json[], id: string, axis: 0 | 1 | 2): void {
+  const series = frames
+    .map((frame) => frame[id]?.[axis] as number | undefined)
+    .filter((at): at is number => at != null && Number.isFinite(at))
+  assert(series.length > 2, `${id} is drawn in ${series.length} frames`)
+  const from = series[0]!
+  const to = series.at(-1)!
+  const span = to - from
+  assert(Math.abs(span) > 0.05, `${id} moves: ${series.join(' ')}`)
+  const share = series.map((at) => (at - from) / span)
+  assert(
+    share.some((part) => part > 0.02 && part < 0.98),
+    `${id} is seen between its places: ${share.join(' ')}`,
+  )
+  for (const [n, part] of share.entries()) {
+    assert(part >= -0.001 && part <= 1.001, `${id} never goes past: ${part}`)
+    assert(n === 0 || part >= share[n - 1]! - 0.001, `${id} goes on`)
+  }
+}
+
+/** Everything on the map is whole in the window, and nothing lies over anything else. */
+const tidy = async (b: Browser, what: string): Promise<void> => {
+  const wrong = JSON.parse(
+    await value(
+      b,
+      `(() => {
+        const map = ${MAP}.getBoundingClientRect()
+        const top = document.querySelector('.m-banners')?.getBoundingClientRect().bottom ?? map.top
+        const all = [...document.querySelectorAll('[data-object]')].map((e) => [e.dataset.object, e.getBoundingClientRect()])
+        const wrong = []
+        for (const [id, r] of all) {
+          if (r.left < map.left || r.top < top || r.right > map.right || r.bottom > map.bottom) wrong.push(id + ' is out of view')
+          for (const [other, o] of all)
+            if (id < other && r.left < o.right - 0.5 && o.left < r.right - 0.5 && r.top < o.bottom - 0.5 && o.top < r.bottom - 0.5) wrong.push(id + ' lies over ' + other)
+        }
+        if (all.length < 1) wrong.push('nothing is drawn')
+        if (document.documentElement.scrollWidth > innerWidth) wrong.push('the page scrolls sideways')
+        return JSON.stringify(wrong)
+      })()`,
+    ),
+  ) as string[]
+  assert.deepEqual(wrong, [], what)
+}
+
+const poolSetting = (name: string, more: Json = {}): Json => ({
+  name,
+  type: 'linux',
+  account: 'example-cloud',
+  region: 'nyc3',
+  size: 's-1vcpu-2gb',
+  image: 'ubuntu-24-04-x64',
+  labels: ['tester', 'builder'],
+  maxNodes: 9,
+  ...more,
+})
+
+describe('The Topology page in a real browser', function () {
+  this.timeout(600_000)
+  const enabled = process.env.MASON_WEB_E2E === '1'
+  const {
+    MASON_TEST_ROOT: parent,
+    MASON_ARTIFACTS: artifacts,
+    MASON_BROWSER_BIN: browserBin,
+    MASON_DAEMON: daemonName,
+    MASON_CLIENT_ROOT: clientRoot,
+  } = process.env
+  let daemon: Daemon
+  let wrapper: string
+  let root: string
+  let unnamed = (): void => undefined
+  const open: Array<() => Promise<void>> = []
+
+  before(async function () {
+    if (!enabled) return this.skip()
+    assert(parent && artifacts && browserBin && daemonName && clientRoot)
+    unnamed = named('example-master')
+    root = mkdtempSync(path.join(realpathSync(parent), 'topology-ui-'))
+    wrapper = path.join(root, 'browser')
+    daemon = await connectMason({
+      root: clientRoot,
+      name: daemonName,
+      bin: process.env.MASON_BIN,
+    })
+  })
+  after(async () => {
+    for (const close of open.reverse()) await close().catch(() => undefined)
+    unnamed()
+  })
+
+  /** The administrator, signed in, at a window size, in a theme. */
+  const signedIn = async (
+    name: string,
+    node: RunningNode,
+    size: string,
+  ): Promise<Browser> => {
+    const b = await openBrowser({ daemon, wrapper }, name, node, size)
+    open.push(b.close)
+    await masterSignIn(b, 'paul', PASSWORD)
+    await holds(b, "location.pathname !== '/sign-in'", 'signed in')
+    await b.script("localStorage.setItem('mason-appearance', 'light')")
+    return b
+  }
+  const drawn = async (b: Browser): Promise<void> => {
+    await holds(b, `${object('master')} != null`, 'the map')
+    await holds(
+      b,
+      "document.querySelector('.m-topology__loading') == null",
+      'the skeleton gone',
+    )
+    await pause()
+  }
+  const record = async (
+    b: Browser,
+    file: string,
+    during: () => Promise<void>,
+  ): Promise<void> => {
+    const name = file.replace(/\.mp4$/, '')
+    await b.command('startRecording', name)
+    try {
+      await during()
+    } finally {
+      await b.command('stopRecording')
+    }
+    keepRecording(name, file)
+  }
+
+  /** A cluster with every kind of object, all of it fake or on this computer. */
+  const wholeCluster = async (
+    name: string,
+  ): Promise<{
+    c: Cluster
+    master: Master
+    cloud: TestCloud
+    /** The devices the engine lists, which \`list\` puts in place and says so. */
+    devices: Json[]
+    list: (event?: string) => void
+    vm: (purpose: string) => Promise<string>
+    boot: (pool: string) => Promise<void>
+    mesh: (node: string) => string
+  }> => {
+    const dir = path.join(root, name)
+    const cloud = new TestCloud(dir)
+    const c = await cluster(path.join(dir, 'cluster'), {
+      engine: { binary: fakeEngineBinary(path.join(root, `${name}-bin`)) },
+      // What this computer is doing is not the test's: see the readings below.
+      master: { monitor: { platform: 'win32' } },
+      workers: ['example-mac', 'example-linux'].map((worker) => ({
+        name: worker,
+        monitor: { platform: 'win32' as const },
+      })),
+      masterOptions: {
+        cloud: {
+          provider: () => cloud,
+          publicAddress: async () => '203.0.113.7',
+          github: () => ({ repository: 'EdgeApp/mason', version }),
+          releaseAssets: async () => [
+            `mason-${version}-linux-x64.tar.gz`,
+            'install.sh',
+          ],
+          tickMs: 200,
+          pairTimeoutMs: 20_000,
+        },
+      },
+    })
+    open.push(async () => {
+      await c.close()
+      await cloud.close()
+    })
+    const master = c.master.master!
+    await c.startHost('example-host')
+    await master.settings.set(localOperator, 'cloudAccounts', {
+      accounts: [
+        {
+          id: 'example-cloud',
+          name: 'Example cloud',
+          provider: 'digitalocean',
+          key: 'dop_v1_' + 'a'.repeat(64),
+        },
+        {
+          id: 'example-farm',
+          name: 'Example farm',
+          provider: 'aws',
+          // AWS's own documented example keys.
+          key: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+          accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+          deviceFarmProject: 'example-project',
+        },
+      ],
+    })
+    await master.settings.set(localOperator, 'cloud', {
+      monthlyBudget: 200,
+      pools: [
+        poolSetting('example-build'),
+        poolSetting('example-browsers', {
+          labels: [],
+          browsers: { generic: 2, gpu: 0, videoDecode: 0, hevc: 0 },
+        }),
+      ],
+    })
+    // Each machine's reading is there from the start: one that came later
+    // would add a line under a name while a scenario measures.
+    const reading = (cpuPercent: number): Json => ({
+      ageMs: 0,
+      cpuPercent,
+      cpuPeakPercent: cpuPercent + 10,
+      load: [1.9, 2.8, 2.4],
+      memoryUsedBytes: 2 * 2 ** 30,
+      memoryTotalBytes: 8 * 2 ** 30,
+      diskUsedBytes: 40e9,
+      diskTotalBytes: 100e9,
+      receivedKbps: 120,
+      sentKbps: 30,
+    })
+    master.nodeMonitors.setOwn(reading(18))
+    for (const [worker, cpu] of [
+      ['example-mac', 42],
+      ['example-linux', 7],
+    ] as const)
+      void master.nodeMonitors.methods().events![NODE_MONITOR]!(
+        reading(cpu),
+        master.registry.link(c.fingerprint(worker))!,
+      )
+    // Device Farm is on for the page to read, and asks AWS nothing.
+    const setting = master.deviceFarmSetting.bind(master)
+    master.deviceFarmSetting = (): ReturnType<typeof setting> => ({
+      ...setting(),
+      account: 'example-farm',
+    })
+    const devices: Json[] = []
+    const home = path.join(c.root, 'master-daemon')
+    const list = (event?: string): void => {
+      setFakeFrontListing(home, devices)
+      if (event != null)
+        sendFakeFrontEvent(home, { type: event, device: 'any' })
+    }
+    list()
+    return {
+      c,
+      master,
+      cloud,
+      devices,
+      list,
+      vm: async (purpose): Promise<string> => {
+        const { id } = await master.testMachines.create(localOperator, {
+          platform: { os: 'ubuntu', version: '24.04' },
+          ttlMinutes: 60,
+          purpose,
+        })
+        return id
+      },
+      boot: async (pool): Promise<void> =>
+        await (
+          master.pools as unknown as {
+            create(pool: Json, installer: Json): Promise<void>
+          }
+        ).create(master.pools.pool(pool), {
+          repository: 'EdgeApp/mason',
+          version,
+        }),
+      mesh: (node): string => {
+        const { meshName } = master.registry.get(c.fingerprint(node))!
+        assert(meshName != null, `${node} has a mesh name`)
+        return meshName
+      },
+    }
+  }
+  const phone = (id: string, node: string, more: Json = {}): Json => ({
+    id: `${id}@${node}`,
+    localId: id,
+    platform: 'ios',
+    kind: 'device',
+    name: `Example ${id}`,
+    model: 'Example 15',
+    state: 'online',
+    ...more,
+  })
+  const web = (id: string, node: string, more: Json = {}): Json =>
+    phone(id, node, {
+      platform: 'web',
+      kind: undefined,
+      name: id,
+      model: undefined,
+      ...more,
+    })
+  const lease = (): Json => ({
+    holder: 'account:1',
+    label: 'example tests',
+    expiresAt: new Date(Date.now() + HOUR).toISOString(),
+  })
+
+  it('T1 the whole cluster is in view with nothing over anything else, both ways and in both themes; it pans, zooms about the pointer, fits, turns and folds', async () => {
+    const { c, master, devices, list, vm, boot, mesh } =
+      await wholeCluster('t1')
+    trust(wrapper, [c.master])
+    const [mac, linux] = [mesh('example-mac'), mesh('example-linux')]
+    devices.push(
+      phone('phone', mac),
+      phone('tablet', mac, { platform: 'ipados', lease: lease() }),
+      phone('robot', linux, { platform: 'android' }),
+      phone('emulator', linux, { platform: 'android', kind: 'emulator' }),
+      phone('df-example', mac, { name: 'Example rented phone' }),
+      web('browser-1', mac, { lease: lease() }),
+      web('browser-2', mac),
+    )
+    list()
+    await vm('example tests')
+    await vm('more example tests')
+    await boot('example-build')
+    await c.until(
+      () => master.pools.machines()[0]?.state === 'ready',
+      30_000,
+      'the pool machine paired',
+    )
+    const b = await signedIn('topology-t1', c.master, '1440x900')
+    await b.open('/projects')
+    await holds(b, "document.querySelector('h1') != null", 'Projects')
+    await b.tap('.m-sidebar a[href="/topology"]')
+    await drawn(b)
+    assert.equal(
+      await value(
+        b,
+        "document.querySelector('.m-sidebar [aria-current=page]').textContent.slice(1)",
+      ),
+      'Topology',
+    )
+    await b.shot('nav-after.png')
+    const direction = "localStorage.getItem('mason-topology-direction')"
+    const isAcross =
+      'document.querySelector(\'[aria-label="Turn the map top to bottom"]\') != null'
+    if ((await value(b, isAcross)) !== 'true')
+      await b.tap('[aria-label="Turn the map left to right"]')
+    await holds(b, isAcross, 'left to right')
+    await pause()
+    await b.tap('[aria-label="Fit the whole map"]')
+    await pause()
+    await tidy(b, 'left to right')
+    await b.shot('topology-wide.png')
+
+    // A drag, a trackpad and the arrows pan; each takes the map with it.
+    const start = await middle(b, 'master')
+    const near = (a: number, z: number, what: string, by = 1): void =>
+      assert(Math.abs(a - z) <= by, `${what}: ${a} is not ${z}`)
+    await b.script(`
+      const send = (on, type, x, y) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'mouse', button: 0, clientX: x, clientY: y }))
+      send(${MAP}, 'pointerdown', 700, 700); send(window, 'pointermove', 760, 660); send(window, 'pointerup', 760, 660)`)
+    await pause(200)
+    let now = await middle(b, 'master')
+    near(now.x, start.x + 60, 'dragged across')
+    near(now.y, start.y - 40, 'dragged up')
+    const wheel = async (fields: string, at = start): Promise<void> => {
+      await b.script(
+        `${MAP}.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: ${at.x}, clientY: ${at.y}, ${fields} }))`,
+      )
+      await pause(200)
+    }
+    await wheel('deltaX: 60, deltaY: -40')
+    now = await middle(b, 'master')
+    near(now.x, start.x, 'scrolled back')
+    near(now.y, start.y, 'scrolled back')
+    await b.script(`${MAP}.focus()`)
+    await b.command('pressKey', { key: 'right' })
+    await pause()
+    near((await middle(b, 'master')).x, start.x - 80, 'the arrow')
+    await b.command('pressKey', { key: 'left' })
+    await pause()
+
+    // Zoomed by a wheel, Control with one, and two fingers, what is under the pointer stays there.
+    const scale = async (): Promise<number> =>
+      Number(
+        await value(
+          b,
+          "/scale\\(([\\d.]+)\\)/.exec(document.querySelector('.m-topology__world').style.transform)[1]",
+        ),
+      )
+    const about = `node:${c.fingerprint('example-mac')}`
+    for (const fields of [
+      'deltaY: -100',
+      'deltaY: 100',
+      'deltaY: -20, ctrlKey: true',
+      'deltaY: 20, ctrlKey: true',
+    ]) {
+      const at = await middle(b, about)
+      const was = await scale()
+      await wheel(fields, at)
+      const then = await middle(b, about)
+      near(then.x, at.x, `under the pointer after ${fields}`)
+      near(then.y, at.y, `under the pointer after ${fields}`)
+      assert.equal(
+        (await scale()) > was,
+        fields.includes('-'),
+        `the zoom after ${fields}`,
+      )
+    }
+    const spot = await middle(b, about)
+    const unpinched = await scale()
+    await b.script(`
+      const send = (on, type, id, x) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: id, pointerType: 'touch', button: 0, clientX: x, clientY: ${spot.y} }))
+      send(${MAP}, 'pointerdown', 1, ${spot.x - 50}); send(${MAP}, 'pointerdown', 2, ${spot.x + 50})
+      for (let n = 1; n <= 10; n++) { send(window, 'pointermove', 1, ${spot.x - 50} - n * 3); send(window, 'pointermove', 2, ${spot.x + 50} + n * 3) }
+      send(window, 'pointerup', 1, 0); send(window, 'pointerup', 2, 0)`)
+    await pause(200)
+    near((await middle(b, about)).x, spot.x, 'between two fingers')
+    near(await scale(), Math.min(2.5, unpinched * 1.6), 'pinched', 0.02)
+    await b.tap('[aria-label="Zoom out"]')
+    await pause()
+    assert((await scale()) < unpinched * 1.6)
+    await b.tap('[aria-label="Fit the whole map"]')
+    await pause()
+    await tidy(b, 'fitted again')
+
+    // Turned, each object passes through places between its old and its new one, and the choice is kept.
+    const turned = await slowed(
+      b,
+      async () => await b.tap('[aria-label="Turn the map top to bottom"]'),
+    )
+    for (const id of [about, 'pool:example-build', 'account:example-cloud']) {
+      travels(turned, id, 0)
+      travels(turned, id, 1)
+    }
+    assert.equal(await value(b, direction), 'down')
+    await b.script("localStorage.setItem('mason-appearance', 'dark')")
+    await b.open('/topology')
+    await drawn(b)
+    assert.equal(await value(b, direction), 'down')
+    assert.equal(await value(b, isAcross), 'false')
+    await tidy(b, 'top to bottom')
+    await b.shot('topology-dark-down.png')
+
+    // Folded and opened, the pressed object stays where it is on every frame.
+    const STILL = `const r = ${object('account:example-cloud')}.querySelector('.m-topology__plate').getBoundingClientRect(); return { x: r.x, y: r.y }`
+    const fold = '[data-fold="account:example-cloud"]'
+    for (const [label, count] of [
+      ['Show', 0],
+      ['Hide', 1],
+    ] as const) {
+      const frames = await slowed(b, async () => await b.tap(fold), STILL)
+      const off = frames.map(({ x, y }) =>
+        Math.hypot(x - frames[0].x, y - frames[0].y),
+      )
+      assert(
+        off.every((by) => by <= 1),
+        `the pressed object stays put: off by ${off.map((by) => by.toFixed(1)).join(' ')}`,
+      )
+      await holds(
+        b,
+        `document.querySelector('${fold}').ariaLabel.startsWith('${label}') && document.querySelectorAll('[data-object="pool:example-build"]').length === ${count}`,
+        `${label} it`,
+      )
+    }
+
+    // Focus on something out of view brings it in.
+    for (let n = 0; n < 6; n++) await b.tap('[aria-label="Zoom in"]')
+    await pause()
+    await b.script(`${MAP}.focus()`)
+    for (let n = 0; n < 3; n++) {
+      await b.command('pressKey', { key: 'Tab' })
+      await pause()
+      assert.equal(
+        await value(
+          b,
+          `(() => { const r = document.activeElement.getBoundingClientRect(); const m = ${MAP}.getBoundingClientRect(); return r.left >= m.left - 1 && r.top >= m.top - 1 && r.right <= m.right + 1 && r.bottom <= m.bottom + 1 })()`,
+        ),
+        'true',
+        'the focused object is in view',
+      )
+    }
+
+    // The map in motion, at its own speed.
+    await b.script("localStorage.setItem('mason-appearance', 'light')")
+    await b.open('/projects')
+    await holds(b, "document.querySelector('h1') != null", 'Projects')
+    await record(b, 'topology-move.mp4', async () => {
+      await pause(600)
+      await b.tap('.m-sidebar a[href="/topology"]')
+      await drawn(b)
+      await b.script(`
+        const send = (on, type, x, y) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'mouse', button: 0, clientX: x, clientY: y }))
+        send(${MAP}, 'pointerdown', 700, 700)
+        let n = 0
+        const go = () => { n += 1; send(window, 'pointermove', 700 + 120 * Math.sin(n / 12), 700 + 40 * Math.sin(n / 6)); if (n < 76) requestAnimationFrame(go); else send(window, 'pointerup', 700, 700) }
+        go()`)
+      await pause(2000)
+      await b.tap('[aria-label="Fit the whole map"]')
+      await pause(800)
+      for (let n = 0; n < 5; n++) {
+        await b.tap('[aria-label="Zoom out"]')
+        await pause(450)
+      }
+      await pause(600)
+      for (let n = 0; n < 5; n++) {
+        await b.tap('[aria-label="Zoom in"]')
+        await pause(450)
+      }
+      await b.tap(fold)
+      await pause(1200)
+      await b.tap(fold)
+      await pause(1200)
+      await b.tap('[aria-label="Turn the map left to right"]')
+      await pause(1500)
+    })
+
+    // A phone, and text twice the size.
+    const narrow = await signedIn('topology-t1-narrow', c.master, '390x844')
+    await narrow.open('/topology')
+    await narrow.script(
+      "document.documentElement.style.scrollbarWidth = 'none'",
+    )
+    await drawn(narrow)
+    await tidy(narrow, 'on a phone')
+    assert.equal(
+      await value(
+        narrow,
+        "getComputedStyle(document.querySelector('.m-topbar__title')).visibility + document.querySelector('.m-topbar__title').textContent",
+      ),
+      'visibleTopology',
+    )
+    await narrow.shot('topology-narrow.png')
+    for (const page of [b, narrow]) {
+      await page.script("document.documentElement.style.fontSize = '200%'")
+      await pause()
+      assert.equal(
+        await value(
+          page,
+          `document.documentElement.scrollWidth <= innerWidth && ${MAP}.getBoundingClientRect().height > 200`,
+        ),
+        'true',
+        'text at 200%',
+      )
+    }
+  })
+
+  it('T2 what changes in the cluster changes on the map with no reload: a lease, a VM, a pool machine, a phone prepared, browsers and a rented phone', async () => {
+    const { c, master, cloud, devices, list, vm, boot, mesh } =
+      await wholeCluster('t2')
+    trust(wrapper, [c.master])
+    const mac = mesh('example-mac')
+    const mine = phone('phone', mac)
+    const preparing = phone('second', mac, { prep: { state: 'preparing' } })
+    const own = web('browser-1', mac)
+    devices.push(mine, preparing, own)
+    list()
+    const b = await signedIn('topology-t2', c.master, '1440x900')
+    await b.open('/topology')
+    await drawn(b)
+    await b.script('window.masonSamePage = true')
+    const id = (device: Json): string => `device:${device.id}`
+    const label = (of: string): string => `${object(of)}?.ariaLabel ?? ''`
+    const says = async (of: string, word: string): Promise<void> =>
+      await holds(b, `(${label(of)}).includes(', ${word}')`, `${of}: ${word}`)
+
+    // A phone finishes preparing, which the engine sends no event for.
+    await says(id(preparing), 'Preparing')
+    delete preparing.prep
+    list()
+    await says(id(preparing), 'Free')
+
+    await record(b, 'topology-live.mp4', async () => {
+      await pause(500)
+      await says(id(mine), 'Free')
+      mine.lease = lease()
+      list('lease.granted')
+      await says(id(mine), 'Taken')
+      await pause(800)
+
+      // A VM grows from its pool, its neighbours making room, and goes again.
+      let made = ''
+      const grown = await slowed(
+        b,
+        async () => {
+          made = `vm:${await vm('example tests')}`
+          await holds(b, `${object(made)} != null`, 'the VM')
+        },
+        PLACES,
+        1200,
+      )
+      travels(grown, made, 2)
+      travels(grown, `tray:pool:example-build:vm:temporary`, 2)
+      await holds(b, `Number(${object(made)}.style.opacity) === 1`, 'grown')
+      await says(made, 'Ready')
+      const left = await slowed(
+        b,
+        async () => {
+          master.testMachines.destroy(localOperator, made.slice(3))
+          await holds(
+            b,
+            `!(Number(${object(made)}?.style.opacity ?? 0) === 1)`,
+            'it leaves',
+          )
+        },
+        PLACES,
+        1200,
+      )
+      travels(left, made, 2)
+      await holds(b, `${object(made)} == null`, 'the VM gone')
+      await pause(500)
+
+      // A pool's machine pairs and changes where it stands.
+      cloud.bootDelayMs = 4_000
+      const making = boot('example-build')
+      await holds(
+        b,
+        `document.querySelector('[data-kind=machine]') != null`,
+        'the machine being made',
+      )
+      const machine = await value(
+        b,
+        "document.querySelector('[data-kind=machine]').dataset.object",
+      )
+      await b.script(`window.masonMachine = ${object(machine)}`)
+      await making
+      await says(machine, 'Ready')
+      assert.equal(
+        await value(b, `${object(machine)} === window.masonMachine`),
+        'true',
+        'the same object, in place',
+      )
+      await pause(500)
+
+      // A rented phone comes under its account, and goes.
+      const rented = phone('df-example', mac, { name: 'Example rented phone' })
+      const came = await slowed(b, async () => {
+        devices.push(rented)
+        list('device.added')
+        await holds(b, `${object(id(rented))} != null`, 'the rented phone')
+      })
+      travels(came, id(rented), 2)
+      assert.equal(
+        await value(
+          b,
+          `document.querySelector('[data-tray="tray:account:example-farm:device:temporary"]') != null`,
+        ),
+        'true',
+        'in its account’s dashed tray',
+      )
+      await pause(800)
+      devices.splice(devices.indexOf(rented), 1)
+      list('device.removed')
+      await holds(b, `${object(id(rented))} == null`, 'the rented phone gone')
+      await pause(500)
+    })
+
+    // A browser leased on a node joins that node's Browsers; one on a pool's machine, its pool.
+    const browsers = `browsers:${c.fingerprint('example-mac')}`
+    own.lease = lease()
+    list('lease.granted')
+    await holds(
+      b,
+      `${object(id(own))} != null && ${object(browsers)}.textContent.includes('1 of 1 in use')`,
+      'the browser on its node',
+    )
+    await boot('example-browsers')
+    const pooled = await c.until(
+      () =>
+        master.pools
+          .machines()
+          .find(
+            (machine: Json) =>
+              machine.pool === 'example-browsers' && machine.fingerprint,
+          ) as Json,
+      30_000,
+      'the browser machine paired',
+    )
+    const other = web(
+      'browser-2',
+      master.registry.get(pooled.fingerprint)!.meshName!,
+      { lease: lease() },
+    )
+    devices.push(other)
+    list('lease.granted')
+    await holds(
+      b,
+      `document.querySelector('[data-tray="tray:pool:example-browsers:browser:temporary"]') != null && ${object(id(other))} != null`,
+      'the browser in its pool',
+    )
+    await says(id(other), 'Taken')
+    assert.equal(await value(b, 'window.masonSamePage'), 'true', 'no reload')
+  })
+
+  it('T3 only a master: its empty state, and a node paired from it; an engine that stops and a read that fails say so over the map, which stays', async () => {
+    const c = await cluster(path.join(root, 't3', 'cluster'), {
+      engine: { binary: fakeEngineBinary(path.join(root, 't3-bin')) },
+    })
+    open.push(async () => await c.close())
+    trust(wrapper, [c.master])
+    const master = c.master.master!
+    setFakeFrontListing(path.join(c.root, 'master-daemon'), [])
+    const b = await signedIn('topology-t3', c.master, '1440x900')
+    await b.open('/topology')
+    await drawn(b)
+    await b.visible('Only the master so far')
+    assert.equal(
+      await value(
+        b,
+        `${object('master')}.getBoundingClientRect().bottom < document.querySelector('.m-topology__empty .m-empty').getBoundingClientRect().top`,
+      ),
+      'true',
+      'the empty state is below the master',
+    )
+    await b.shot('topology-empty.png')
+
+    // A worker waits to be paired, and is, from the map.
+    named('example-node')
+    const worker = await startNode(
+      {
+        role: 'worker',
+        data: path.join(root, 't3', 'example-node'),
+        port: 0,
+        linkPort: 0,
+        listen: '127.0.0.1',
+        heartbeatMs: 0,
+        workerOptions: { systemRun: quietMac(), vmHost: null },
+      },
+      () => undefined,
+    )
+    open.push(async () => await worker.close())
+    await press(b, 'Pair a node')
+    await b.visible('It prints the pairing key.')
+    const field = async (words: string): Promise<string> =>
+      `#${await value(b, `[...document.querySelectorAll('dialog[open] label')].find((e) => e.textContent.startsWith(${JSON.stringify(words)})).htmlFor`)}`
+    await fill(
+      b,
+      (await field('Address and port')).replace(/:/g, '\\:'),
+      `127.0.0.1:${worker.link!.port}`,
+    )
+    await fill(
+      b,
+      (await field('Pairing key')).replace(/:/g, '\\:'),
+      worker.pairing!.key()!,
+    )
+    const grown = await slowed(
+      b,
+      async () => {
+        await press(b, 'Pair node', 'dialog[open]')
+        await holds(
+          b,
+          "document.querySelector('[data-kind=node]') != null",
+          'the node',
+        )
+      },
+      PLACES,
+      2500,
+    ).catch(async (error: unknown) => {
+      await b.shot('topology-pair-failed.png')
+      throw error
+    })
+    const node = `node:${master.registry.list()[0]!.fingerprint}`
+    travels(grown, node, 2)
+    await b.gone('Only the master so far')
+
+    // The engine stops, then the read fails too: a banner each, over a map that stays.
+    const TITLES =
+      "[...document.querySelectorAll('.m-banners--overlay .m-grow[data-open] .m-banner__title')].map((e) => e.textContent).join('|')"
+    const ENGINE = 'Test devices could not be read.'
+    const READ = 'The topology could not be read again.'
+    const box = `JSON.stringify(${object('master')}.getBoundingClientRect())`
+    const still = await value(b, box)
+    const engine = c.master.engine!
+    const monitors = master.nodeMonitors
+    const readings = monitors.own.bind(monitors)
+    await record(b, 'topology-banner.mp4', async () => {
+      await pause(500)
+      await engine.stop()
+      sendFakeFrontEvent(path.join(c.root, 'master-daemon'), {
+        type: 'device.updated',
+        device: 'any',
+      })
+      await holds(b, `(${TITLES}).includes('${ENGINE}')`, 'the engine’s banner')
+      await pause(900)
+      monitors.own = (): never => {
+        throw new Error('Example failure')
+      }
+      await holds(b, `(${TITLES}).includes('${READ}')`, 'the read’s banner')
+      await pause(900)
+      assert.equal(await value(b, box), still, 'the map stays where it is')
+      assert.equal(await value(b, `${object(node)} != null`), 'true')
+      monitors.own = readings
+      // Pressed as a person does: the banners lie over the map, and take the press.
+      await b.script(
+        `[...document.querySelectorAll('.m-banner')].find((e) => e.textContent.includes('${READ}')).querySelector('button').id = 'example-retry'`,
+      )
+      await b.tap('#example-retry')
+      await holds(b, `!(${TITLES}).includes('${READ}')`, 'read again')
+      await pause(900)
+      // Stopped for good by `stop`, until it is let start.
+      ;(engine as unknown as { stopping: boolean }).stopping = false
+      engine.start()
+      await holds(b, `!(${TITLES}).includes('${ENGINE}')`, 'the engine back')
+      await pause(900)
+    })
+    assert.equal(await value(b, box), still)
+  })
+})
