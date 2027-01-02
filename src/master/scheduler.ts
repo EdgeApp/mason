@@ -62,6 +62,7 @@ import type { AppleXcode } from './apple/developerDownloads.js'
 import type { NodeType } from './nodeTypes.js'
 import type { Artifacts } from './artifacts.js'
 import type { BuildNumbers } from './buildNumbers.js'
+import { REPLACED, TIMED_OUT, type CommitStatuses } from './commitStatuses.js'
 import type { MasterDatabase } from './database.js'
 import { allowRole } from './permissions.js'
 import { Forbidden, type Actor } from './roles.js'
@@ -105,8 +106,6 @@ const terminalJob = [
 const failures = ['failed', 'timed_out', 'interrupted']
 /** Extra time past a stage's own timeout before the master gives up on a silent worker. */
 const GRACE_MS = 60_000
-/** How a run that passed its workflow timeout is recorded. */
-const TIMED_OUT = 'The run passed its workflow timeout'
 
 export class RunRefused extends Error {}
 
@@ -142,6 +141,8 @@ export interface SchedulerOptions {
   jobs: Jobs
   /** Decides the pushes that arrive while a branch is busy, and keeps the triggers each setup records. */
   pushes?: Pushes
+  /** Records what each run says of its commit, for GitHub. */
+  statuses?: Pick<CommitStatuses, 'record'>
   buildNumbers: BuildNumbers
   registry: NodeRegistry
   mirrors: Mirrors
@@ -1531,10 +1532,7 @@ export class Scheduler {
       )
     if (workflow.concurrency.cancelPrevious)
       for (const other of others.filter(older))
-        this.cancel(
-          String(other.id),
-          'Cancelled by a newer run in its concurrency group',
-        )
+        this.cancel(String(other.id), REPLACED)
     else if (
       others.some((other) => other.status === 'running' || older(other))
     ) {
@@ -1564,6 +1562,7 @@ export class Scheduler {
             )
             .run(id, stage.name, position, stage.kind)
       })
+      this.options.statuses?.record(id)
     })
     this.options.master.change('job', id)
     this.run(this.job(id)!)
@@ -2992,11 +2991,14 @@ export class Scheduler {
     status: string,
     reason?: string,
   ): void {
-    this.db
-      .prepare(
-        'UPDATE job_stages SET status=?,reason=?,finished=? WHERE job_id=? AND name=?',
-      )
-      .run(status, reason ?? null, this.now(), job, name)
+    this.options.master.transaction(() => {
+      this.db
+        .prepare(
+          'UPDATE job_stages SET status=?,reason=?,finished=? WHERE job_id=? AND name=?',
+        )
+        .run(status, reason ?? null, this.now(), job, name)
+      this.options.statuses?.record(job)
+    })
     this.unlock(job, name)
     this.release(job, name, `the stage ${status}`)
     this.placement.drop(job, name)
@@ -3087,18 +3089,21 @@ export class Scheduler {
       this.poke()
       return
     }
-    this.db
-      .prepare(
-        'UPDATE job_stages SET status=?,finished=?,reason=?,output=? WHERE job_id=? AND name=?',
-      )
-      .run(
-        report.status,
-        this.now(),
-        report.reason ?? null,
-        report.value === undefined ? null : JSON.stringify(report.value),
-        job,
-        name,
-      )
+    this.options.master.transaction(() => {
+      this.db
+        .prepare(
+          'UPDATE job_stages SET status=?,finished=?,reason=?,output=? WHERE job_id=? AND name=?',
+        )
+        .run(
+          report.status,
+          this.now(),
+          report.reason ?? null,
+          report.value === undefined ? null : JSON.stringify(report.value),
+          job,
+          name,
+        )
+      this.options.statuses?.record(job)
+    })
     if (report.exitCode != null)
       this.db
         .prepare('UPDATE jobs SET exit_code=? WHERE id=?')
@@ -3128,37 +3133,40 @@ export class Scheduler {
   private finishJob(id: string, status: string, reason?: string): void {
     const job = this.job(id)
     if (job == null || terminalJob.includes(String(job.status))) return
-    this.db
-      .prepare(
-        'UPDATE jobs SET status=?,finished=?,reason=COALESCE(reason,?) WHERE id=?',
-      )
-      .run(status, this.now(), reason ?? null, id)
-    this.db.prepare('DELETE FROM resource_locks WHERE job_id=?').run(id)
-    this.release(id, undefined, `the run ${status}`)
-    this.placement.drop(id)
-    this.forgetHeld(id)
-    this.forgetSigning(id)
-    this.listings.delete(id)
-    this.probes.delete(id)
-    this.options.artifacts?.release(id)
-    // A stage still running when its run fails (its pass threw) is asked
-    // to stop; it keeps its slot until its worker reports.
-    for (const row of this.stages(id))
-      if (row.status === 'running' || row.status === 'preparing')
-        this.cancelStage(id, String(row.name))
-      else if (row.status === 'queued' || row.status === 'awaiting_approval')
-        this.db
-          .prepare(
-            'UPDATE job_stages SET status=?,finished=? WHERE job_id=? AND name=?',
-          )
-          .run(
-            row.name === SETUP ? 'cancelled' : 'skipped',
-            this.now(),
-            id,
-            String(row.name),
-          )
-    if (status === 'succeeded' && job.trigger === 'push')
-      this.options.jobs.succeeded(id)
+    this.options.master.transaction(() => {
+      this.db
+        .prepare(
+          'UPDATE jobs SET status=?,finished=?,reason=COALESCE(reason,?) WHERE id=?',
+        )
+        .run(status, this.now(), reason ?? null, id)
+      this.db.prepare('DELETE FROM resource_locks WHERE job_id=?').run(id)
+      this.release(id, undefined, `the run ${status}`)
+      this.placement.drop(id)
+      this.forgetHeld(id)
+      this.forgetSigning(id)
+      this.listings.delete(id)
+      this.probes.delete(id)
+      this.options.artifacts?.release(id)
+      // A stage still running when its run fails (its pass threw) is asked
+      // to stop; it keeps its slot until its worker reports.
+      for (const row of this.stages(id))
+        if (row.status === 'running' || row.status === 'preparing')
+          this.cancelStage(id, String(row.name))
+        else if (row.status === 'queued' || row.status === 'awaiting_approval')
+          this.db
+            .prepare(
+              'UPDATE job_stages SET status=?,finished=? WHERE job_id=? AND name=?',
+            )
+            .run(
+              row.name === SETUP ? 'cancelled' : 'skipped',
+              this.now(),
+              id,
+              String(row.name),
+            )
+      if (status === 'succeeded' && job.trigger === 'push')
+        this.options.jobs.succeeded(id)
+      this.options.statuses?.record(id)
+    })
     this.options.master.change('job', id)
     // A push that arrived while this run was busy builds now, not at the next poll.
     if (job.trigger === 'push')
@@ -3412,17 +3420,20 @@ export class Scheduler {
       stage?.approval?.params ?? {},
       decision.params ?? {},
     )
-    this.db
-      .prepare(
-        "UPDATE job_stages SET status='succeeded',finished=?,output=?,approval=? WHERE job_id=? AND name=?",
-      )
-      .run(
-        this.now(),
-        JSON.stringify({ approver: actor.label, params }),
-        JSON.stringify({ approver: actor.label, params, at: this.now() }),
-        id,
-        name,
-      )
+    this.options.master.transaction(() => {
+      this.db
+        .prepare(
+          "UPDATE job_stages SET status='succeeded',finished=?,output=?,approval=? WHERE job_id=? AND name=?",
+        )
+        .run(
+          this.now(),
+          JSON.stringify({ approver: actor.label, params }),
+          JSON.stringify({ approver: actor.label, params, at: this.now() }),
+          id,
+          name,
+        )
+      this.options.statuses?.record(id)
+    })
     this.options.master.change('job', id)
     this.poke()
   }

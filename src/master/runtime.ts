@@ -35,6 +35,7 @@ import { allow } from './permissions.js'
 import { localOperator, type Actor } from './roles.js'
 import { clearSetting, Settings, type SettingValue } from './settings.js'
 import { BuildNumbers } from './buildNumbers.js'
+import { CommitStatuses } from './commitStatuses.js'
 import { GitHub, storedConnection, type GitHubOptions } from './github.js'
 import { Jobs } from './jobs.js'
 import { gitHeadLister, Poller, type HeadLister } from './poller.js'
@@ -426,6 +427,8 @@ export class Master {
   readonly jobs: Jobs
   readonly buildNumbers: BuildNumbers
   readonly github: GitHub
+  /** The results of runs that GitHub shows on their commits. */
+  readonly commitStatuses: CommitStatuses
   readonly poller: Poller
   readonly pushes: Pushes
   readonly mirrors: Mirrors
@@ -686,6 +689,15 @@ export class Master {
       options.github,
       this.database.now,
     )
+    this.commitStatuses = new CommitStatuses({
+      master: this.database,
+      github: this.github,
+      origin: (): string | undefined => {
+        const origin = this.settings.value('host')?.origin
+        return typeof origin === 'string' ? origin : undefined
+      },
+      log: (line): void => (options.log ?? console.log)(line),
+    })
     this.settings.register('github', this.github.area())
     this.settings.register('buildNumbers', {
       validate: (input) => ({
@@ -839,6 +851,7 @@ export class Master {
       projects: this.projects,
       jobs: this.jobs,
       pushes: this.pushes,
+      statuses: this.commitStatuses,
       buildNumbers: this.buildNumbers,
       registry: this.registry,
       mirrors: this.mirrors,
@@ -893,7 +906,12 @@ export class Master {
       },
       now: this.database.now,
     })
-    this.retention = new Retention(this.database, this.scheduler, this.stashes)
+    this.retention = new Retention(
+      this.database,
+      this.scheduler,
+      this.stashes,
+      this.commitStatuses,
+    )
     this.settings.register('nodeTypes', {
       validate: nodeTypesSetting,
       redact: (value) => nodeTypesView(value) as unknown as SettingValue,
@@ -1794,6 +1812,7 @@ export class Master {
       pending.unref()
     })
     this.scheduler.start()
+    this.commitStatuses.start()
     this.retention.start()
     this.updates.start()
     this.hosts.start()
@@ -2207,6 +2226,7 @@ export class Master {
     this.apple.stop()
     await this.poller.close()
     await this.scheduler.stop()
+    await this.commitStatuses.stop()
   }
 
   configured(): boolean {
@@ -2267,6 +2287,7 @@ export class Master {
       ...(ca == null ? [] : [ca]),
       ...this.deviceFarm.notices(),
       ...this.logShipping.notices(),
+      ...this.commitStatuses.notices(),
     ]
   }
 

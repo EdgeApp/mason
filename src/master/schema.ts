@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 65
+export const MASTER_SCHEMA = 66
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1217,6 +1217,30 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     // Replaying an older schema number keeps the column in place.
     if (!columns.some((column) => column.name === 'made_with'))
       db.exec('ALTER TABLE cloud_machines ADD COLUMN made_with TEXT')
+  },
+  // 66: what each run says for each context of its commit on GitHub, and
+  // what GitHub is to show for it. A status with a `next_attempt` is still
+  // to be sent; `posted` is what GitHub took last.
+  (db): void => {
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS commit_results (
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      commit_sha TEXT NOT NULL, context TEXT NOT NULL, run TEXT NOT NULL,
+      created INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','success','failure','error')),
+      description TEXT NOT NULL, changed_at INTEGER NOT NULL,
+      PRIMARY KEY(project_id, commit_sha, context, run)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS commit_statuses (
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      commit_sha TEXT NOT NULL, context TEXT NOT NULL, run TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','success','failure','error')),
+      description TEXT NOT NULL, posted TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER, changed_at INTEGER NOT NULL,
+      PRIMARY KEY(project_id, commit_sha, context)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS commit_statuses_due
+      ON commit_statuses(next_attempt) WHERE next_attempt IS NOT NULL;`)
   },
 ]
 
