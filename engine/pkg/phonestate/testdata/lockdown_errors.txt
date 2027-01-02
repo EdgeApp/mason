@@ -1,0 +1,12 @@
+# kind<TAB>the error a listing gets when it cannot read an iPhone
+# The first is a real phone's of 2027-01-01. The rest are the texts go-ios
+# v1.0.131 and Go's crypto/tls build for the other failures.
+unreachable	failed to get device info: Lockdown connection failed with: Failed connecting to Lockdown with error code:3
+untrusted	failed to get device info: could not retrieve PairRecord with error: ReadPair failed with errorcode '2', is the device paired?
+untrusted	failed to get device info: could not retrieve PairRecord with error: ReadPair failed with errorcode '0', is the device paired?
+untrusted	failed to get device info: StartSession failed: {EnableSessionSSL:false Request: SessionID:} error: tls: failed to find any PEM data in certificate input
+other	failed to get device info: Lockdown connection failed with: Failed connecting to Lockdown with error code:2
+other	failed to get device info: Lockdown connection failed with: Failed connecting to Lockdown with error code:30
+other	failed to get device info: could not retrieve PairRecord with error: Error reading PairRecord: EOF
+other	failed to get device info: USBMuxConnection failed with: dial unix /var/run/usbmuxd: connect: connection refused
+other	failed to get device info: Read: failed to read message length: EOF

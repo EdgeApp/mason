@@ -69,6 +69,8 @@ testdata/
 !/pkg/capture/coredevice/testdata/
 # Mason's engine: what an Android phone prints about its Wi-Fi interfaces, and a stub phone
 !/pkg/hubd/testdata/
+# Mason: phonestate's fixtures, phones' answers with made-up identifiers
+!/pkg/phonestate/testdata/
 docs_local/
 research/
 examples/
