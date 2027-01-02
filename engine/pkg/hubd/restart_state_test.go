@@ -278,7 +278,7 @@ func TestRestartFacts_WrittenWhileRead(t *testing.T) {
 					t.Errorf("read %+v", read.phones)
 				}
 				d := faulty(factsPixel, "offline", phonestate.FaultUnreachable)
-				if f.fill(&d); !strings.HasPrefix(d.Name, "Pixel ") {
+				if f.of(d.ID).fill(&d); !strings.HasPrefix(d.Name, "Pixel ") {
 					t.Errorf("listed as %+v", d)
 				}
 			}

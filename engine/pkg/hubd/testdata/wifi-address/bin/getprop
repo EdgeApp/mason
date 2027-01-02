@@ -3,6 +3,7 @@ case "$1" in
 ro.product.model) echo 'Stub Phone' ;;
 ro.build.version.release) echo 17 ;;
 ro.build.version.sdk) echo 37 ;;
-sys.boot_completed) echo 1 ;;
+sys.boot_completed) if [ -e "$STUB_PHONE/booting" ]; then echo; else echo 1; fi ;;
+sys.user.0.ce_available) if [ -e "$STUB_PHONE/locked" ]; then echo false; else echo true; fi ;;
 *) echo ;;
 esac

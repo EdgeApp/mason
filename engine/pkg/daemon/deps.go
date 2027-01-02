@@ -125,8 +125,11 @@ type RemoteDriver interface {
 }
 
 // MockProps is what MAESTRO_D_MOCK_DEVICE_PROPS gives a mock beyond its
-// listing: an IPv4 address and a fixed preparation state.
+// listing: an IPv4 address, a fixed preparation state and how a restart ends.
 type MockProps struct {
 	Address string
 	Prep    *DevicePrep
+	// Restart is the outcome of a restart of it (RestartOK, …). A mock
+	// without one is not restarted.
+	Restart string
 }

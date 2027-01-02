@@ -245,6 +245,26 @@ var answerEvents = []answerEvent{
 		a.settled()
 		return true
 	}},
+	{"a restart does not bring it back", true, func(a *answersRun) bool {
+		if a.away || a.private {
+			return false
+		}
+		p := a.s.prep
+		a.s.leaseMu.Lock()
+		h, e := p.takeRestartLocked(restartAsk{d: prepIPhone, lease: a.lease, by: daemon.RestartByPerson}, true)
+		a.s.leaseMu.Unlock()
+		if e != nil {
+			a.t.Errorf("no restart: %v", e)
+			return false
+		}
+		p.observe(nil, true) // nothing lists it meanwhile
+		p.endRestart(h, restartEnd{outcome: daemon.RestartFailed, reason: "it was not back", step: daemon.PrepStepRestart})
+		p.runs.done()
+		if a.broken == "" {
+			a.broken = realDest
+		}
+		return true
+	}},
 	{"wake fails", true, func(a *answersRun) bool {
 		if a.away || a.private || a.broken != "" {
 			return false

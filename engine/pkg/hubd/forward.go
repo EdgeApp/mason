@@ -818,6 +818,10 @@ func (s *Server) handleCreateForward(w http.ResponseWriter, r *http.Request, e *
 	// The request's id, not e.device: a restored emulator lease names the
 	// serial from before the restart.
 	id := r.PathValue("id")
+	if e := s.restartRefusal(id); e != nil {
+		s.refuse(w, r, id, e)
+		return
+	}
 	d, listed := s.Registry().Lookup(id)
 	if !listed {
 		daemon.WriteError(w, daemon.Errorf(daemon.CodeDeviceNotFound, "device %s is not listed on hub %s", id, s.HubName()))
