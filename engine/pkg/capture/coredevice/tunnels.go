@@ -68,9 +68,9 @@ func (n notOffered) Error() string { return "the device does not offer " + strin
 
 // through runs connect with udid's directory. When a directory known from
 // before does not list the service, as before its developer disk image was
-// mounted, it reads the directory again; with again, also when connect
-// fails.
-func (t *tunnels) through(ctx context.Context, find endpointFinder, udid, service string, again bool, connect func(knownDirectory) error) error {
+// mounted, or connect fails, as when the service moved to another port, it
+// reads the directory again, once.
+func (t *tunnels) through(ctx context.Context, find endpointFinder, udid, service string, connect func(knownDirectory) error) error {
 	stale := 0
 	for {
 		dir, fresh, done, err := t.directoryOf(ctx, find, udid, stale)
@@ -84,7 +84,7 @@ func (t *tunnels) through(ctx context.Context, find endpointFinder, udid, servic
 			err = notOffered(service)
 		}
 		done()
-		if err == nil || fresh || stale != 0 || (offered && !again) {
+		if err == nil || fresh || stale != 0 {
 			return err
 		}
 		logger.Info("coredevice %s: the known service directory failed (%v); reading it again", udid, err)
@@ -232,9 +232,9 @@ func (c *countedConn) Close() error {
 
 // DialDeviceService connects to one of a device's services through its
 // CoreDevice tunnel (iOS and tvOS 17 or later). With bringUp, when there
-// is no tunnel, it asks devicectl to bring one up and looks once more, and
-// a known directory whose port refuses is read again. The
-// bytes on the connection are the service's own.
+// is no tunnel, it asks devicectl to bring one up and looks once more. A
+// known directory whose port refuses is read again, once a dial. The bytes
+// on the connection are the service's own.
 func DialDeviceService(ctx context.Context, udid, name string, bringUp bool) (net.Conn, error) {
 	return dialNamed(ctx, tunnelDialer, udid, name, bringUp)
 }
@@ -243,7 +243,7 @@ func dialNamed(ctx context.Context, d dialer, udid, name string, bringUp bool) (
 	t := tunnelsOf(d)
 	var conn net.Conn
 	dial := func() error {
-		return t.through(ctx, listEndpoints, udid, name, bringUp, func(dir knownDirectory) (err error) {
+		return t.through(ctx, listEndpoints, udid, name, func(dir knownDirectory) (err error) {
 			conn, err = t.dial(ctx, dir, name)
 			return err
 		})

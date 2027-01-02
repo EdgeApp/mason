@@ -87,7 +87,7 @@ func (s *service) Close() {
 // already knew leads nowhere, it reads the directory again.
 func dialService(ctx context.Context, d dialer, find endpointFinder, udid string) (*service, error) {
 	var svc *service
-	err := tunnelsOf(d).through(ctx, find, udid, displayService, true, func(dir knownDirectory) (err error) {
+	err := tunnelsOf(d).through(ctx, find, udid, displayService, func(dir knownDirectory) (err error) {
 		svc, err = connectDisplay(ctx, d, dir)
 		return err
 	})
