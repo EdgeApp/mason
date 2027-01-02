@@ -27,10 +27,12 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/netguard"
 )
 
-// forwardRange is a free block of fwdN ports for a test hub's forwards.
+// forwardRange is a free block of n ports for a test hub's forwards. It is
+// below 32768, where neither Linux nor macOS gives outgoing connections
+// their local ports: one of another test could take a port of the block.
 func forwardRange(t *testing.T, n int) string {
 	t.Helper()
-	for base := 47000 + (os.Getpid()%50)*40; base < 65000; base += n + 7 {
+	for base := 20000 + (os.Getpid()%50)*40; base < 32000; base += n + 7 {
 		free := true
 		for p := base; p < base+n && free; p++ {
 			ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(p))
