@@ -489,7 +489,6 @@ func TestNetworkLogMarks(t *testing.T) {
 	}
 	// A URL that redirects to itself: the pause of the second hop comes before
 	// its event, or after.
-	const itself = `,"redirectHasExtraInfo":false,"redirectResponse":{"url":"http://x/me","status":302,"headers":{}}`
 	for i, early := range []bool{true, false} {
 		id := fmt.Sprint("me", i)
 		g.l.clear()

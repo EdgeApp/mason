@@ -10,6 +10,7 @@ package cdp
 // only posts calls.
 
 import (
+	"container/list"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -20,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	rodcdp "github.com/go-rod/rod/lib/cdp"
@@ -98,6 +100,30 @@ type pausedRequest struct {
 	} `json:"request"`
 }
 
+// maxSettledMarks bounds the marks of settled requests that the log has not
+// heard of. The newest stay.
+const maxSettledMarks = 1000
+
+// heldMark is what the network log is to show of a request that a hold has or
+// had. The interceptor keeps it until the log has heard of the request, and the
+// log from then on. Only the fields above shown never change.
+type heldMark struct {
+	id, url    string // the log's request id
+	redirected bool   // a redirect led to the request
+	name       string // the hold's
+	since      time.Time
+
+	shown *netHold // under the interceptor's mutex
+	// heard says that the log has the mark. It is set under both mutexes, so
+	// either one is enough to read it.
+	heard   bool
+	settled *list.Element // in interceptor.settled: settled, and not heard
+}
+
+func newHeldMark(p *pausedRequest, name string) *heldMark {
+	return &heldMark{id: p.NetworkID, url: p.Request.URL, redirected: p.Redirected != "", name: name, since: time.Now()}
+}
+
 // fetchSession is a tab's CDP session on which interception was turned on.
 type fetchSession struct {
 	id string
@@ -119,16 +145,25 @@ type interceptor struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu       sync.Mutex // never held across a CDP call
+	// mu is never held across a CDP call, nor across one of the log's, which
+	// takes mu under its own.
+	mu       sync.Mutex
 	mocks    []*networkMock
 	blocks   []*networkBlock
 	sessions map[string]*fetchSession
+	// unheard are the marks whose requests the log has not heard of, by request
+	// id, in the order of the pauses: a redirect's hops share one id. settled
+	// are those of them whose hold has ended, oldest first.
+	unheard map[string][]*heldMark
+	settled *list.List // of *heldMark
 }
 
 // startInterceptor has client's reader hand its pauses to a new interceptor.
 func startInterceptor(client *recordingClient, l *networkLog) *interceptor {
-	i := &interceptor{client: client.postingClient, log: l, sessions: map[string]*fetchSession{}}
+	i := &interceptor{client: client.postingClient, log: l, sessions: map[string]*fetchSession{},
+		unheard: map[string][]*heldMark{}, settled: list.New()}
 	i.ctx, i.cancel = context.WithCancel(context.Background())
+	l.holdsFrom(i)
 	client.fetch.Store(i)
 	return i
 }
@@ -219,6 +254,84 @@ func (i *interceptor) paused(s *fetchSession, p *pausedRequest) {
 
 func (i *interceptor) mark(p *pausedRequest, mocked, blocked bool) {
 	i.log.mark(p.NetworkID, p.Request.URL, p.Redirected != "", mocked, blocked)
+}
+
+// setHold puts m in state and has the log show it. It says whether the request
+// is already over. Of two calls at once the log shows the later state, because
+// it asks for it.
+func (i *interceptor) setHold(m *heldMark, state string) (over bool) {
+	i.mu.Lock()
+	m.shown = &netHold{Name: m.name, State: state}
+	if state != holdHeld {
+		ms := time.Since(m.since).Milliseconds()
+		m.shown.HeldMs = &ms
+	}
+	i.awaitLog(m)
+	i.mu.Unlock()
+	over = i.log.holdChanged(m)
+	// Only now is it known whether m still waits for the log.
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for i.settled.Len() > maxSettledMarks {
+		i.dropMark(i.settled.Front().Value.(*heldMark))
+	}
+	return over
+}
+
+// awaitLog keeps m until the log hears of its request. One without a network id
+// it never does. mu is held.
+func (i *interceptor) awaitLog(m *heldMark) {
+	if m.heard || m.id == "" {
+		return
+	}
+	if !slices.Contains(i.unheard[m.id], m) {
+		i.unheard[m.id] = append(i.unheard[m.id], m)
+	}
+	held := m.shown.is(holdHeld)
+	switch {
+	case !held && m.settled == nil:
+		m.settled = i.settled.PushBack(m)
+	case held && m.settled != nil: // the browser refused the release
+		i.settled.Remove(m.settled)
+		m.settled = nil
+	}
+}
+
+// dropMark takes m out of those that wait for the log. mu is held.
+func (i *interceptor) dropMark(m *heldMark) {
+	left := slices.DeleteFunc(i.unheard[m.id], func(other *heldMark) bool { return other == m })
+	if i.unheard[m.id] = left; len(left) == 0 {
+		delete(i.unheard, m.id)
+	}
+	if m.settled != nil {
+		i.settled.Remove(m.settled)
+		m.settled = nil
+	}
+}
+
+// unheardMark is the mark of the request id to url, which the log has just heard
+// of, nil when no hold had it. The log calls it, and hear, under its own mutex.
+func (i *interceptor) unheardMark(id, url string, redirected bool) *heldMark {
+	if i == nil {
+		return nil
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for _, m := range i.unheard[id] {
+		if m.url == url && (!m.redirected || redirected) {
+			return m
+		}
+	}
+	return nil
+}
+
+// hear gives the log m, and answers its state.
+func (i *interceptor) hear(m *heldMark) *netHold {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.dropMark(m)
+	m.heard = true
+	return m.shown
 }
 
 // resume sends the request to its server.

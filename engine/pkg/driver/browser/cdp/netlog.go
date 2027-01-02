@@ -5,8 +5,9 @@ package cdp
 // event of the browser's tabs, frames and workers, as numbered entries in a
 // bounded ring (netlog_record.go feeds it).
 //
-// Three things live under one mutex, which is never held across a CDP call
-// and under which no other lock is taken:
+// Three things live under one mutex, which is never held across a CDP call.
+// The one lock taken under it is the interceptor's (fetch.go), never the
+// reverse: what holds the interceptor's must not call the log.
 //
 //   - the ring. seqs are consecutive in it, so an entry's place is its seq
 //     less the first one's;
@@ -93,6 +94,28 @@ const (
 	sourceServiceWorker = "service_worker"
 )
 
+// The states of a hold: held, and then how it ended.
+const (
+	holdHeld      = "held"
+	holdContinued = "continued"
+	holdFulfilled = "fulfilled"
+	holdFailed    = "failed"
+	holdTimedOut  = "timedOut"
+	holdCanceled  = "canceled"
+	holdCleared   = "cleared"
+)
+
+// netHold is what a request's entry says of the hold that had it. It is
+// replaced, never written through.
+type netHold struct {
+	Name   string `json:"name"`
+	State  string `json:"state"`
+	HeldMs *int64 `json:"heldMs,omitempty"` // once it ended
+}
+
+// is says whether the hold is in state; a request with no hold is in none.
+func (h *netHold) is(state string) bool { return h != nil && h.State == state }
+
 // entryTime is a time as the log's answers write it: RFC 3339, in
 // milliseconds.
 type entryTime time.Time
@@ -152,6 +175,8 @@ type netEntry struct {
 	Mocked  bool `json:"mocked,omitempty"`
 	Blocked bool `json:"blocked,omitempty"`
 
+	Hold *netHold `json:"hold,omitempty"`
+
 	Opcode           *int    `json:"opcode,omitempty"`
 	Payload          *string `json:"payload,omitempty"`
 	PayloadTruncated bool    `json:"payloadTruncated,omitempty"`
@@ -173,6 +198,9 @@ func (e *netEntry) textSize() int {
 		if s != nil {
 			n += len(*s)
 		}
+	}
+	if e.Hold != nil {
+		n += len(e.Hold.Name) + len(e.Hold.State)
 	}
 	return n
 }
@@ -201,6 +229,10 @@ type netHop struct {
 	// before the response.
 	gotRequest, gotResponse bool
 	early                   map[string]string
+	// held is the interceptor's side of the hold that had the hop's request,
+	// and hold what it said last.
+	held *heldMark
+	hold *netHold
 }
 
 // netRecord joins the events of one request.
@@ -230,6 +262,8 @@ type netRecord struct {
 	inflight bool
 	finished bool
 	failed   bool // it broke off or was never answered, and not because the page canceled it
+	canceled bool // the page canceled it
+	over     bool // the watches were told that it is
 	gone     bool // no longer followed
 
 	live     *list.Element // in networkLog.live, until it finishes
@@ -238,6 +272,15 @@ type netRecord struct {
 }
 
 func (r *netRecord) hop() *netHop { return r.hops[len(r.hops)-1] }
+
+// paused says whether a request that paused at url, redirected there or not,
+// is rec's current hop. A redirected request is paused again under the same
+// id, perhaps before the log hears of the new hop: the URL tells them apart,
+// and for a URL that redirects to itself, that the log knows of no redirect
+// yet. (From the third hop of such a chain on, nothing does.)
+func (r *netRecord) paused(url string, redirected bool) bool {
+	return r.url == url && (!redirected || r.redirects > 0)
+}
 
 // hopOf is the hop whose response e is.
 func (r *netRecord) hopOf(e *netEntry) *netHop {
@@ -286,6 +329,10 @@ type networkWatch interface {
 	recorded(rec *netRecord, e *netEntry)
 	// flight: rec's request entered (in) or left the in-flight set.
 	flight(rec *netRecord, in bool)
+	// over: rec's request is over, which each is once, one that was never in
+	// flight too. canceled says that the page canceled it. One the log stops
+	// following at a limit is not over.
+	over(rec *netRecord, canceled bool)
 	// ended: the log closed, or tab did (nil when the log closed), and why.
 	// It says whether the watch is over with that: it is told nothing more,
 	// so it settles here whether it has its answer.
@@ -320,6 +367,8 @@ type networkLog struct {
 	off     error
 	broken  map[*netSession]error
 	watches map[networkWatch]struct{}
+	// holds knows which requests are held; nil when nothing can hold one.
+	holds *interceptor
 }
 
 func newNetworkLog(cfg NetworkLogConfig) *networkLog {
@@ -563,8 +612,19 @@ func (l *networkLog) follow(rec *netRecord) {
 	}
 }
 
-// finish marks rec's request as over. mu is held.
+// finish marks rec's request as over and tells the watches. mu is held.
 func (l *networkLog) finish(rec *netRecord) {
+	l.unfollow(rec)
+	if !rec.over {
+		rec.over = true
+		for w := range l.watches {
+			w.over(rec, rec.canceled)
+		}
+	}
+}
+
+// unfollow takes rec out of the live requests. mu is held.
+func (l *networkLog) unfollow(rec *netRecord) {
 	l.land(rec)
 	if rec.finished {
 		return
@@ -582,7 +642,7 @@ func (l *networkLog) finish(rec *netRecord) {
 
 // abandon stops following a live request, past a limit. mu is held.
 func (l *networkLog) abandon(rec *netRecord) {
-	l.finish(rec)
+	l.unfollow(rec)
 	l.forget(rec)
 }
 
@@ -708,11 +768,7 @@ func (l *networkLog) mark(id, url string, redirected, mocked, blocked bool) {
 	if l.closed {
 		return
 	}
-	// A redirected request is paused again under the same id, perhaps
-	// before the log hears of the new hop: the URL tells them apart, and for
-	// a URL that redirects to itself, that the log knows of no redirect yet.
-	// (From the third hop of such a chain on, nothing does.)
-	if rec := l.records[id]; rec != nil && !rec.finished && rec.url == url && (!redirected || rec.redirects > 0) {
+	if rec := l.records[id]; rec != nil && !rec.finished && rec.paused(url, redirected) {
 		l.markRecord(rec, mocked, blocked)
 		return
 	}
@@ -726,6 +782,75 @@ func (l *networkLog) markRecord(rec *netRecord, mocked, blocked bool) {
 	if e := rec.hop().request; e != nil {
 		e.Mocked, e.Blocked = mocked, blocked
 		l.changed(e)
+	}
+}
+
+// holdsFrom has the log ask i which requests are held.
+func (l *networkLog) holdsFrom(i *interceptor) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.holds = i
+}
+
+// holdChanged shows the state of m's hold, which changed, on its request. When
+// the log has not heard of the request yet, requestSent shows it. It says
+// whether the request is already over. The interceptor's mutex must be free.
+func (l *networkLog) holdChanged(m *heldMark) (over bool) {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	rec := l.records[m.id]
+	if rec == nil { // a closed log has none
+		return false
+	}
+	hop := rec.heldHop(m)
+	if hop == nil {
+		// Of a redirect that is over, the next hop is too, and the log does
+		// not hear of it.
+		return rec.finished && m.redirected
+	}
+	l.showHold(rec, hop, m)
+	if hop.request != nil {
+		l.changed(hop.request)
+	}
+	return rec.finished
+}
+
+// heldHop is the hop whose request m is about: the one that has m, or the
+// current one when the log did not know of m yet. The log's mu is held.
+func (r *netRecord) heldHop(m *heldMark) *netHop {
+	for _, h := range r.hops {
+		if h.held == m {
+			return h
+		}
+	}
+	if h := r.hop(); !m.heard && h.held == nil && r.paused(m.url, m.redirected) {
+		return h
+	}
+	return nil
+}
+
+// showHold puts what m says now on hop, a hop of rec's. A request a release
+// fulfilled is mocked too, and one it failed blocked, and no longer when the
+// browser refused that. mu is held.
+func (l *networkLog) showHold(rec *netRecord, hop *netHop, m *heldMark) {
+	was, now := hop.hold, l.holds.hear(m)
+	hop.held, hop.hold = m, now
+	marks := func(mocked, blocked *bool) {
+		*mocked = *mocked && !was.is(holdFulfilled) || now.is(holdFulfilled)
+		*blocked = *blocked && !was.is(holdFailed) || now.is(holdFailed)
+	}
+	if hop == rec.hop() {
+		marks(&rec.mocked, &rec.blocked)
+	}
+	if e := hop.request; e != nil {
+		e.Hold = now
+		marks(&e.Mocked, &e.Blocked)
 	}
 }
 
@@ -1119,7 +1244,7 @@ func (l *networkLog) watchIdle(target string, ignore []string, maxInflight int, 
 	tab, over := l.watchedTab(target)
 	w := &idleWatch{log: l, tab: tab, ignore: ignore, maxInflight: maxInflight, idle: idle,
 		counted: map[*netRecord]bool{}, quiet: l.now(), watchSignal: newWatchSignal()}
-	w.over = over
+	w.stopped = over
 	for el := l.live.Front(); el != nil; el = el.Next() {
 		if rec := el.Value.(*netRecord); rec.inflight {
 			w.flight(rec, true)
@@ -1143,6 +1268,7 @@ func (l *networkLog) unwatch(w networkWatch) {
 }
 
 func (w *idleWatch) recorded(*netRecord, *netEntry) {}
+func (w *idleWatch) over(*netRecord, bool)          {}
 
 func (w *idleWatch) flight(rec *netRecord, in bool) {
 	if rec.tab != w.tab {
@@ -1197,8 +1323,8 @@ func (w *idleWatch) state() (inflight int, done bool, again time.Duration, parti
 	w.log.mu.Lock()
 	defer w.log.mu.Unlock()
 	inflight = len(w.counted)
-	if w.over != nil {
-		return inflight, w.done, 0, nil, w.over
+	if w.stopped != nil {
+		return inflight, w.done, 0, nil, w.stopped
 	}
 	left, partial := w.left()
 	switch {
