@@ -18,8 +18,8 @@ package daemon
 // maestro-d: the outcomes of all devices together keep at most 64 MB of
 // bodies (a network log read may answer 8 MB). Past that the oldest large
 // ones go first. A request whose body went is still not run again: its
-// retry answers INTERRUPTED. Only a getNetworkLog, which changes nothing,
-// is forgotten whole, so its retry reads again.
+// retry answers INTERRUPTED. Only a getNetworkLog or a getMemorySamples,
+// which change nothing, is forgotten whole, so its retry reads again.
 
 import (
 	"bytes"

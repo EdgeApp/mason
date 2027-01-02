@@ -147,7 +147,6 @@ func (s *Server) endMemorySamplers() {
 	for id := range s.memorySlots {
 		ids = append(ids, id)
 	}
-	closing := slices.Collect(maps.Keys(s.memoryClosing))
 	s.memoryMu.Unlock()
 	var wg sync.WaitGroup
 	for _, id := range ids {
@@ -158,6 +157,10 @@ func (s *Server) endMemorySamplers() {
 		}()
 	}
 	wg.Wait()
+	// Read now: a lease's end may have taken one since the ids were read.
+	s.memoryMu.Lock()
+	closing := slices.Collect(maps.Keys(s.memoryClosing))
+	s.memoryMu.Unlock()
 	for _, slot := range closing {
 		<-slot.closed
 	}
