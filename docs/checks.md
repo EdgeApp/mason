@@ -8,6 +8,11 @@ the tools and the limits.
 
 ## The stages
 
+Each stage's result shows on the commit and its pull request in GitHub as
+`mason/<stage>`, with a link to the run
+([Results on GitHub](masonfile.md#results-on-github)). `mason/setup` is there
+only for a run that ended before it had stages.
+
 Every stage starts on its own: none waits for another, and one that fails ends
 no other. None reads a secret, and none is tried again.
 
