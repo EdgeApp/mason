@@ -152,6 +152,10 @@ type prepState struct {
 	// (prepare_reenumerate.go); failedAt is when it failed.
 	destination bool
 	failedAt    time.Time
+	// destFails are the preparations in a row that failed on the
+	// destination, the first at destSince.
+	destFails int
+	destSince time.Time
 	// running is true while a preparation or a read runs; probing while a
 	// read holds the phone (held closes when the hold ends). onLane is set
 	// once the run has its platform's lane, at laneAt: until then it waits
@@ -287,6 +291,12 @@ type preparer struct {
 	// asks it about its lock (restart.go).
 	holds  restartHolds
 	phones *phonerestart.Runner
+	// silent are the phones that do not answer, and reached the Android
+	// phones whose shell worked since they were last asked for a sign of life
+	// (unreachable.go). Under mu. scale divides the waits, in tests.
+	silent  map[string]*silence
+	reached map[string]bool
+	scale   time.Duration
 	// readPasscodes wakes the passcode reader (passcode.go).
 	readPasscodes chan struct{}
 }
@@ -295,7 +305,8 @@ func newPreparer(s *Server) *preparer {
 	ctx, stop := context.WithCancel(context.Background())
 	p := &preparer{s: s, stale: addressStale, retry: prepareRetry, ctx: ctx, stop: stop,
 		recs: map[string]*prepState{}, lanes: map[string]*lane{"ios": {}, "android": {}},
-		phones: phonerestart.New(phoneWays()), readPasscodes: make(chan struct{}, 1)}
+		phones: phonerestart.New(phoneWays()), readPasscodes: make(chan struct{}, 1),
+		silent: map[string]*silence{}, reached: map[string]bool{}, scale: recoveryScale()}
 	if s.cfg.AddressStale > 0 {
 		p.stale = s.cfg.AddressStale
 	}
@@ -380,14 +391,27 @@ func (p *preparer) observeFrom(began time.Time, devs []daemon.DeviceInfo, comple
 	}
 	present := map[string]bool{}
 	unshared := map[string]bool{}
+	listed := map[string]bool{}
+	away := map[string]bool{}
+	for _, h := range p.holds.since(began) {
+		away[h.d.ID] = true // listed as it was, not as it is
+	}
 	for _, d := range devs {
 		if (p.s.preparable(d) || p.s.appleHardware(d)) && !p.s.sharedInfo(d) {
 			unshared[d.ID] = true
 		}
-		if !d.Ready || !p.s.preparable(d) || !p.s.sharedInfo(d) {
+		listed[d.ID] = true
+		if !p.s.preparable(d) || !p.s.sharedInfo(d) {
+			continue
+		}
+		if !d.Ready {
+			present[d.ID] = complete && !away[d.ID] && p.followSilence(d)
 			continue
 		}
 		present[d.ID] = true
+		if complete && !away[d.ID] {
+			p.listedAgain(d)
+		}
 		p.appear(d)
 	}
 	if !complete {
@@ -412,8 +436,10 @@ func (p *preparer) observeFrom(began time.Time, devs []daemon.DeviceInfo, comple
 		}
 		p.drop(id, why)
 	}
+	p.followAbsentSilences(listed)
 	p.noteApple(devs)
 	p.considerRecovery(devs)
+	p.considerRestart(devs)
 }
 
 // appear records phone d, when it has no record, and prepares it. A phone
@@ -488,6 +514,7 @@ func (p *preparer) unshareLocked(id string) {
 	if ep := p.episodes[id]; ep != nil {
 		ep.wantsReset = false
 	}
+	p.answersLocked(id)
 	delete(p.cd.marks, id)
 	delete(p.cd.usable, id)
 	if p.cd.unshared == nil {
@@ -647,6 +674,12 @@ func (p *preparer) apply(id string, rec *prepState, gen int, res readResult) boo
 	now := p.now()
 	rec.guard = res.guard
 	rec.destination, rec.failedAt = false, time.Time{}
+	if rec.platform == "android" && res.adbErr == nil {
+		p.reachedLocked(id)
+	}
+	if !res.untested && (res.wdaErr == nil || !destinationFailure(res.wdaErr.Error())) {
+		rec.destFails = 0
+	}
 	if p.markedLocked(id) {
 		// Marked while it had no record: the record says from here on
 		// whether the phone works, and what recovers it.
@@ -657,9 +690,9 @@ func (p *preparer) apply(id string, rec *prepState, gen int, res readResult) boo
 	switch {
 	case res.locked:
 		p.failUnlockLocked(id, rec, now)
-	case res.adbErr != nil && (p.holds.of(id) != nil || p.s.restarts.of(id).AwaitsUnlock):
-		// It does not answer after its restart: ready without an address
-		// would call it leasable.
+	case res.adbErr != nil && (p.holds.of(id) != nil || p.s.restarts.of(id).AwaitsUnlock || p.unreachableLocked(id)):
+		// It does not answer after its restart, or still does not: ready
+		// without an address would call it leasable.
 		p.failPhoneLocked(id, rec, daemon.PrepStepConnection, oneLineReason(res.reason), now)
 	case res.wdaErr != nil:
 		// The whole text is classified: the one line may hold another error.
@@ -667,6 +700,15 @@ func (p *preparer) apply(id string, rec *prepState, gen int, res readResult) boo
 		setSince(rec, daemon.PrepFailed, now)
 		rec.state, rec.step, rec.reason, rec.retryAt, rec.address = daemon.PrepFailed, daemon.PrepStepWDA, oneLineReason(res.wdaErr.Error()), p.failedRetryLocked(id, now, dest), nil
 		rec.destination, rec.failedAt = dest, now
+		if dest {
+			if rec.destFails == 0 {
+				rec.destSince = now
+			}
+			rec.destFails++
+			if ep := p.episodes[id]; ep != nil {
+				ep.failedAfterReset = ep.resets > 0
+			}
+		}
 		if ep := p.episodes[id]; ep != nil && (ep.attempts >= usbAttemptsMax || ep.notUSB) && !ep.inFlight && !res.untested {
 			// Only a destination failure wants the reset: a locked or
 			// untrusted phone, or one with Developer Mode off, is not
@@ -924,7 +966,8 @@ func (p *preparer) lateLeft(id string, cut time.Time, most time.Duration) time.D
 // wake that still runs at lateMax, so that one fails the phone by itself. Any other end says nothing:
 // a driver that started after its session's limit is discarded, with no
 // answer. Nor does one that comes during a USB recovery, a restart or a CoreDevice
-// reset, whose own preparation follows. One that works late had
+// reset, whose own preparation follows, or one of a phone that no longer answers,
+// which is from before. One that works late had
 // attached before its limit, or is a failed iPhone's retry, whose session
 // outlasts its limit in the lane (run). Sessions on one phone run one after another,
 // so no newer session has answered before it.
@@ -940,7 +983,7 @@ func (p *preparer) late(id string, rec *prepState, wake bool, res readResult) {
 
 // lateLocked is late for a caller that holds p.mu.
 func (p *preparer) lateLocked(id string, rec *prepState, wake bool, res readResult) {
-	if p.ctx.Err() != nil || p.recs[id] != rec || p.usbHeldLocked(id) || p.holds.of(id) != nil || p.cd.resetting || res.untested {
+	if p.ctx.Err() != nil || p.recs[id] != rec || p.usbHeldLocked(id) || p.holds.of(id) != nil || p.unreachableLocked(id) || p.cd.resetting || res.untested {
 		return
 	}
 	now := p.now()
@@ -1090,12 +1133,13 @@ func (p *preparer) dueLocked(rec *prepState, now time.Time) bool {
 }
 
 // retryDueLocked reports whether id's failed record rec is to be prepared
-// again at now: its retry has come, nothing runs on it, and no CoreDevice
-// reset is due and about to run (cdHoldsLocked), which prepares it, and which
-// its retries would keep waiting for the iOS lane. ended is the device whose
-// lease ends now, which keeps no reset off, or "". The caller holds p.mu.
+// again at now: its retry has come, nothing runs on it, it answers
+// (unreachable.go), and no CoreDevice reset is due and about to run
+// (cdHoldsLocked), which prepares it, and which its retries would keep waiting
+// for the iOS lane. ended is the device whose lease ends now, which keeps no
+// reset off, or "". The caller holds p.mu.
 func (p *preparer) retryDueLocked(id string, rec *prepState, now time.Time, ended string) bool {
-	return rec.state == daemon.PrepFailed && !rec.running && !now.Before(rec.retryAt) && !p.cdHoldsWithoutLocked(id, now, ended)
+	return rec.state == daemon.PrepFailed && !rec.running && !p.unreachableLocked(id) && !now.Before(rec.retryAt) && !p.cdHoldsWithoutLocked(id, now, ended)
 }
 
 // againNote says for the log what a failed phone's retry does.
@@ -1231,6 +1275,7 @@ func (p *preparer) tickOne(id string, now time.Time, share *wakeShare) {
 func (p *preparer) loop(ctx context.Context) {
 	go p.watchUnlocks(ctx)
 	go p.watchPasscodes(ctx)
+	go p.watchAnswers(ctx)
 	t := time.NewTicker(loopTick)
 	defer t.Stop()
 	for {
@@ -1812,8 +1857,8 @@ func (p *preparer) retryRuns(id string, from, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	rec := p.recs[id]
-	if rec == nil || now.Sub(latest(from, rec.laneAt)) >= reservationPrepWait {
-		return false
+	if rec == nil || p.unreachableLocked(id) || now.Sub(latest(from, rec.laneAt)) >= reservationPrepWait {
+		return false // an unreachable phone has no retry by the clock
 	}
 	return rec.retry && rec.outlived > 0 || !rec.destination && !now.Before(rec.retryAt)
 }

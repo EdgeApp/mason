@@ -1,7 +1,8 @@
 package hubd
 
 // prepare_reenumerate.go: recovering a shared USB iPhone that stays listed
-// while Xcode cannot find its destination.
+// while Xcode cannot find its destination, or while its lockdown does not
+// answer (unreachable.go), which wants no CoreDevice reset after it.
 //
 // A phone whose preparation failed on its destination (destinationFailure)
 // at least usbFailedAge ago is re-enumerated on USB by the engine that owns
@@ -36,6 +37,7 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
+	"github.com/devicelab-dev/maestro-runner/pkg/phonestate"
 	"github.com/devicelab-dev/maestro-runner/pkg/usbreenum"
 )
 
@@ -233,9 +235,13 @@ type usbEpisode struct {
 	wantsReset bool
 	resets     int
 	drained    bool
-	skipUntil  time.Time // passed over until then
+	// failedAfterReset is that a preparation begun after the last of those
+	// resets failed on its destination too: a restart is next
+	// (restart_auto.go).
+	failedAfterReset bool
+	skipUntil        time.Time // passed over until then
 	// Logged once per episode.
-	unsupportedLogged, keptLogged, notUSBLogged, busyLogged bool
+	unsupportedLogged, keptLogged, notUSBLogged, busyLogged, keptRestartLogged bool
 }
 
 // absentEnd is how long the episode's phone may be gone from the
@@ -341,14 +347,15 @@ func (p *preparer) failedRetryLocked(id string, now time.Time, destination bool)
 }
 
 // usbDueLocked reports whether rec's phone may be recovered at now by its
-// record and episode alone: failed on its destination at least
-// usbFailedAge ago, nothing running, not a member of a latched CoreDevice
-// wedge that the reset holds (cdHoldsLocked), and its episode neither stopped,
-// passed over, in flight nor waiting out its backoff. The caller holds
-// p.mu.
+// record and episode alone: unreachable (unreachable.go), or failed on its
+// destination at least usbFailedAge ago, nothing running, not a member of a
+// latched CoreDevice wedge that the reset holds (cdHoldsLocked), and its
+// episode neither stopped, passed over, in flight nor waiting out its backoff.
+// The caller holds p.mu.
 func (p *preparer) usbDueLocked(id string, rec *prepState, now time.Time) bool {
-	if rec == nil || rec.state != daemon.PrepFailed || !rec.destination || rec.running || rec.probing ||
-		now.Sub(rec.failedAt) < usbFailedAge || p.wedgeMemberLocked(id) && p.cdHoldsLocked(id, now) {
+	unreachable := p.unreachableLocked(id)
+	if rec == nil || rec.state != daemon.PrepFailed || !rec.destination && !unreachable || rec.running || rec.probing ||
+		now.Sub(rec.failedAt) < usbFailedAge && !unreachable || p.wedgeMemberLocked(id) && p.cdHoldsLocked(id, now) {
 		// A wedge member waits for a CoreDevice reset that is about to run:
 		// a re-enumeration would prepare it again before the reset ran.
 		return false
@@ -364,8 +371,8 @@ func (p *preparer) usbDueLocked(id string, rec *prepState, now time.Time) bool {
 		return true
 	}
 	// Attempt n+1: its gap has passed and preparation failed again since
-	// attempt n.
-	return !now.Before(ep.lastAttempt.Add(usbGap(ep.attempts))) && !rec.failedAt.Before(ep.lastAttempt)
+	// attempt n; an unreachable phone is not prepared, and still silent.
+	return !now.Before(ep.lastAttempt.Add(usbGap(ep.attempts))) && (unreachable || !rec.failedAt.Before(ep.lastAttempt))
 }
 
 // gateLocked reports whether the worker may start a recovery at now: none
@@ -385,7 +392,7 @@ func (p *preparer) considerRecovery(devs []daemon.DeviceInfo) {
 	for _, d := range devs {
 		listed[d.ID] = true
 		ready[d.ID] = d.Ready
-		if d.Platform == "ios" && d.Kind == "device" && d.Ready && p.s.preparable(d) {
+		if d.Platform == "ios" && d.Kind == "device" && (d.Ready || d.Fault == phonestate.FaultUnreachable) && p.s.preparable(d) {
 			phones = append(phones, d)
 		}
 	}
@@ -658,10 +665,10 @@ func (p *preparer) endWithoutAttempt(id string, ep *usbEpisode) {
 
 // workedInRecoveryLocked follows the end of id's recovery hold when nothing
 // prepares the phone after it: an attach that worked during the hold, its last
-// answer, ends its episode and readies its failed record. The caller holds
-// p.mu.
+// answer, ends its episode and readies its failed record. The last answer of a
+// phone that is unreachable is from before. The caller holds p.mu.
 func (p *preparer) workedInRecoveryLocked(id string) {
-	if p.last[id].State != daemon.PrepReady {
+	if p.last[id].State != daemon.PrepReady || p.unreachableLocked(id) {
 		return
 	}
 	p.readyLocked(id)
@@ -675,8 +682,10 @@ func (p *preparer) workedInRecoveryLocked(id string) {
 // read with no lock held (the hold still refuses a lease and a Retry
 // meanwhile), then the record is decided under s.leaseMu and p.mu.
 func (p *preparer) restart(id string, ep *usbEpisode) {
-	d, listed := p.s.Registry().Lookup(id)
-	listed = listed && d.Ready && p.s.preparable(d) && p.s.sharedInfo(d)
+	d, there := p.s.Registry().Lookup(id)
+	there = there && p.s.preparable(d) && p.s.sharedInfo(d)
+	listed := there && d.Ready
+	silent := there && !listed && d.Fault == phonestate.FaultUnreachable
 	s := p.s
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
@@ -687,7 +696,7 @@ func (p *preparer) restart(id string, ep *usbEpisode) {
 	if p.ctx.Err() != nil {
 		return
 	}
-	if listed {
+	if listed || silent {
 		ep.absentSince, ep.absentInRecovery, ep.relistBy = time.Time{}, false, time.Time{}
 	} else {
 		// Unlisted as its recovery ends: it left during it, whether or
@@ -699,7 +708,12 @@ func (p *preparer) restart(id string, ep *usbEpisode) {
 		ep.absentInRecovery, ep.relistBy = true, p.now().Add(usbRelistWait)
 	}
 	rec := p.recs[id]
+	if listed {
+		p.answersLocked(id)
+	}
 	switch {
+	case silent && p.unreachableLocked(id):
+		logger.Info("prepare %s: still does not answer after USB re-enumeration", id)
 	case !listed:
 		// The listing that lists it again finds no record and prepares it.
 		// A failed record goes too: the lookup can miss a phone that is

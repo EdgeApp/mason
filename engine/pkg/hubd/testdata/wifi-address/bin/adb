@@ -5,7 +5,9 @@
 # in the state "gone" it does not list it. A reboot leaves it gone, with a new
 # boot_id, its boot not complete (the file "booting") and, with a credential,
 # locked (the file "locked"): who removes those files brings it back. Each
-# reboot is a line in the file "reboots".
+# reboot is a line in the file "reboots", and each reconnect one in
+# "reconnects". With the file "hangs" its shell never answers, until a reboot;
+# with "refuses" a reboot fails.
 if [ -n "$STUB_ADB_ERROR" ]; then
   echo "$STUB_ADB_ERROR" >&2
   exit 1
@@ -26,7 +28,16 @@ if [ -n "$state" ]; then
   exit 1
 fi
 if [ "$1" = -s ]; then shift 2; fi
+if [ "$1" = reconnect ]; then
+  echo reconnect >>"$STUB_PHONE/reconnects"
+  exit 0
+fi
 if [ "$1" = reboot ]; then
+  if [ -e "$STUB_PHONE/refuses" ]; then
+    echo 'adb: reboot failed: closed' >&2
+    exit 1
+  fi
+  rm -f "$STUB_PHONE/hangs"
   echo reboot >>"$STUB_PHONE/reboots"
   printf '%08d-0000-4000-8000-000000000000\n' "$(grep -c . "$STUB_PHONE/reboots")" >"$STUB_PHONE/boot_id"
   : >"$STUB_PHONE/booting"
@@ -36,5 +47,6 @@ if [ "$1" = reboot ]; then
 fi
 [ "$1" = shell ] || exit 1
 shift
+if [ -e "$STUB_PHONE/hangs" ]; then exec sleep 3600; fi
 # As in Android 5's shell, there is no printf.
 exec sh -c "printf() { return 127; }; $*"

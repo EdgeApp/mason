@@ -43,6 +43,7 @@ var (
 	routeMax    = 30 * time.Second // one route
 	askMax      = 5 * time.Second  // one question, or one look at a list
 	passcodeMax = 10 * time.Second // one passcode reading
+	answerMax   = 10 * time.Second // one sign of life
 )
 
 // The waits, on the runner's clock.
@@ -405,6 +406,22 @@ func (r *Runner) Unlocked(ctx context.Context, serial string) (phonestate.Unlock
 func (r *Runner) Attached(ctx context.Context, serial string) bool {
 	s, err := r.adbState(ctx, serial)
 	return err == nil && s == "device"
+}
+
+// Answers asks an Android phone's adb shell for a sign of life.
+func (r *Runner) Answers(ctx context.Context, serial string) error {
+	ctx, cancel := context.WithTimeout(ctx, answerMax)
+	defer cancel()
+	_, err := r.ways.ADB(ctx, "-s", serial, "shell", "true")
+	return err
+}
+
+// Reconnect has adb make its connection to an Android phone anew.
+func (r *Runner) Reconnect(ctx context.Context, serial string) error {
+	ctx, cancel := context.WithTimeout(ctx, routeMax)
+	defer cancel()
+	_, err := r.ways.ADB(ctx, "-s", serial, "reconnect")
+	return err
 }
 
 // Passcode reads whether p has a passcode.
