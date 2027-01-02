@@ -487,9 +487,10 @@ function asPool(
   accounts: CloudAccount[],
   hosts?: VmHostLookup,
   stored?: PoolSetting,
+  mostMacs?: MostMacs,
 ): PoolSetting {
   return withTesterSettings(
-    poolShape(value, accounts, hosts, stored),
+    poolShape(value, accounts, hosts, stored, mostMacs),
     (value ?? {}) as Record<string, unknown>,
     stored,
   )
@@ -501,6 +502,7 @@ function poolShape(
   accounts: CloudAccount[],
   hosts?: VmHostLookup,
   stored?: PoolSetting,
+  mostMacs?: MostMacs,
 ): PoolSetting {
   const given = (value ?? {}) as Record<string, unknown>
   const fingerprint = hostOf(
@@ -632,8 +634,7 @@ function poolShape(
     throw new Error(
       `${PROVIDER_NAMES[account.provider]} pool machines always have their own address`,
     )
-  // NoMac runs a Mac for up to eight hours, in its one profile, and an
-  // account two at once: the second starts beside the first (`parallel`).
+  // Mason keeps a NoMac Mac for up to eight hours, in NoMac's one profile.
   const nomac = account.provider === 'nomac'
   if (
     nomac &&
@@ -657,7 +658,10 @@ function poolShape(
         'maxNodes',
         1,
         1,
-        poolCap(account.provider, nomac ? 'darwin' : 'linux'),
+        poolCap(account.provider, nomac ? 'darwin' : 'linux', {
+          most: nomac ? mostMacs?.(account.id) : undefined,
+          stored: stored?.account === account.id ? stored.maxNodes : undefined,
+        }),
       ),
       slots: count('slots', 1, 1, 64),
       ttlMinutes: count('ttlMinutes', 60, 1, 24 * 60),
@@ -781,8 +785,8 @@ const poolHolder = (id: number): LeaseHolder => ({
 
 /**
  * How long a pool waits after the provider refused or failed a new machine:
- * a minute, or five when it has no machine to spare (NoMac's second Mac),
- * which a minute later would rarely have changed.
+ * a minute, or five when it has no machine to spare (a NoMac account at its
+ * limit), which a minute later would rarely have changed.
  */
 export function refusalBackoff(error: unknown): number {
   return error instanceof ProviderError && error.kind === 'capacity'
@@ -819,10 +823,14 @@ export function providerLabel(name: string, provider?: string): string {
  */
 export type LiveMachines = (pool: string, browsers: boolean) => number
 
+/** The most Macs a NoMac account runs at once; undefined until NoMac has said. */
+export type MostMacs = (account: string) => number | undefined
+
 export function cloudArea(
   accounts: () => CloudAccount[],
   hosts?: VmHostLookup,
   liveMachines?: LiveMachines,
+  mostMacs?: MostMacs,
 ): SettingsArea {
   return {
     validate: (input, previous): SettingValue => {
@@ -846,6 +854,7 @@ export function cloudArea(
             known,
             hosts,
             stored?.find((entry) => entry.name === name),
+            mostMacs,
           )
         } catch (error) {
           // Name the pool: a save carries every pool, not just the one changed.
@@ -1000,6 +1009,12 @@ export interface PoolsOptions {
   accountKey: (account: string) => string | undefined
   /** A cloud account's provider, by its ID. */
   accountProvider?: (account: string) => CloudProviderName | undefined
+  /** The most Macs each NoMac account runs at once: what NoMac last said, its next read, and word that a start hit it. */
+  macLimits?: {
+    most: MostMacs
+    read: () => Promise<void>
+    reached: (account: string) => void
+  }
   /** The master's NoMac SSH key, and NoMac's API and gateway for tests. */
   nomac?: Omit<NoMacOptions, 'sshKey'> & {
     sshKey?: NoMacOptions['sshKey']
@@ -1282,6 +1297,41 @@ const pairLane = (account: string): string => `pair:${account}`
 /** The `lanes` key of a cloud account's browser pool machines' drains and retires. */
 const drainLane = (account: string): string => `drain:${account}`
 
+/** The `lanes` key of a NoMac Mac's pairing, retire or stop. */
+const macLane = (machine: number): string => `mac:${machine}`
+
+/** NoMac keeps this many of an account's starts waiting for a Mac and refuses more. */
+const NOMAC_WAITING_STARTS = 5
+
+/** How a NoMac account stands against its limit: none until NoMac has said one. */
+interface MacCount {
+  live: number
+  /** Of `live`, those being made or pairing. */
+  starting: number
+  /** The pools they are in. */
+  pools: Set<string>
+}
+
+/** A machine or snapshot still to destroy (`strays`). */
+interface Stray {
+  account: string
+  row?: number
+  after?: number
+  via?: LeaseReleaseVia
+  /** How many times in a row its VM host refused the destroy. */
+  refusals?: number
+  /** A snapshot the master has no record of, to delete; else a VM. */
+  snapshot?: true
+}
+
+const noMacs = (): MacCount => ({ live: 0, starting: 0, pools: new Set() })
+
+/** Why an account at its limit starts no Mac. */
+const macsFull = (most: number): string =>
+  `NoMac runs at most ${most} ${most === 1 ? 'Mac' : 'Macs'} at once for its account`
+/** Why an account with as many waiting starts as NoMac keeps starts no Mac. */
+const MACS_WAITING = `${NOMAC_WAITING_STARTS} Macs of its account are starting`
+
 /**
  * Cloud node pools: a node type backed by machines the master creates when
  * a stage needs one and none is free, reuses across stages up to `slots` at
@@ -1307,19 +1357,9 @@ export class Pools {
    * which counts until the destroy is done. Asked again on the next passes,
    * while the provider is offline or rate-limited too.
    */
-  private readonly strays = new Map<
-    string,
-    {
-      account: string
-      row?: number
-      after?: number
-      via?: LeaseReleaseVia
-      /** How many times in a row its VM host refused the destroy. */
-      refusals?: number
-      /** A snapshot the master has no record of, to delete; else a VM. */
-      snapshot?: true
-    }
-  >()
+  private readonly strays = new Map<string, Stray>()
+  /** The NoMac accounts whose last stray's destroy got no answer: asked for one a pass. */
+  private readonly unanswered = new Set<string>()
   /**
    * Each VM host's work a pass started, until it is done: its reconcile,
    * sweeps and retires. A host's requests can take many minutes (a full
@@ -1498,7 +1538,11 @@ export class Pools {
       const nomac = this.options.nomac
       provider =
         kind === 'nomac' && nomac?.sshKey != null
-          ? new NoMac(token, { ...nomac, sshKey: nomac.sshKey })
+          ? new NoMac(token, {
+              ...nomac,
+              sshKey: nomac.sshKey,
+              ending: (): boolean => this.stopped,
+            })
           : (
               this.options.provider ??
               ((value: string): CloudProvider =>
@@ -2065,6 +2109,8 @@ export class Pools {
   }
 
   start(): void {
+    // Not after the reconciliation, which can wait minutes for Macs to stop.
+    void this.options.macLimits?.read()
     void this.reconcile()
       .catch((error: unknown) =>
         this.log(`Cloud reconciliation failed: ${(error as Error).message}`),
@@ -2383,13 +2429,16 @@ export class Pools {
     owner?: string,
   ): PoolAnswer | undefined {
     const skipped: PoolAnswer['skipped'] = []
-    const live = this.startingPools(owner)
-    const starting = pools.findIndex((pool) => live.has(pool.name))
+    const booting = this.startingPools(owner)
+    const starting = pools.findIndex((pool) => booting.has(pool.name))
     let full: PoolAnswer | undefined
     // Every pool's machines, counted once for the whole ask.
     let counted: ((pool: string) => PoolCount) | undefined
     const count = (pool: string): PoolCount =>
       (counted ??= this.room.count())(pool)
+    let live: ((account: string) => MacCount) | undefined
+    const macs = (account: string): MacCount =>
+      (live ??= this.countMacs())(account)
     for (const [index, pool] of pools.entries()) {
       // Before the pool with a machine starting, a pool that could serve
       // starts nothing: the stage waits for that machine instead.
@@ -2398,6 +2447,7 @@ export class Pools {
         start && (starting < 0 || index >= starting),
         owner,
         count,
+        macs,
       )
       if (answer == null) continue
       const { full: atLimit, ...rest } = answer
@@ -2414,6 +2464,32 @@ export class Pools {
       skipped.push({ pool: pool.name, reason: rest.reason })
     }
     return full
+  }
+
+  /** The most Macs a NoMac pool's account runs at once, once NoMac has said; undefined for any other pool. */
+  private mostMacs(pool: PoolSetting): number | undefined {
+    return pool.provider === 'nomac'
+      ? this.options.macLimits?.most(pool.account)
+      : undefined
+  }
+
+  /**
+   * Each account's live Macs, whichever pool made them, in one read of the
+   * state index. One being stopped counts until it is gone, as NoMac
+   * counts it.
+   */
+  private countMacs(): (account: string) => MacCount {
+    const counts = new Map<string, MacCount>()
+    for (const row of this.machines()) {
+      const account = this.accountOf(row)
+      if (account == null) continue
+      const count = counts.get(account) ?? noMacs()
+      count.live++
+      count.pools.add(row.pool)
+      if (row.state === 'creating' || row.state === 'pairing') count.starting++
+      counts.set(account, count)
+    }
+    return (account) => counts.get(account) ?? noMacs()
   }
 
   /** What a pool's new machine is: `<provider> on <host>, <image>, <size>`. */
@@ -2477,13 +2553,14 @@ export class Pools {
     start: boolean,
     owner: string | undefined,
     count: (pool: string) => PoolCount,
+    macs: (account: string) => MacCount,
   ):
     | {
         reason: string
         serving: boolean
         starting?: string
         /** At its machine limit, all of them busy or starting. */
-        full?: true
+        full?: boolean
       }
     | undefined {
     const gate = this.poolGate(pool)
@@ -2505,6 +2582,28 @@ export class Pools {
         reason: `The ${pool.name} pool is at its ${pool.maxNodes}-machine limit`,
         serving: true,
         full: true,
+      }
+    // So do all the pools of a NoMac account share the account's. With no Mac
+    // of its own to wait for (one being wiped is one, and so is one on the
+    // account the pool had before), other pools hold it back, and the stage
+    // goes on, to its next entry too.
+    const held = (): { serving: boolean; full: boolean } => {
+      const own = machines > 0 || macs(pool.account).pools.has(pool.name)
+      return { serving: own, full: own }
+    }
+    const most = this.mostMacs(pool)
+    if (most != null && macs(pool.account).live >= most)
+      return {
+        reason: `The ${pool.name} pool waits: ${macsFull(most)}`,
+        ...held(),
+      }
+    if (
+      pool.provider === 'nomac' &&
+      macs(pool.account).starting >= NOMAC_WAITING_STARTS
+    )
+      return {
+        reason: `The ${pool.name} pool waits: ${MACS_WAITING}`,
+        ...held(),
       }
     void this.create(pool, installer, owner)
     return {
@@ -2552,6 +2651,17 @@ export class Pools {
       gate?: { reason: string } | Installer
     }
     const states = new Map<string, PoolState>()
+    // Each NoMac account's Macs, with those this call starts.
+    const macs = new Map<string, MacCount>()
+    let countedMacs: ((account: string) => MacCount) | undefined
+    const macsOf = (account: string): MacCount => {
+      let count = macs.get(account)
+      if (count == null) {
+        count = { ...(countedMacs ??= this.countMacs())(account) }
+        macs.set(account, count)
+      }
+      return count
+    }
     let count: ((pool: string) => PoolCount) | undefined
     const stateOf = (
       pool: PoolSetting & { browsers: BrowserCounts },
@@ -2638,14 +2748,33 @@ export class Pools {
         }
         const perMachine = servingCount(state.effective, set)
         const machines = Math.ceil(wanted / perMachine)
-        const starts = Math.min(
-          machines,
-          Math.max(0, pool.maxNodes - state.live),
+        // A NoMac account has its own limit, which its pools share, and a
+        // bound on the starts that wait for a Mac.
+        const most = this.mostMacs(pool)
+        const account =
+          pool.provider === 'nomac' ? macsOf(pool.account) : undefined
+        const room = pool.maxNodes - state.live
+        const starts = Math.max(
+          0,
+          Math.min(
+            machines,
+            room,
+            account == null
+              ? Infinity
+              : Math.min(
+                  (most ?? Infinity) - account.live,
+                  NOMAC_WAITING_STARTS - account.starting,
+                ),
+          ),
         )
         for (let index = 0; index < starts; index++) {
           void this.create(pool, state.gate)
           state.live++
           state.started++
+          if (account != null) {
+            account.live++
+            account.starting++
+          }
           for (const other of BROWSER_SETS)
             state.spare[other] += state.effective[other]
         }
@@ -2661,7 +2790,12 @@ export class Pools {
         if (starts < machines)
           held ??= {
             pool: pool.name,
-            reason: `The ${pool.name} pool is at its ${pool.maxNodes}-machine limit`,
+            reason:
+              starts >= room
+                ? `The ${pool.name} pool is at its ${pool.maxNodes}-machine limit`
+                : most != null && account != null && account.live >= most
+                  ? `The ${pool.name} pool waits: ${macsFull(most)}`
+                  : `The ${pool.name} pool waits: ${MACS_WAITING}`,
           }
         // The waiters left may not start a paid machine.
         else if (need > 0 && !onVmHost(pool))
@@ -3134,6 +3268,11 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       error instanceof ProviderError
         ? `The cloud provider refused a new ${pool.name} machine (${error.kind}): ${error.message}`
         : `Could not create a ${pool.name} machine: ${(error as Error).message}`
+    if (
+      error instanceof ProviderError &&
+      error.code === 'session_limit_reached'
+    )
+      this.options.macLimits?.reached(pool.account)
     this.backOff(pool.name, machine, refusalBackoff(error), reason)
     this.log(reason)
   }
@@ -3199,7 +3338,8 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
    * are written off, rows destroyed, and stay with the provider. A VM
    * host's reconcile leaves it the VMs and snapshots the master has no
    * record of. `mine` picks the accounts this sweep asks: the pass's own,
-   * one VM host's in its lane, or by default every account.
+   * one VM host's in its lane, or by default every account. A NoMac Mac is
+   * asked for in its own lane (`startMac`).
    */
   private async sweepStrays(
     mine: (account: string) => boolean = () => true,
@@ -3239,52 +3379,74 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       // A VM host not known now (its worker restarting) may still have the
       // VM and its address's MAC: its row keeps the lease until it answers.
       if (provider == null && row != null && this.leases(row)) continue
-      if (provider != null)
-        try {
-          if (stray.snapshot === true) await provider.deleteSnapshot(name)
-          else await provider.destroy(name)
-        } catch (error) {
-          // Asked again on the next pass.
-          if (accountWide(error)) {
-            waiting.add(account)
-            continue
-          }
-          // A VM host's answer about this VM alone (still being made, or
-          // locked): asked again a minute later, then two, four, up to an
-          // hour, behind the host's others. The host's other strays wait
-          // for the next pass, so a host that answers slowly costs a pass
-          // one wait.
-          if (error instanceof ProviderError && error.code === 'host') {
-            const wait = Math.min(
-              60_000 * 2 ** (stray.refusals ?? 0),
-              3_600_000,
-            )
-            stray.refusals = (stray.refusals ?? 0) + 1
-            stray.after = this.now() + wait
+      const mac =
+        provider instanceof NoMac && row != null
+          ? this.machineRow(row)
+          : undefined
+      if (mac != null) {
+        // Side by side, until one fails for a reason the others would meet:
+        // then one a pass, each in its turn, until NoMac answers again.
+        const started = this.startMac(mac, async () => {
+          if (await this.sweepStray(name, stray, provider))
+            this.unanswered.delete(account)
+          else {
+            this.unanswered.add(account)
             this.strays.delete(name)
             this.strays.set(name, stray)
-            waiting.add(account)
-            if (wait === 3_600_000)
-              if (row != null) this.notDestroyed(row, (error as Error).message)
-              else
-                this.log(
-                  `${stray.snapshot === true ? 'Snapshot' : 'VM'} ${name} was not deleted: ${(error as Error).message}; asking again in an hour`,
-                )
-            continue
           }
-          // Any other answer is final for a VM a failed create may have
-          // left; a machine's row keeps it counted, and it is asked again
-          // an hour later.
-          if (row != null) {
-            stray.after = this.now() + 3_600_000
-            this.notDestroyed(row, (error as Error).message)
-            continue
-          }
-        }
-      this.strays.delete(name)
-      if (row != null)
-        this.destroyed(row, stray.via ?? 'destroy', undefined, 'retiring')
+        })
+        if (started && this.unanswered.has(account)) waiting.add(account)
+      } else if (!(await this.sweepStray(name, stray, provider)))
+        waiting.add(account)
     }
+  }
+
+  /** Destroys one stray; false when its account's others wait for the next pass. */
+  private async sweepStray(
+    name: string,
+    stray: Stray,
+    provider: CloudProvider | undefined,
+  ): Promise<boolean> {
+    const { row } = stray
+    if (provider != null)
+      try {
+        if (stray.snapshot === true) await provider.deleteSnapshot(name)
+        else await provider.destroy(name)
+      } catch (error) {
+        // Asked again on the next pass.
+        if (accountWide(error)) return false
+        // A VM host's answer about this VM alone (still being made, or
+        // locked): asked again a minute later, then two, four, up to an
+        // hour, behind the host's others. The host's other strays wait
+        // for the next pass, so a host that answers slowly costs a pass
+        // one wait.
+        if (error instanceof ProviderError && error.code === 'host') {
+          const wait = Math.min(60_000 * 2 ** (stray.refusals ?? 0), 3_600_000)
+          stray.refusals = (stray.refusals ?? 0) + 1
+          stray.after = this.now() + wait
+          this.strays.delete(name)
+          this.strays.set(name, stray)
+          if (wait === 3_600_000)
+            if (row != null) this.notDestroyed(row, (error as Error).message)
+            else
+              this.log(
+                `${stray.snapshot === true ? 'Snapshot' : 'VM'} ${name} was not deleted: ${(error as Error).message}; asking again in an hour`,
+              )
+          return false
+        }
+        // Any other answer is final for a VM a failed create may have
+        // left; a machine's row keeps it counted, and it is asked again
+        // an hour later.
+        if (row != null) {
+          stray.after = this.now() + 3_600_000
+          this.notDestroyed(row, (error as Error).message)
+          return true
+        }
+      }
+    this.strays.delete(name)
+    if (row != null)
+      this.destroyed(row, stray.via ?? 'destroy', undefined, 'retiring')
+    return true
   }
 
   /** Records on a retiring machine's row why its VM is still there. */
@@ -3427,14 +3589,20 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
 
   /** Pairs a machine once it has an address; gives up after the boot timeout and drops a bad snapshot. */
   private async pair(row: MachineRow, provider: CloudProvider): Promise<void> {
+    const discard = async (why: string, then?: () => void): Promise<void> => {
+      // NoMac wipes a Mac for minutes, in which it no longer counts as
+      // starting: a back-off must stand before its place is free.
+      if (provider instanceof NoMac && row.provider_id != null)
+        await this.drop(row, provider, why, then)
+      else {
+        await this.discard(row, provider, why)
+        then?.()
+      }
+    }
     const material = this.pending.get(row.id)
     const pool = this.pool(row.pool)
     if (material == null || pool == null || row.provider_id == null) {
-      await this.discard(
-        row,
-        provider,
-        'Its pairing material is gone (the master restarted)',
-      )
+      await discard('Its pairing material is gone (the master restarted)')
       return
     }
     if (
@@ -3442,7 +3610,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       (this.options.pairTimeoutMs ?? provider.pairTimeoutMs ?? 15 * 60_000)
     ) {
       await this.dropSnapshot(row, provider, 'did not boot or pair')
-      await this.discard(row, provider, 'It did not pair in time')
+      await discard('It did not pair in time')
       return
     }
     let machine: ProviderMachine | undefined
@@ -3453,12 +3621,13 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       if (error.kind === 'capacity' || error.kind === 'other') {
         // The provider gave up on the machine after accepting it (a NoMac
         // session that failed): drop it, and wait as for a refused start.
-        await this.discard(row, provider, error.message)
-        this.backOff(
-          row.pool,
-          row.id,
-          refusalBackoff(error),
-          `The last ${row.pool} machine failed to start: ${error.message}`,
+        await discard(error.message, () =>
+          this.backOff(
+            row.pool,
+            row.id,
+            refusalBackoff(error),
+            `The last ${row.pool} machine failed to start: ${error.message}`,
+          ),
         )
         return
       }
@@ -3476,17 +3645,18 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
           )
       }
       // The same setup would fail again on a new machine: wait before the next.
-      await this.discard(row, provider, error.message)
-      this.backOff(
-        row.pool,
-        row.id,
-        10 * 60_000,
-        `The last ${row.pool} machine failed its setup, so the next starts in 10 minutes: ${error.message}`,
+      await discard(error.message, () =>
+        this.backOff(
+          row.pool,
+          row.id,
+          10 * 60_000,
+          `The last ${row.pool} machine failed its setup, so the next starts in 10 minutes: ${error.message}`,
+        ),
       )
       return
     }
     if (machine == null) {
-      await this.discard(row, provider, 'The provider no longer has it')
+      await discard('The provider no longer has it')
       return
     }
     if (machine.status !== 'active' || machine.address == null) return
@@ -3570,6 +3740,30 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
   }
 
   /**
+   * Destroys a machine with no retire, `retiring` from the start, unless one
+   * is under way. Its place is free before the destroy, and before `then`, which
+   * may end its stages: one may run again at once, and would find the pool
+   * full until the destroy answered.
+   */
+  private async drop(
+    row: MachineRow,
+    provider: CloudProvider,
+    why: string,
+    then?: () => void,
+  ): Promise<void> {
+    if (!this.claim(row)) return
+    try {
+      this.db
+        .prepare("UPDATE cloud_machines SET state='retiring' WHERE id=?")
+        .run(row.id)
+      then?.()
+      await this.discard(row, provider, why)
+    } finally {
+      this.retiring.delete(row.id)
+    }
+  }
+
+  /**
    * Retires a machine: drains it, has the worker remove its identity,
    * pairing, stage directories, keychains and browser profile roots (and
    * checks none remain, logging what went),
@@ -3580,7 +3774,8 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
   async retire(row: MachineRow, why: string): Promise<void> {
     if (!this.claim(row)) return
     try {
-      if (!(await this.drained(row))) return
+      // A master that stopped meanwhile leaves it `ready`, to retire later.
+      if (!(await this.drained(row)) || this.stopped) return
       await this.retireClaimed(row, why)
     } finally {
       this.retiring.delete(row.id)
@@ -3782,6 +3977,8 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
 
   /** One pass: pair booting machines, track use, retire idle ones, keep the firewall and budget current. */
   tick(): Promise<void> {
+    // Beside the pass, which a slow provider can hold for minutes.
+    if (!this.stopped) void this.options.macLimits?.read()
     const pass = (this.ticking ??= this.pass()
       .catch((error: unknown) =>
         this.log(`Cloud pass failed: ${(error as Error).message}`),
@@ -3905,7 +4102,9 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
             pairs.set(account, [...(pairs.get(account) ?? []), row])
           continue
         }
-        await this.pair(row, provider)
+        if (provider instanceof NoMac)
+          this.startMac(row, async (now) => await this.pair(now, provider))
+        else await this.pair(row, provider)
         continue
       }
       if (row.state !== 'ready' || row.fingerprint == null) continue
@@ -3916,6 +4115,10 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       if (account != null && !cloud(account)) {
         if (!this.lanes.has(account))
           retires.set(account, [...(retires.get(account) ?? []), row])
+        continue
+      }
+      if (provider instanceof NoMac) {
+        this.startMac(row, async (now) => await this.retire(now, why))
         continue
       }
       // A browser pool machine's drain waits seconds on its engine, so
@@ -3981,21 +4184,15 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
         // The read took time: the machine may have linked or begun to retire.
         if (
           this.options.registry.link(row.fingerprint!) != null ||
-          this.machineRow(row.id)?.state !== 'ready' ||
-          !this.claim(row)
+          this.machineRow(row.id)?.state !== 'ready'
         )
           continue
-        try {
-          // Its place is free before its stages end: one may run again at
-          // once, and would find the pool full until the destroy answered.
-          this.db
-            .prepare("UPDATE cloud_machines SET state='retiring' WHERE id=?")
-            .run(row.id)
-          this.options.workerGone?.(row.fingerprint!, 'Its machine stopped')
-          await this.discard(row, provider, 'Its machine stopped')
-        } finally {
-          this.retiring.delete(row.id)
-        }
+        const drop = async (): Promise<void> =>
+          await this.drop(row, provider, 'Its machine stopped', () =>
+            this.options.workerGone?.(row.fingerprint!, 'Its machine stopped'),
+          )
+        if (provider instanceof NoMac) this.startMac(row, drop)
+        else await drop()
       }
     }
   }
@@ -4080,6 +4277,33 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
         .finally(() => this.lanes.delete(key))
       this.lanes.set(key, lane)
     }
+  }
+
+  /**
+   * Pairs, retires or stops a NoMac Mac in a lane of its own, unless it is in one:
+   * its setup answers after up to 50 s and its stop is confirmed after
+   * minutes, so an account's Macs hold up neither the pass nor each other.
+   * They share no snapshot to race for. The row is read again, as an
+   * earlier lane may have moved it since the pass read it. Answers whether
+   * the work began.
+   */
+  private startMac(
+    row: MachineRow,
+    work: (row: MachineRow) => Promise<void>,
+  ): boolean {
+    const key = macLane(row.id)
+    const now = this.machineRow(row.id)
+    if (this.stopped || this.lanes.has(key) || now?.state !== row.state)
+      return false
+    const lane = work(now)
+      .catch((error: unknown) =>
+        this.log(
+          `NoMac machine ${row.id}'s work failed: ${(error as Error).message}`,
+        ),
+      )
+      .finally(() => this.lanes.delete(key))
+    this.lanes.set(key, lane)
+    return true
   }
 
   /** Why an idle ready machine retires now, if it does. */
@@ -4304,7 +4528,9 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
    * Drops a machine the master was making or pairing when it stopped. A VM
    * host's create with a public address and no answer yet may still be
    * making the VM with the address's MAC: it goes to the stray sweep by
-   * its VM's name, keeping the address until the VM is destroyed.
+   * its VM's name, keeping the address until the VM is destroyed. A NoMac
+   * Mac is stopped in its own lane (`startMac`), which the passes do not
+   * wait for.
    */
   private async restarted(
     row: MachineRow,
@@ -4326,6 +4552,10 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
         why,
       )
       this.log(`Machine ${row.id} goes once its VM is destroyed: ${why}`)
+      return
+    }
+    if (provider instanceof NoMac && row.provider_id != null) {
+      this.startMac(row, async (now) => await this.drop(now, provider, why))
       return
     }
     await this.discard(row, provider, why)

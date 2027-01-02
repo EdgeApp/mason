@@ -12,6 +12,7 @@ import { MASTER_SESSION_COOKIE } from '../auth.js'
 import { assertShell, type ShellReply } from '../../test/webShell.js'
 import { localOperator } from '../roles.js'
 import { migrateMaster } from '../schema.js'
+import type { Settings } from '../settings.js'
 import { accountId, cloudAccountsArea, storedAccounts } from './accounts.js'
 
 // Replies are read field by field.
@@ -394,6 +395,15 @@ describe('Cloud accounts', function () {
       admin,
     )
     assert.equal(mac.status, 201, mac.text)
+    // Its limit is there at once, for the pool added next; a new key's too.
+    assert.equal(mac.json.mostMacs, 1)
+    const keyed = await c.api(
+      'PUT',
+      '/api/v2/cloud/accounts/mac/key',
+      { key: MAC_KEY },
+      admin,
+    )
+    assert.equal(keyed.json.mostMacs, 1, keyed.text)
     const taken = await c.api(
       'POST',
       '/api/v2/cloud/accounts',
@@ -651,6 +661,183 @@ describe('Cloud accounts', function () {
       'DigitalOcean answered 502; try again later',
     )
     await c.api('DELETE', '/api/v2/cloud/accounts/session', undefined, c.admin)
+  })
+
+  it('U1 keeps the most Macs NoMac last said for an account’s key, asks every five minutes or after a start hit the limit, and never for a listing', async () => {
+    const { CloudAccounts } = await import('./accounts.js')
+    let now = 1_000_000
+    let stored = [
+      { id: 'mac', name: 'NoMac', provider: 'nomac', key: MAC_KEY },
+      { id: 'do', name: 'DO', provider: 'digitalocean', key: DO_KEY },
+    ]
+    let says: () => Response = () => Response.json({})
+    let unreadable = false
+    const asked: string[] = []
+    const logged: string[] = []
+    const accounts = new CloudAccounts({
+      settings: {
+        value: (): unknown => {
+          if (unreadable) throw new Error('disk I/O error')
+          return { accounts: stored }
+        },
+      } as unknown as Settings,
+      now: (): number => now,
+      log: (line): unknown => logged.push(line),
+      fetch: (async (url: string): Promise<Response> => {
+        asked.push(url.replace(/^.*\/api\/v1/, ''))
+        return await Promise.resolve(says())
+      }) as typeof fetch,
+    })
+    const credits = (most: unknown) => (): Response =>
+      Response.json({ credits: { concurrency_limit: most } })
+    const after = async (answer: () => Response): Promise<unknown> => {
+      says = answer
+      now += 5 * 60_000
+      await accounts.readMostMacs()
+      return accounts.mostMacs('mac')
+    }
+    assert.equal(accounts.mostMacs('mac'), undefined)
+    assert.equal(await after(credits(undefined)), undefined)
+    assert.equal(await after(credits(2)), 2)
+    assert.equal(await after(credits(10)), 10)
+    // No number, a wrong one and no answer keep the last.
+    for (const wrong of [undefined, 0, -1, 2.5, 'many'])
+      assert.equal(await after(credits(wrong)), 10)
+    assert.equal(await after(() => new Response('', { status: 500 })), 10)
+    assert.equal(
+      await after(() => {
+        throw new TypeError('fetch failed')
+      }),
+      10,
+    )
+    assert.equal(await after(credits(1)), 1)
+    // Only NoMac is asked, once in five minutes, by calls that share a read.
+    assert(
+      asked.every((route) => route === '/mac/credits' || route === '/account'),
+    )
+    assert.deepEqual(logged, [
+      'NoMac did not say how many Macs the account mac may run at once',
+      'NoMac did not say how many Macs the account mac may run at once',
+    ])
+    // A check whose answer is no number says 0, which the page can read.
+    says = credits('many')
+    const odd = await accounts.check(localOperator, 'mac')
+    assert.deepEqual([odd.check!.nomac!.concurrency, odd.mostMacs], [0, 1])
+    // The account's own answer failing says nothing of the number.
+    assert.equal(await after(credits(1)), 1)
+    logged.length = 0
+    assert.equal(
+      await after(() =>
+        asked.at(-1) === '/account'
+          ? new Response('', { status: 503 })
+          : Response.json({}),
+      ),
+      1,
+    )
+    assert.deepEqual(logged, [])
+    // A credit answer without the number: the account's own has it.
+    assert.equal(
+      await after(() =>
+        Response.json(
+          asked.at(-1) === '/account' ? { limits: { macs: 6 } } : {},
+        ),
+      ),
+      6,
+    )
+    // A settings read that fails ends nothing and keeps the last.
+    unreadable = true
+    now += 5 * 60_000
+    await accounts.readMostMacs()
+    unreadable = false
+    assert.equal(accounts.mostMacs('mac'), 6)
+    assert.equal(logged.at(-1), "NoMac's limits were not read: disk I/O error")
+    // The ask is still due, and goes out once the settings read again.
+    assert.equal(await after(credits(6)), 6)
+    asked.length = 0
+    says = credits(3)
+    await accounts.readMostMacs()
+    now += 5 * 60_000 - 1
+    await accounts.readMostMacs()
+    for (let i = 0; i < 5; i++) accounts.list(localOperator)
+    assert.deepEqual(asked, [])
+    now += 1
+    await Promise.all([accounts.readMostMacs(), accounts.readMostMacs()])
+    assert.equal(asked.length, 1)
+    assert.deepEqual(
+      accounts.list(localOperator).map(({ mostMacs }) => mostMacs),
+      [3, undefined],
+    )
+    // A start that hit the limit has it read at once.
+    says = credits(2)
+    accounts.limitReached('mac')
+    accounts.limitReached('unknown')
+    await accounts.readMostMacs()
+    assert.equal(accounts.mostMacs('mac'), 2)
+    // A person's check reads it too, and a failed one keeps it.
+    says = credits(4)
+    assert.equal((await accounts.check(localOperator, 'mac')).mostMacs, 4)
+    says = (): Response => new Response('', { status: 502 })
+    const down = await accounts.check(localOperator, 'mac')
+    assert.deepEqual([down.check!.state, down.mostMacs], ['unavailable', 4])
+    // A start that hit the limit while a read was under way has it read again.
+    says = (): Response => {
+      accounts.limitReached('mac')
+      return credits(3)()
+    }
+    now += 5 * 60_000
+    await accounts.readMostMacs()
+    says = credits(4)
+    await accounts.readMostMacs()
+    assert.equal(accounts.mostMacs('mac'), 4)
+    // An answer for a key replaced meanwhile is dropped.
+    const before = stored
+    says = (): Response => {
+      stored = [{ ...before[0]!, key: `${MAC_KEY}1` }]
+      return credits(9)()
+    }
+    await accounts.check(localOperator, 'mac')
+    assert.equal(accounts.mostMacs('mac'), undefined)
+    stored = before
+    assert.equal(accounts.mostMacs('mac'), 4)
+    // Another key may be another account's; a removed account is forgotten.
+    stored = [{ ...stored[0]!, key: `${MAC_KEY}2` }]
+    assert.equal(accounts.mostMacs('mac'), undefined)
+    says = credits(5)
+    await accounts.readMostMacs()
+    assert.equal(accounts.mostMacs('mac'), 5)
+    const again = stored
+    stored = []
+    await accounts.readMostMacs()
+    stored = again
+    assert.equal(accounts.mostMacs('mac'), undefined)
+  })
+
+  it('U1 gives NoMac’s two reads of a limit one deadline between them', async () => {
+    const { CloudAccounts } = await import('./accounts.js')
+    const signals: Array<AbortSignal | null | undefined> = []
+    const accounts = new CloudAccounts({
+      settings: {
+        value: (): unknown => ({
+          accounts: [
+            { id: 'mac', name: 'NoMac', provider: 'nomac', key: MAC_KEY },
+          ],
+        }),
+      } as unknown as Settings,
+      now: (): number => 1_000_000,
+      fetch: (async (url: string, init: RequestInit): Promise<Response> => {
+        signals.push(init.signal)
+        return await Promise.resolve(
+          Response.json(
+            url.endsWith('/account') ? { limits: { macs: 6 } } : {},
+          ),
+        )
+      }) as typeof fetch,
+    })
+    await accounts.readMostMacs()
+    assert.equal(accounts.mostMacs('mac'), 6)
+    assert.equal(signals.length, 2)
+    assert(signals[0] instanceof AbortSignal)
+    assert.equal(signals[1], signals[0])
   })
 
   it('U1.6 the cloud accounts commands add, list, check and remove', async () => {

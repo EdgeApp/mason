@@ -259,6 +259,14 @@ export async function cluster(
       tickMs: 100,
       graceMs: 1000,
       ...options.masterOptions,
+      // A suite with a NoMac account and no fake never asks the real one.
+      cloud: {
+        ...options.masterOptions?.cloud,
+        nomac: {
+          api: 'https://127.0.0.1:9/api/v1',
+          ...options.masterOptions?.cloud?.nomac,
+        },
+      },
       // A machine's readiness passes 100 ms apart and its retries every
       // 200 ms, so a suite's bring-up fits its waits; a suite's own
       // timings win key by key.

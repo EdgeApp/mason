@@ -18,10 +18,9 @@ import {
  * reaches its worker through NoMac's SSH gateway. A NoMac Mac is never
  * snapshotted: retiring it stops the session.
  *
- * An account runs one Mac at a time unless a start asks for a second beside
- * it (`parallel`), which NoMac gives an account that has bought credit while
- * it has a Mac to spare. With none to spare the start is a capacity failure,
- * and the pool tries again later.
+ * Every start is a new Mac, up to the most its account runs at once, which
+ * NoMac says (`CloudAccounts.mostMacs`). Past that, or with no Mac free, the
+ * start is a capacity failure, and the pool tries again later.
  */
 
 interface Session {
@@ -47,22 +46,29 @@ export interface NoMacOptions {
   /** TLS options for the gateway (a test CA). */
   gatewayTls?: Pick<ConnectionOptions, 'ca'>
   wait?: (ms: number) => Promise<void>
+  /** Whether the master is ending, and a stop waits no longer. */
+  ending?: () => boolean
 }
 
 export const NOMAC_LINK_PORT = 9310
 
-/**
- * The drive a second Mac beside a running one keeps its caches on: the
- * account's default drive is usually on the first, and a start that names
- * no drive would get a new, empty one every time.
- */
-export const NOMAC_PARALLEL_DRIVE = 'mason-parallel'
-
 /** Tries of one start whose answer was lost (a timeout, an outage) before it fails. */
 const START_ATTEMPTS = 3
+/** What a Mac's spend cap allows over the price of its hours, in percent. */
+const SPEND_ROOM = 10
+/** How long a start waits for the price. */
+const PRICE_WAIT_MS = 10_000
 
-/** NoMac's answers that it has no Mac for the account now. */
-const capacityCodes = new Set(['session_limit_reached', 'capacity_unavailable'])
+/**
+ * NoMac's answers that it has no Mac for the account now: it runs its most,
+ * too many starts wait already, or none was free in time.
+ */
+const capacityCodes = new Set([
+  'session_limit_reached',
+  'queue_full',
+  'queue_expired',
+  'capacity_unavailable',
+])
 
 export class NoMac implements CloudProvider {
   /** NoMac Macs keep no snapshots. */
@@ -73,6 +79,8 @@ export class NoMac implements CloudProvider {
     { script: string; job?: string; done?: boolean }
   >()
   private rate: number | undefined
+  /** The price an hour that NoMac last gave, in millionths of a dollar. */
+  private offered: number | undefined
 
   constructor(
     private readonly key: string,
@@ -97,6 +105,7 @@ export class NoMac implements CloudProvider {
     route: string,
     body?: unknown,
     idempotencyKey?: string,
+    timeoutMs = 60_000,
   ): Promise<T> {
     let response: Response
     try {
@@ -111,7 +120,7 @@ export class NoMac implements CloudProvider {
             : { 'Idempotency-Key': idempotencyKey }),
         },
         ...(body == null ? {} : { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(60_000),
+        signal: AbortSignal.timeout(timeoutMs),
       })
     } catch (error) {
       throw new ProviderError(
@@ -132,7 +141,7 @@ export class NoMac implements CloudProvider {
       `NoMac ${method} ${route.split('?')[0]}: ${response.status} ${error.message ?? error.code ?? ''}`.trim()
     if (error.code != null && capacityCodes.has(error.code))
       throw new ProviderError(message, 'capacity', error.code)
-    if (error.code === 'drive_in_use')
+    if (error.code === 'drive_limit_reached')
       throw new ProviderError(message, 'other', error.code)
     if (response.status === 402)
       throw new ProviderError(
@@ -165,50 +174,43 @@ export class NoMac implements CloudProvider {
   }
 
   /**
-   * Starts a Mac: alone when the account runs none, or as a second beside
-   * the running one on Mason's own drive (any free drive when that one is on
-   * a Mac too). With no Mac to spare it is a capacity failure. Each kind of
-   * start has its own idempotency key, since NoMac answers a key only for
+   * Starts a Mac on the account's default drive, or one NoMac makes while
+   * another Mac has that. With no drive to be had it starts without one, its
+   * caches empty, under a key of its own, since NoMac answers a key only for
    * the same body.
    */
   async create(spec: MachineSpec): Promise<ProviderMachine> {
     const limits = spec.limits ?? {}
-    const post = async (
-      key: string,
-      extra: Record<string, unknown>,
-      drive?: string,
-    ): Promise<Session> =>
-      (
-        await this.call<{ session: Session }>(
-          'POST',
-          '/mac/sessions',
-          {
-            public_key: this.options.sshKey().publicKey,
-            profile: 'standard',
-            limits: {
-              ...(limits.maxSeconds == null
-                ? {}
-                : { max_duration_seconds: limits.maxSeconds }),
-              ...(limits.idleSeconds == null
-                ? {}
-                : { idle_timeout_seconds: limits.idleSeconds }),
-            },
-            access: { prompts: 'auto', ...(drive == null ? {} : { drive }) },
-            ...extra,
-          },
-          key,
-        )
-      ).session
+    // Once for all tries: a repeated key must come with the same body.
+    const cap =
+      limits.maxSeconds == null
+        ? undefined
+        : await this.spendCap(limits.maxSeconds)
     // A start whose answer was lost may have made a Mac: ask again with the
     // same key and body, which NoMac answers with that Mac, before giving up.
-    const start = async (
-      key: string,
-      extra: Record<string, unknown> = {},
-      drive?: string,
-    ): Promise<Session> => {
+    const start = async (key: string, drive?: 'none'): Promise<Session> => {
       for (let attempt = 1; ; attempt++)
         try {
-          return await post(key, extra, drive)
+          const { session } = await this.call<{ session: Session }>(
+            'POST',
+            '/mac/sessions',
+            {
+              public_key: this.options.sshKey().publicKey,
+              profile: 'standard',
+              limits: {
+                ...(limits.maxSeconds == null
+                  ? {}
+                  : { max_duration_seconds: limits.maxSeconds }),
+                ...(limits.idleSeconds == null
+                  ? {}
+                  : { idle_timeout_seconds: limits.idleSeconds }),
+                ...(cap == null ? {} : { spend_cap_microunits: cap }),
+              },
+              access: { prompts: 'auto', ...(drive == null ? {} : { drive }) },
+            },
+            key,
+          )
+          return session
         } catch (error) {
           if (
             !(error instanceof ProviderError && error.kind === 'unavailable') ||
@@ -218,26 +220,14 @@ export class NoMac implements CloudProvider {
           await this.pause(attempt * 5000)
         }
     }
-    const refused = (error: unknown, code: string): boolean =>
-      error instanceof ProviderError && error.code === code
-    let session: Session
-    try {
-      session = await start(spec.name)
-    } catch (error) {
-      if (!refused(error, 'session_limit_reached')) throw error
-      try {
-        session = await start(
-          `${spec.name}-parallel`,
-          { parallel: true },
-          NOMAC_PARALLEL_DRIVE,
-        )
-      } catch (second) {
-        if (!refused(second, 'drive_in_use')) throw second
-        session = await start(`${spec.name}-parallel-drive`, {
-          parallel: true,
-        })
-      }
-    }
+    const session = await start(spec.name).catch(async (error: unknown) => {
+      if (
+        !(error instanceof ProviderError) ||
+        error.code !== 'drive_limit_reached'
+      )
+        throw error
+      return await start(`${spec.name}-no-drive`, 'none')
+    })
     this.setups.set(session.id, { script: spec.userData })
     return this.machine(session, false)
   }
@@ -304,7 +294,10 @@ export class NoMac implements CloudProvider {
     return []
   }
 
-  /** Stops the session and waits until NoMac confirms the Mac is wiped. */
+  /**
+   * Stops the session and waits until NoMac confirms the Mac is wiped: for
+   * minutes, so a master that ends leaves the rest to its next start.
+   */
   async destroy(id: string): Promise<void> {
     try {
       await this.call('DELETE', `/mac/sessions/${id}`)
@@ -320,6 +313,11 @@ export class NoMac implements CloudProvider {
       )
       if (session.cleanup_confirmed === true || session.state === 'failed')
         return
+      if (this.options.ending?.() === true)
+        throw new ProviderError(
+          `NoMac session ${id} is stopping as the master ends`,
+          'unavailable',
+        )
       await this.pause(5000)
     }
     throw new ProviderError(
@@ -343,16 +341,39 @@ export class NoMac implements CloudProvider {
   /** A NoMac Mac accepts no inbound connection; its link is the gateway. */
   async firewall(): Promise<void> {}
 
-  /** NoMac's one size, at the offer's rate. */
-  async sizeFacts(): Promise<Map<string, SizeFacts>> {
+  /** Reads the account's price into `offered`; an answer without one keeps the last. */
+  private async readOffer(timeoutMs?: number): Promise<void> {
     const { credits } = await this.call<{
       credits?: {
         pricing?: { offer?: { rate_microunits_per_hour?: string } }
       }
-    }>('GET', '/mac/credits')
-    const priceHourly =
-      Number(credits?.pricing?.offer?.rate_microunits_per_hour ?? 800_000) /
-      1_000_000
+    }>('GET', '/mac/credits', undefined, undefined, timeoutMs)
+    const said = Number(credits?.pricing?.offer?.rate_microunits_per_hour)
+    if (Number.isSafeInteger(said) && said > 0) this.offered = said
+  }
+
+  /**
+   * The most a Mac of these seconds may cost, in millionths of a dollar: its
+   * hours at NoMac's price, and a little room. NoMac's own cap is 5 dollars,
+   * which ends a Mac before eight hours. Undefined, which leaves NoMac's own,
+   * while the price is not known.
+   */
+  private async spendCap(seconds: number): Promise<string | undefined> {
+    try {
+      await this.readOffer(PRICE_WAIT_MS)
+    } catch {
+      // The last price holds; the start itself says what is wrong.
+    }
+    if (this.offered == null) return undefined
+    return String(
+      Math.ceil((this.offered * seconds * (100 + SPEND_ROOM)) / 360_000),
+    )
+  }
+
+  /** NoMac's one size, at the offer's rate. */
+  async sizeFacts(): Promise<Map<string, SizeFacts>> {
+    await this.readOffer()
+    const priceHourly = (this.offered ?? 800_000) / 1_000_000
     this.rate = priceHourly
     return new Map([['standard', { priceHourly }]])
   }

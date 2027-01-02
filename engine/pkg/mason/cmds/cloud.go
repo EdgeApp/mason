@@ -85,7 +85,7 @@ type accountAnswer struct {
 	ID, Provider, Name        raw
 	AccessKeyID               raw `json:"accessKeyId"`
 	Region, DeviceFarmProject raw
-	Check                     raw
+	MostMacs, Check           raw
 }
 
 // describeAccount is lib/cli.js's line for an account and its last check.
@@ -130,8 +130,17 @@ func describeAccount(account accountAnswer) (string, error) {
 			if json.Unmarshal(check.Nomac, &nomac) != nil || nomac.Credit == nil {
 				return "", fmt.Errorf("the account's check has no credit: %s", check.Nomac)
 			}
-			state = fmt.Sprintf("ok: $%s credit, %s at a time", toFixed(*nomac.Credit, 2), text(nomac.Concurrency))
+			state = fmt.Sprintf("ok: $%s credit", toFixed(*nomac.Credit, 2))
+			// 0 is a NoMac that did not say.
+			var most float64
+			if nullish(account.MostMacs) && json.Unmarshal(nomac.Concurrency, &most) == nil && most >= 1 {
+				state += fmt.Sprintf(", %s at a time", text(nomac.Concurrency))
+			}
 		}
+	}
+	// The limit last read, as the Cloud page shows it, whatever the check says.
+	if !nullish(account.MostMacs) {
+		state += fmt.Sprintf(", %s at a time", text(account.MostMacs))
 	}
 	if isString(account.Provider, "aws") {
 		// The access key id's last four characters, as the Cloud page shows it.

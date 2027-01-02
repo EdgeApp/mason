@@ -39,11 +39,8 @@ interface FakeSession {
   polls: number
   node?: RunningNode
   cleanup_confirmed?: boolean
-  /** The drive it holds: `default` unless the start named one. */
+  /** The drive it holds: `default`, one NoMac made for it, or `none`. */
   drive: string
-  parallel: boolean
-  /** Started while `limits` were on, so they count it. */
-  counted: boolean
 }
 
 /**
@@ -69,12 +66,26 @@ export class FakeNoMac {
   /** Polls before a new session is ready. */
   readyAfter = 2
   /**
-   * NoMac's limits on Macs at once, when a test turns them on: one, and a
-   * second only with `parallel` while `spare` (NoMac has a Mac for the
-   * account); a named drive on a running Mac is `drive_in_use`. They count
-   * only the sessions started while they are on.
+   * The most Macs the account runs at once, as `/mac/credits` says it and a
+   * start past it is refused; any number, and none said, while undefined.
    */
-  limits: { spare: boolean } | undefined
+  most: number | undefined
+  /** What `/mac/credits` says in place of `most`. */
+  saysMost: unknown
+  /** The price of an hour, in millionths of a dollar; none said while undefined. */
+  price: string | undefined = '800000'
+  /** Answer `/mac/credits` with this status. */
+  failCredits: number | undefined
+  /** Refuse each start with this code. */
+  refuse: string | undefined
+  /** No drive is left for a Mac while another has the default. */
+  drivesSpent = false
+  /** Hold the answers of setup jobs and of reads after a stop until this settles. */
+  hang: Promise<void> | undefined
+  /** Answer each stop with this status. */
+  failStops: number | undefined
+  /** Leave the cleanup of stopped sessions unconfirmed. */
+  cleaning = false
   /** Make the next start's session, then answer 503 as if the answer were lost. */
   loseNextStart = false
   /** A fetch and TLS options that trust this server. */
@@ -208,41 +219,40 @@ export class FakeNoMac {
       const known = key == null ? undefined : this.byKey.get(key)
       if (known != null)
         return send(200, { session: this.view(this.sessions.get(known)!) })
+      // As NoMac's own client sends it: a string of digits, never a number.
+      const cap = (body?.limits as Record<string, unknown> | undefined)
+        ?.spend_cap_microunits
+      if (
+        cap !== undefined &&
+        !(typeof cap === 'string' && /^[1-9]\d{0,17}$/.test(cap))
+      )
+        return send(400, {
+          error: { code: 'invalid_request', message: 'Invalid spend cap' },
+        })
       if (this.credit <= 0)
         return send(402, {
           error: { code: 'insufficient_credit', message: 'No credit left' },
         })
-      const parallel = body?.parallel === true
+      if (this.refuse != null)
+        return send(409, { error: { code: this.refuse, message: 'Refused' } })
       const named = (body?.access as { drive?: unknown } | undefined)?.drive
       const running = [...this.sessions.values()].filter(
-        (session) =>
-          session.counted &&
-          session.state !== 'stopped' &&
-          session.state !== 'failed',
+        (session) => session.state !== 'stopped' && session.state !== 'failed',
       )
+      if (this.most != null && running.length >= this.most)
+        return send(409, {
+          error: {
+            code: 'session_limit_reached',
+            message: `The account runs its ${this.most} Macs at once`,
+          },
+        })
       let drive = typeof named === 'string' ? named : 'default'
-      if (this.limits != null) {
-        if (running.length > 0 && !parallel)
+      if (named == null && running.some((session) => session.drive === drive)) {
+        if (this.drivesSpent)
           return send(409, {
-            error: {
-              code: 'session_limit_reached',
-              message: `Mac ${running[0]!.id} is running`,
-            },
+            error: { code: 'drive_limit_reached', message: 'No drive is free' },
           })
-        if (running.length > 0 && (!this.limits.spare || running.length >= 2))
-          return send(409, {
-            error: {
-              code: 'capacity_unavailable',
-              message: 'No Mac to spare',
-            },
-          })
-        const holder = running.find((session) => session.drive === drive)
-        if (holder != null && typeof named === 'string')
-          return send(409, {
-            error: { code: 'drive_in_use', message: holder.id },
-          })
-        // A start naming no drive while another Mac has the default gets its own.
-        if (holder != null) drive = `drive-${this.sessions.size + 1}`
+        drive = `drive-${this.sessions.size + 1}`
       }
       const session: FakeSession = {
         id: `ses_${randomBytes(6).toString('hex')}`,
@@ -251,8 +261,6 @@ export class FakeNoMac {
         limits: (body?.limits ?? {}) as Record<string, unknown>,
         polls: 0,
         drive,
-        parallel,
-        counted: this.limits != null,
       }
       this.sessions.set(session.id, session)
       if (key != null) this.byKey.set(key, session.id)
@@ -270,13 +278,23 @@ export class FakeNoMac {
           this.view(session),
         ),
       })
-    if (route === 'GET /mac/credits')
+    if (route === 'GET /me') return send(200, { org: { name: 'Example' } })
+    if (route === 'GET /mac/credits') {
+      if (this.failCredits != null)
+        return send(this.failCredits, {
+          error: { code: 'unavailable', message: 'Try again later' },
+        })
+      const says = this.saysMost ?? this.most
       return send(200, {
         credits: {
           spendable_microunits: String(this.credit),
-          pricing: { offer: { rate_microunits_per_hour: '800000' } },
+          ...(says == null ? {} : { concurrency_limit: says }),
+          ...(this.price == null
+            ? {}
+            : { pricing: { offer: { rate_microunits_per_hour: this.price } } }),
         },
       })
+    }
     if (
       (match = /^(GET|DELETE) \/mac\/sessions\/([^/]+)$/.exec(route)) != null
     ) {
@@ -286,6 +304,10 @@ export class FakeNoMac {
           error: { code: 'not_found', message: 'No session' },
         })
       if (match[1] === 'DELETE') {
+        if (this.failStops != null)
+          return send(this.failStops, {
+            error: { code: 'unavailable', message: 'Try again later' },
+          })
         session.state = 'stopping'
         await session.node?.close()
         session.node = undefined
@@ -294,7 +316,8 @@ export class FakeNoMac {
       session.polls++
       if (session.state === 'provisioning' && session.polls >= this.readyAfter)
         session.state = 'ready'
-      if (session.state === 'stopping') {
+      if (session.state === 'stopping' && !this.cleaning) {
+        await this.hang
         session.state = 'stopped'
         session.cleanup_confirmed = true
       }
@@ -303,6 +326,7 @@ export class FakeNoMac {
     if ((match = /^POST \/mac\/sessions\/([^/]+)\/jobs$/.exec(route)) != null) {
       const session = this.sessions.get(match[1]!)!
       const argv = (body?.argv ?? []) as string[]
+      await this.hang
       if (this.failSetup != null) {
         const code = this.failSetup
         this.failSetup = undefined

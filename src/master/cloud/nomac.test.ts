@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import { version } from '../../version.js'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 import { after, before, describe, it } from 'mocha'
 import { dialWire, PinMismatch } from '../../link/network.js'
@@ -10,7 +16,7 @@ import { createCertificate, certificateHash } from '../../node/certificate.js'
 import { cluster, type Cluster } from '../../test/cluster.js'
 import { FakeNoMac, sshKeyPair } from '../../test/fakeNoMac.js'
 import { MachineFailed, ProviderError } from './digitalocean.js'
-import { NoMac, NOMAC_PARALLEL_DRIVE } from './nomac.js'
+import { NoMac } from './nomac.js'
 import { nomacLimits } from './pools.js'
 
 // Runs and requests are read field by field.
@@ -82,7 +88,11 @@ describe('NoMac Macs', function () {
     assert.deepEqual(created.body, {
       public_key: key.public,
       profile: 'standard',
-      limits: { max_duration_seconds: 3600, idle_timeout_seconds: 900 },
+      limits: {
+        max_duration_seconds: 3600,
+        idle_timeout_seconds: 900,
+        spend_cap_microunits: '880000',
+      },
       access: { prompts: 'auto' },
     })
     // A repeat with the same key is the same session.
@@ -191,6 +201,24 @@ describe('NoMac Macs', function () {
     const [session] = [...fake.sessions.values()]
     await nomac.destroy(session!.id)
     assert.equal(session!.cleanup_confirmed, true)
+    // A master that ends leaves the wait to its next start.
+    const ending = new NoMac(FakeNoMac.KEY, {
+      api: fake.api,
+      fetch: fake.fetch,
+      sshKey,
+      ending: (): boolean => true,
+    })
+    session!.cleanup_confirmed = undefined
+    fake.cleaning = true
+    await assert.rejects(
+      ending.destroy(session!.id),
+      (error: unknown) =>
+        error instanceof ProviderError &&
+        error.kind === 'unavailable' &&
+        /is stopping as the master ends/.test(error.message),
+    )
+    fake.cleaning = false
+    await ending.destroy(session!.id)
     // Gone already is fine.
     await nomac.destroy('ses_none')
     await assert.rejects(nomac.snapshot(), /NoMac Macs are not snapshotted/)
@@ -202,95 +230,100 @@ describe('NoMac Macs', function () {
     assert.equal(nomac.supportsSnapshots, false)
   })
 
-  it('U7.9 a second Mac starts beside the running one on Mason’s drive, any free one when that is taken; a third is a capacity failure', async () => {
-    fake.limits = { spare: true }
-    const spec = (name: string): Json => ({
-      name,
-      region: 'nomac',
-      size: 'standard',
-      image: 'macos',
-      tags: [],
-      userData: '',
-    })
-    const starts = (from: number): Json[] =>
-      fake.requests
-        .slice(from)
-        .filter(
-          (request) =>
-            request.method === 'POST' &&
-            request.path === '/api/v1/mac/sessions',
-        )
-        .map((request) => ({
-          key: request.key,
-          parallel: (request.body as Json).parallel,
-          drive: (request.body as Json).access.drive,
-        }))
-    const session = (id: string): Json => fake.sessions.get(id)
+  const spec = (name: string): Json => ({
+    name,
+    region: 'nomac',
+    size: 'standard',
+    image: 'macos',
+    tags: [],
+    userData: '',
+  })
+  /** The starts asked for since a request: each one's key, and what it says of drives and `parallel`. */
+  const starts = (from: number): Json[] =>
+    fake.requests
+      .slice(from)
+      .filter(
+        (request) =>
+          request.method === 'POST' && request.path === '/api/v1/mac/sessions',
+      )
+      .map((request) => ({
+        key: request.key,
+        access: (request.body as Json).access,
+        ...('parallel' in (request.body as Json) ? { parallel: true } : {}),
+      }))
+  const access = { prompts: 'auto' }
+  const capacity =
+    (code: string) =>
+    (error: unknown): boolean =>
+      error instanceof ProviderError &&
+      error.kind === 'capacity' &&
+      error.code === code
+
+  it('U5 each start up to the account’s limit is one request, and one past it is one request and a capacity failure', async () => {
+    for (const session of fake.sessions.values()) session.state = 'stopped'
     try {
-      // Alone: no parallel, the account's default drive.
-      let from = fake.requests.length
-      const first = await nomac.create(spec('mac-1'))
-      assert.deepEqual(starts(from), [
-        { key: 'mac-1', parallel: undefined, drive: undefined },
-      ])
-      assert.equal(session(first.id).drive, 'default')
-      // Beside it: refused alone, then started with parallel on Mason’s drive.
-      from = fake.requests.length
-      const second = await nomac.create(spec('mac-2'))
-      assert.deepEqual(starts(from), [
-        { key: 'mac-2', parallel: undefined, drive: undefined },
-        { key: 'mac-2-parallel', parallel: true, drive: 'mason-parallel' },
-      ])
-      assert.deepEqual(
-        [session(second.id).parallel, session(second.id).drive],
-        [true, NOMAC_PARALLEL_DRIVE],
-      )
-      // A third while two run: NoMac has none to spare.
-      await assert.rejects(
-        nomac.create(spec('mac-3')),
-        (error: unknown) =>
-          error instanceof ProviderError &&
-          error.kind === 'capacity' &&
-          error.code === 'capacity_unavailable',
-      )
-      // The first stops; a new second finds Mason’s drive on the running Mac
-      // and takes any free one (here the default, now free).
-      await nomac.destroy(first.id)
-      from = fake.requests.length
-      const third = await nomac.create(spec('mac-4'))
-      assert.deepEqual(starts(from), [
-        { key: 'mac-4', parallel: undefined, drive: undefined },
-        { key: 'mac-4-parallel', parallel: true, drive: 'mason-parallel' },
-        { key: 'mac-4-parallel-drive', parallel: true, drive: undefined },
-      ])
-      assert.equal(session(third.id).drive, 'default')
-      // With no Mac to spare, the second is a capacity failure, not a retry loop.
-      fake.limits = { spare: false }
-      await nomac.destroy(third.id)
-      await assert.rejects(
-        nomac.create(spec('mac-5')),
-        (error: unknown) =>
-          error instanceof ProviderError && error.kind === 'capacity',
-      )
-      await nomac.destroy(second.id)
+      for (const most of [1, 2, 3]) {
+        fake.most = most
+        const made: string[] = []
+        const from = fake.requests.length
+        for (let i = 1; i <= most; i++)
+          made.push((await nomac.create(spec(`most-${most}-${i}`))).id)
+        await assert.rejects(
+          nomac.create(spec(`most-${most}-over`)),
+          capacity('session_limit_reached'),
+        )
+        assert.deepEqual(
+          starts(from),
+          [...made.map((_, i) => `${i + 1}`), 'over'].map((end) => ({
+            key: `most-${most}-${end}`,
+            access,
+          })),
+        )
+        for (const id of made) await nomac.destroy(id)
+      }
     } finally {
-      fake.limits = undefined
+      fake.most = undefined
     }
   })
 
-  it('U7.9 a start whose answer was lost is asked again with the same key, and makes one Mac; a session NoMac failed is a capacity failure', async () => {
-    const spec: Json = {
-      name: 'lost-1',
-      region: 'nomac',
-      size: 'standard',
-      image: 'macos',
-      tags: [],
-      userData: '',
+  it('U5 with no drive to be had a Mac starts without one, and too many waiting starts are a capacity failure', async () => {
+    const first = await nomac.create(spec('drive-1'))
+    fake.drivesSpent = true
+    try {
+      const from = fake.requests.length
+      const second = await nomac.create(spec('drive-2'))
+      assert.equal(fake.sessions.get(second.id)!.drive, 'none')
+      assert.deepEqual(starts(from), [
+        { key: 'drive-2', access },
+        { key: 'drive-2-no-drive', access: { ...access, drive: 'none' } },
+      ])
+      // Asked again, as after a lost answer, it is the same Mac.
+      assert.equal((await nomac.create(spec('drive-2'))).id, second.id)
+      await nomac.destroy(second.id)
+      fake.refuse = 'queue_full'
+      await assert.rejects(
+        nomac.create(spec('drive-3')),
+        capacity('queue_full'),
+      )
+    } finally {
+      fake.drivesSpent = false
+      fake.refuse = undefined
     }
+    const session = fake.sessions.get(first.id)!
+    session.state = 'failed'
+    session.failure_code = 'queue_expired'
+    await assert.rejects(
+      nomac.get(first.id),
+      (error: unknown) =>
+        error instanceof MachineFailed && error.kind === 'capacity',
+    )
+  })
+
+  it('U7.9 a start whose answer was lost is asked again with the same key, and makes one Mac; a session NoMac failed is a capacity failure', async () => {
     const before = fake.sessions.size
     const from = fake.requests.length
     fake.loseNextStart = true
-    const made = await nomac.create(spec)
+    const made = await nomac.create(spec('lost-1'))
     assert.equal(fake.sessions.size, before + 1)
     assert.deepEqual(
       fake.requests
@@ -310,6 +343,66 @@ describe('NoMac Macs', function () {
         error.code === 'capacity_unavailable',
     )
     session.state = 'stopped'
+  })
+
+  it('U7.9 a start’s spend cap is its hours at NoMac’s price and a tenth more; a price not read leaves the last, and none known leaves NoMac’s own cap', async () => {
+    const client = (): NoMac =>
+      new NoMac(FakeNoMac.KEY, {
+        api: fake.api,
+        fetch: fake.fetch,
+        sshKey,
+        // The price moves between two tries of one start.
+        wait: async (): Promise<void> => {
+          fake.price = '1200000'
+          await Promise.resolve()
+        },
+      })
+    const capped = async (
+      by: NoMac,
+      name: string,
+      hours?: number,
+    ): Promise<unknown> => {
+      const made = await by.create({
+        ...spec(name),
+        ...(hours == null ? {} : { limits: { maxSeconds: hours * 3600 } }),
+      })
+      const session = fake.sessions.get(made.id)!
+      session.state = 'stopped'
+      return session.limits.spend_cap_microunits
+    }
+    const one = client()
+    try {
+      fake.price = '900000'
+      assert.equal(await capped(one, 'cap-8', 8), '7920000')
+      assert.equal(await capped(one, 'cap-1', 1), '990000')
+      assert.equal(await capped(one, 'cap-none'), undefined)
+      // A new price counts from the next start on.
+      fake.price = '1500000'
+      assert.equal(await capped(one, 'cap-dearer', 8), '13200000')
+      fake.failCredits = 503
+      assert.equal(await capped(one, 'cap-away', 8), '13200000')
+      assert.equal(await capped(client(), 'cap-never', 8), undefined)
+      fake.failCredits = undefined
+      for (const wrong of [undefined, '0', 'many']) {
+        fake.price = wrong
+        assert.equal(await capped(one, `cap-last-${wrong}`, 8), '13200000')
+        assert.equal(await capped(client(), `cap-${wrong}`, 8), undefined)
+      }
+      // A start asked again has the same cap, whatever the price does.
+      fake.price = '900000'
+      const from = fake.requests.length
+      fake.loseNextStart = true
+      assert.equal(await capped(one, 'cap-lost', 8), '7920000')
+      const starts = fake.requests
+        .slice(from)
+        .filter((request) => request.path.endsWith('/mac/sessions'))
+      assert.equal(starts.length, 2)
+      assert.deepEqual(starts[1]!.body, starts[0]!.body)
+      assert.equal(fake.price, '1200000')
+    } finally {
+      fake.price = '800000'
+      fake.failCredits = undefined
+    }
   })
 
   it('U7.5 the gateway client accepts only the host key /access reported', async () => {
@@ -398,9 +491,14 @@ describe('A NoMac pool', function () {
   let c: Cluster
   let fake: FakeNoMac
   let offset = 0
+  /** While this file is there, a build goes on. */
+  let gate: string
+  let repo: ReturnType<Cluster['repo']>
+  let commits = 0
 
   before(async () => {
     const dir = root('nomac-pool-')
+    gate = path.join(dir, 'gate')
     fake = new FakeNoMac(dir)
     await fake.start()
     c = await cluster(path.join(dir, 'cluster'), {
@@ -466,7 +564,7 @@ describe('A NoMac pool', function () {
         ],
       },
     )
-    const repo = c.repo('fixtures/nomac')
+    repo = c.repo('fixtures/nomac')
     repo.commit({
       'Masonfile.ts': `
 import type { Setup, Stage } from '@mason/types'
@@ -476,6 +574,9 @@ export function setup(m: Setup) {
   m.stage('build', { on: 'mac', run: build })
 }
 export async function build(ctx: Stage) {
+  const { existsSync } = await import('node:fs')
+  while (existsSync(${JSON.stringify(gate)}))
+    await new Promise((resolve) => setTimeout(resolve, 100))
   return { node: ctx.node.name }
 }
 `,
@@ -490,8 +591,10 @@ export async function build(ctx: Stage) {
     await fake?.close()
   })
 
-  it('U7.4 a NoMac pool runs up to two Macs at once for at most eight hours each, in NoMac’s profile', async () => {
+  it('U7.4 a NoMac pool runs up to as many Macs at once as its account does, for at most eight hours each, in NoMac’s profile', async () => {
     const settings = c.master.master!.settings
+    fake.most = 2
+    await c.api('POST', '/api/v2/cloud/accounts/mac/check', {})
     const pool = (extra: Json = {}): Json => ({
       name: 'mac',
       type: 'mac',
@@ -611,7 +714,11 @@ export async function build(ctx: Stage) {
           (request) => request.path === '/api/v1/mac/sessions',
         )!.body as Json
       ).limits,
-      { max_duration_seconds: 8 * 3600, idle_timeout_seconds: 15 * 60 },
+      {
+        max_duration_seconds: 8 * 3600,
+        idle_timeout_seconds: 15 * 60,
+        spend_cap_microunits: '7040000',
+      },
     )
     // A dropped tunnel is a dropped link; the master dials again through a new token.
     const machine = c.master.master!.pools.machines()[0]! as Json
@@ -691,5 +798,468 @@ export async function build(ctx: Stage) {
     // No second Mac while the pool waits.
     assert.equal(fake.sessions.size, before + 1)
     await c.api('POST', `/api/v2/runs/${id}/cancel`, {})
+  })
+
+  /** Lets five minutes pass, after which NoMac is asked for the limit, until the master has it. */
+  const limit = async (most: number): Promise<void> => {
+    fake.most = most
+    offset += 5 * 60_000
+    await c.until(
+      () => c.master.master!.cloudAccounts.mostMacs('mac') === most,
+      10_000,
+      `the limit of ${most}`,
+    )
+  }
+  const save = async (maxNodes: number): Promise<number> => {
+    const saved = await c.master.master!.settings.set(
+      { role: 'admin', label: 'paul' },
+      'cloud',
+      {
+        // Rows dated 1970 count toward the month.
+        monthlyBudget: 1_000_000,
+        pools: [
+          {
+            name: 'mac',
+            type: 'mac',
+            account: 'mac',
+            ttlMinutes: 5,
+            labels: ['builder', 'setup'],
+            maxNodes,
+          },
+        ],
+      },
+    )
+    return (saved.pools as Json[])[0].maxNodes
+  }
+  /** A run of a commit of its own, as runs of one commit share a build. */
+  const start = async (): Promise<string> => {
+    const branch = `branch-${++commits}`
+    repo.commit({ 'branch.txt': branch }, branch)
+    const run = await c.api('POST', '/api/v2/runs', {
+      project: 'nomac',
+      branch,
+    })
+    assert.equal(run.status, 202, run.text)
+    return run.json.id
+  }
+  const build = (id: string): Json =>
+    ((c.master.master!.run(id) as Json).stages as Json[]).find(
+      (stage) => stage.name === 'build',
+    )
+  /** `c.until`, whose timeout says what the runs, the pool and NoMac were at. */
+  const until = async (
+    check: () => unknown,
+    what: string,
+    ids: string[] = [],
+  ): Promise<void> => {
+    await c.until(check, 30_000, what).catch((error: Error) => {
+      const at = {
+        builds: ids.map((id) => build(id)),
+        machines: c.master
+          .master!.pools.machines()
+          .map(({ id, state }) => [id, state]),
+        sessions: [...fake.sessions.values()].map(({ state }) => state),
+      }
+      throw new Error(`${error.message}: ${JSON.stringify(at)}`)
+    })
+  }
+  /** The Macs NoMac runs now. */
+  const running = (): number =>
+    [...fake.sessions.values()].filter(({ state }) =>
+      ['provisioning', 'ready'].includes(state),
+    ).length
+  const succeeded = async (ids: string[]): Promise<void> => {
+    for (const id of ids)
+      await until(
+        () => (c.master.master!.run(id) as Json).status === 'succeeded',
+        `run ${id}`,
+        [id],
+      )
+  }
+  const builds = async (ids: string[], count: number): Promise<void> => {
+    await until(
+      () =>
+        ids.filter((id) => build(id)?.status === 'running').length === count,
+      `${count} builds running`,
+      ids,
+    )
+  }
+
+  it('E1 a third Mac waits at a limit of two and starts once NoMac allows three, with no restart; a limit below what runs ends nothing', async () => {
+    // A setup waits for a busy node that can run it, and asks for no Mac.
+    await c.startWorker({
+      name: 'setups',
+      type: 'linux',
+      labels: ['setup'],
+      slots: 4,
+    })
+    // Past the wait after the failed setup.
+    offset += 10 * 60_000
+    await limit(3)
+    assert.equal(await save(3), 3)
+    await limit(2)
+    writeFileSync(gate, '')
+    try {
+      const ids = [await start(), await start(), await start()]
+      await builds(ids, 2)
+      await until(
+        () =>
+          ids.some((id) =>
+            /NoMac runs at most 2 Macs at once for its account/.test(
+              build(id)?.reason ?? '',
+            ),
+          ),
+        'the reason on the third build',
+        ids,
+      )
+      assert.equal(running(), 2)
+      await limit(3)
+      await builds(ids, 3)
+      assert.equal(running(), 3)
+      await limit(1)
+      await c.master.master!.pools.tick()
+      assert.equal(running(), 3)
+      await builds(ids, 3)
+      // The pool keeps its three, though the account runs one now.
+      assert.equal(await save(3), 3)
+      await assert.rejects(save(4), /a whole number from 1 to 3/)
+      rmSync(gate)
+      await succeeded(ids)
+    } finally {
+      rmSync(gate, { force: true })
+    }
+    offset += 6 * 60_000
+    await until(() => running() === 0, 'the idle Macs stopped')
+  })
+
+  it('E2 while NoMac’s API fails the limit stays and the pool saves; someone else’s Mac at the limit makes a start wait', async () => {
+    await limit(1)
+    fake.failCredits = 503
+    const asked = (): number =>
+      fake.requests.filter(({ path: route }) => route.endsWith('/mac/credits'))
+        .length
+    const before = asked()
+    offset += 5 * 60_000
+    await c.until(() => asked() > before, 10_000, 'NoMac asked again')
+    assert.equal(await save(3), 3)
+    assert.equal(c.master.master!.cloudAccounts.mostMacs('mac'), 1)
+    fake.failCredits = undefined
+    const other = await fake.fetch(`${fake.api}/mac/sessions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${FakeNoMac.KEY}` },
+      body: '{}',
+    })
+    const { session } = (await other.json()) as { session: { id: string } }
+    const id = await start()
+    await until(
+      () =>
+        /refused a new mac machine \(capacity\)/.test(
+          JSON.stringify(c.master.master!.run(id)),
+        ),
+      'the refusal on the run',
+      [id],
+    )
+    fake.sessions.get(session.id)!.state = 'stopped'
+    offset += 6 * 60_000
+    await succeeded([id])
+    offset += 6 * 60_000
+    await until(() => running() === 0, 'the idle Mac stopped')
+  })
+
+  it('U8 ten Macs whose stop or setup hangs hold up neither the pass nor each other', async () => {
+    const { pools, database } = c.master.master!
+    await limit(10)
+    await save(10)
+    let fail = (_: Error): void => undefined
+    const hang = (): void => {
+      fake.hang = new Promise((_, reject) => {
+        fail = reject
+      })
+      fake.hang.catch(() => undefined)
+    }
+    const release = (): void => {
+      fake.hang = undefined
+      fail(new Error('NoMac went away'))
+    }
+    const idle = async (name: string): Promise<string> => {
+      const made = await fake.fetch(`${fake.api}/mac/sessions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${FakeNoMac.KEY}`,
+          'Idempotency-Key': name,
+        },
+        body: '{}',
+      })
+      const { session } = (await made.json()) as { session: { id: string } }
+      database.db
+        .prepare(
+          "INSERT INTO cloud_machines(pool,account,provider_id,fingerprint,size,state,image,created_at,ready_at,last_used,browsers) VALUES('mac','mac',?,?,'standard','ready','macos',1,1,1,0)",
+        )
+        .run(session.id, `fp-${name}`)
+      return session.id
+    }
+    const stopping = (): number =>
+      [...fake.sessions.values()].filter(({ state }) => state === 'stopping')
+        .length
+    hang()
+    try {
+      for (let i = 0; i < 9; i++) await idle(`idle-${i}`)
+      await until(() => stopping() === 9, 'nine stops under way')
+      // A later pass still runs, and takes the tenth.
+      await idle('idle-9')
+      await until(() => stopping() === 10, 'the tenth stop')
+    } finally {
+      release()
+    }
+    await until(() => pools.machines().length === 0, 'all stopped')
+
+    hang()
+    const jobs = (): number =>
+      fake.requests.filter(({ path: route }) => route.endsWith('/jobs')).length
+    const before = jobs()
+    try {
+      const inner = pools as unknown as {
+        create: (pool: unknown, installer: unknown) => Promise<void>
+      }
+      for (let i = 0; i < 10; i++)
+        await inner.create(pools.pool('mac'), {
+          repository: 'EdgeApp/mason',
+          version,
+        })
+      await c.until(
+        () => jobs() === before + 10,
+        10_000,
+        'ten setups under way',
+      )
+    } finally {
+      for (const session of fake.sessions.values())
+        if (session.state === 'ready') {
+          session.state = 'failed'
+          session.failure_code = 'capacity_unavailable'
+        }
+      release()
+    }
+    await until(() => pools.machines().length === 0, 'all dropped')
+
+    // Starts that the master's end cut short, and stops that failed before
+    // it, are stopped side by side as it starts again; the limit's read and
+    // a pass wait for none of them.
+    hang()
+    try {
+      for (const [name, state] of [
+        ['cut-1', 'creating'],
+        ['cut-2', 'pairing'],
+        ['stray-1', 'retiring'],
+        ['stray-2', 'retiring'],
+      ] as const) {
+        await idle(name)
+        database.db
+          .prepare('UPDATE cloud_machines SET state=? WHERE fingerprint=?')
+          .run(state, `fp-${name}`)
+      }
+      fake.most = 7
+      await c.restartMaster()
+      await until(
+        () =>
+          stopping() === 4 &&
+          c.master.master!.cloudAccounts.mostMacs('mac') === 7,
+        'the limit beside four stops',
+      )
+      const states = c.master.master!.pools.machines().map(({ state }) => state)
+      assert.deepEqual(states, Array(4).fill('retiring'))
+    } finally {
+      release()
+    }
+    await until(
+      () => c.master.master!.pools.machines().length === 0,
+      'the last ones stopped',
+    )
+  })
+
+  /** A Mac of the pool's at NoMac, its row in a state and last used then. */
+  const mac = async (state: string, lastUsed: number): Promise<string> => {
+    const made = await fake.fetch(`${fake.api}/mac/sessions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${FakeNoMac.KEY}` },
+      body: '{}',
+    })
+    const { session } = (await made.json()) as { session: { id: string } }
+    c.master
+      .master!.database.db.prepare(
+        "INSERT INTO cloud_machines(pool,account,provider_id,fingerprint,size,state,image,created_at,ready_at,last_used,browsers) VALUES('mac','mac',?,?,'standard',?,'macos',?,?,?,0)",
+      )
+      .run(session.id, `fp-${session.id}`, state, lastUsed, lastUsed, lastUsed)
+    return session.id
+  }
+
+  it('U8 stops that NoMac fails are asked for one a pass until it answers, then side by side', async () => {
+    const { pools } = c.master.master!
+    const stops = (): string[] =>
+      fake.requests
+        .filter(({ method }) => method === 'DELETE')
+        .map(({ path: route }) => route)
+    const before = stops().length
+    const inner = pools as unknown as {
+      options: { afterPass?: () => void }
+    }
+    const { afterPass } = inner.options
+    let passes = 0
+    inner.options.afterPass = (): void => {
+      passes++
+      afterPass?.()
+    }
+    fake.failStops = 503
+    for (let i = 0; i < 4; i++) await mac('retiring', Date.now() + offset)
+    await until(() => stops().length >= before + 5, 'the stops asked again')
+    const from = { passes, stops: stops().length }
+    await until(() => passes >= from.passes + 8, 'eight passes')
+    // Each Mac in its turn.
+    assert(stops().length - from.stops <= passes - from.passes + 1)
+    assert.equal(new Set(stops().slice(-4)).size, 4)
+    // One whose cleanup takes long holds back none of the others.
+    let release = (): void => undefined
+    fake.hang = new Promise((resolve) => {
+      release = resolve
+    })
+    try {
+      fake.failStops = undefined
+      await until(
+        () =>
+          [...fake.sessions.values()].filter(
+            ({ state }) => state === 'stopping',
+          ).length === 4,
+        'four stops under way',
+      )
+    } finally {
+      fake.hang = undefined
+      release()
+      inner.options.afterPass = afterPass
+    }
+    await until(() => pools.machines().length === 0, 'all stopped')
+    // Nor does one that NoMac never confirms.
+    fake.cleaning = true
+    try {
+      const stuck = await mac('retiring', Date.now() + offset)
+      const asked = (id: string): number =>
+        stops().filter((route) => route.endsWith(id)).length
+      await until(() => asked(stuck) > 1, 'the first asked again')
+      const next = await mac('retiring', Date.now() + offset)
+      await until(() => asked(next) > 0, 'the next one’s stop')
+    } finally {
+      fake.cleaning = false
+    }
+    await until(() => pools.machines().length === 0, 'both stopped')
+  })
+
+  it('U8 Macs given up before they pair are no longer starting while NoMac wipes them', async () => {
+    const { pools } = c.master.master!
+    let release = (): void => undefined
+    fake.hang = new Promise((resolve) => {
+      release = resolve
+    })
+    try {
+      // No pairing material, as after a restart.
+      for (let i = 0; i < 5; i++) await mac('pairing', Date.now() + offset)
+      await until(
+        () => pools.machines().every(({ state }) => state === 'retiring'),
+        'five Macs given up',
+      )
+      const { countMacs } = pools as unknown as {
+        countMacs: () => (account: string) => unknown
+      }
+      assert.deepEqual(countMacs.call(pools)('mac'), {
+        live: 5,
+        starting: 0,
+        pools: new Set(['mac']),
+      })
+    } finally {
+      fake.hang = undefined
+      release()
+    }
+    await until(() => pools.machines().length === 0, 'all wiped')
+  })
+
+  it('U8 Macs that NoMac ended are dropped side by side, off the pass', async () => {
+    const { pools } = c.master.master!
+    const now = Date.now() + offset
+    for (let i = 0; i < 3; i++) {
+      const id = await mac('ready', now + 3_600_000)
+      fake.sessions.get(id)!.state = 'stopped'
+    }
+    // Two minutes with no link, then two answers a minute apart.
+    await pools.tick()
+    offset += 2 * 60_000
+    await pools.tick()
+    let release = (): void => undefined
+    fake.hang = new Promise((resolve) => {
+      release = resolve
+    })
+    try {
+      offset += 60_000
+      await until(
+        () =>
+          [...fake.sessions.values()].filter(
+            ({ state }) => state === 'stopping',
+          ).length === 3,
+        'three drops under way',
+      )
+      assert.deepEqual(
+        pools.machines().map(({ state }) => state),
+        ['retiring', 'retiring', 'retiring'],
+      )
+    } finally {
+      fake.hang = undefined
+      release()
+    }
+    await until(() => pools.machines().length === 0, 'all dropped')
+  })
+
+  it('U8 an idle browser Mac drains before its stop, which a lease or the master’s end puts off', async () => {
+    const { pools, database } = c.master.master!
+    const made = await fake.fetch(`${fake.api}/mac/sessions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${FakeNoMac.KEY}` },
+      body: '{}',
+    })
+    const { session } = (await made.json()) as { session: { id: string } }
+    const mac = fake.sessions.get(session.id)!
+    const inner = pools as unknown as {
+      stopped: boolean
+      options: {
+        drain: (fingerprint: string) => Promise<'leased' | 'withdrawn'>
+      }
+    }
+    const drained: string[] = []
+    const states: string[] = []
+    let answer: 'leased' | 'withdrawn' = 'leased'
+    let end = false
+    inner.options.drain = async (
+      fingerprint,
+    ): Promise<'leased' | 'withdrawn'> => {
+      drained.push(fingerprint)
+      states.push(mac.state)
+      if (end) inner.stopped = true
+      return await Promise.resolve(answer)
+    }
+    const now = Date.now() + offset
+    database.db
+      .prepare(
+        "INSERT INTO cloud_machines(pool,account,provider_id,fingerprint,size,state,image,created_at,ready_at,last_used,browsers) VALUES('mac','mac',?,'fp-browsers','standard','ready','macos',?,?,?,1)",
+      )
+      .run(session.id, now, now, now - 6 * 60_000)
+    await until(() => drained.length > 1, 'a drain on each pass')
+    end = true
+    answer = 'withdrawn'
+    await until(() => inner.stopped, 'the master ending in a drain')
+    await pools.settled()
+    assert.deepEqual(
+      pools.machines().map(({ state }) => state),
+      ['ready'],
+    )
+    end = false
+    inner.stopped = false
+    await until(() => pools.machines().length === 0, 'the drained Mac stopped')
+    assert(states.every((state) => state === 'provisioning'))
+    assert.equal(mac.state, 'stopped')
   })
 })

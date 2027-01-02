@@ -120,6 +120,7 @@ import {
   RevealedSubmitError,
   Shifting,
   SLUG,
+  SwapText,
   useCatalog,
   useSubmit,
 } from './parts.js'
@@ -394,6 +395,23 @@ function BudgetNotice({ text }: { text: string }): JSX.Element {
   return <Banner tone="warning" icon="monitoring" compact title={text} />
 }
 
+/** How many machines a NoMac pool may have: what its account runs at once, and what the stored pool keeps above that. */
+const macsHelp = (
+  most: number | undefined,
+  stored: number | undefined,
+): string => {
+  if (most == null)
+    return 'NoMac has not said how many Macs this account may run at once. Mason starts no more than NoMac allows.'
+  const above = stored != null && stored > most
+  const runs =
+    most === 1
+      ? 'runs 1 Mac at a time for this account, and its pools share it.'
+      : `runs up to ${most} Macs at once for this account, and its pools share them.`
+  return above
+    ? `NoMac now ${runs} This pool keeps its ${stored} until you lower it.`
+    : `${most === 1 ? '' : `1–${most}. `}NoMac ${runs}`
+}
+
 /** Add a pool on an account or a VM host, or edit one (it keeps its name). */
 export function PoolSheet({
   target,
@@ -428,11 +446,14 @@ export function PoolSheet({
   const labelsId = `${formId}-labels`
   // A browser pool's are no build pool's (`poolStart`).
   const storedLabels = pool?.browsers == null ? pool?.labels : undefined
-  /** The most machines an account's pool may have: NoMac's two, else none. */
+  /** The most machines an account's pool may have: what NoMac runs for it, else none. */
   const maxCap =
     account == null
       ? undefined
-      : poolCap(account.provider, mac ? 'darwin' : 'linux')
+      : poolCap(account.provider, mac ? 'darwin' : 'linux', {
+          most: account.mostMacs,
+          stored: pool?.maxNodes,
+        })
   // What a setup step answered, until the host's next read says the same.
   const [fresh, setFresh] = useState<VmHostFacts | undefined>()
   const facts = host == null ? undefined : (fresh ?? host.facts)
@@ -762,8 +783,7 @@ export function PoolSheet({
             ) : mac ? (
               <p className="m-t-subhead m-secondary m-nodes__wide m-nodes__flush">
                 NoMac runs an Apple silicon Mac with Xcode for up to eight
-                hours, and two at once when the account has bought credit and
-                NoMac has a Mac to spare.
+                hours.
               </p>
             ) : (
               account != null && (
@@ -880,9 +900,13 @@ export function PoolSheet({
                         max={maxCap}
                         unit="machines"
                         help={
-                          maxCap == null
-                            ? 'Spin up no more than this many at once.'
-                            : `1–${maxCap}. The second starts beside the first when NoMac has a Mac to spare.`
+                          mac ? (
+                            <SwapText
+                              text={macsHelp(account?.mostMacs, pool?.maxNodes)}
+                            />
+                          ) : (
+                            'Spin up no more than this many at once.'
+                          )
                         }
                       />
                     )}
