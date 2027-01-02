@@ -87,8 +87,9 @@ func (s *simulator) Read(ctx context.Context, targets []Target) (Reading, error)
 }
 
 // parseSimProcesses joins the simulator's `launchctl list` with the Mac's
-// process table. The parent of the jobs launchd lists is the simulator's
-// launchd, whose children are the simulator's processes.
+// process table. The parent of most jobs launchd lists is the simulator's
+// launchd, whose children are the simulator's processes. A debugger is the
+// parent of the process it is attached to, so the jobs count by themselves.
 func parseSimProcesses(jobs, table string) []simProc {
 	apps, listed := map[int]string{}, map[int]bool{}
 	for _, line := range strings.Split(jobs, "\n") {
@@ -110,7 +111,7 @@ func parseSimProcesses(jobs, table string) []simProc {
 		name        string
 	}
 	var rows []row
-	launchd := 0
+	launchd, children := 0, map[int]int{}
 	for _, line := range strings.Split(table, "\n") {
 		f := strings.Fields(line)
 		if len(f) < 3 {
@@ -122,13 +123,15 @@ func parseSimProcesses(jobs, table string) []simProc {
 			continue
 		}
 		rows = append(rows, row{pid, parent, path.Base(strings.Join(f[2:], " "))})
-		if launchd == 0 && listed[pid] && parent > 1 {
-			launchd = parent
+		if listed[pid] && parent > 1 {
+			if children[parent]++; children[parent] > children[launchd] {
+				launchd = parent
+			}
 		}
 	}
 	var procs []simProc
 	for _, r := range rows {
-		if launchd != 0 && r.parent == launchd {
+		if listed[r.pid] || launchd != 0 && r.parent == launchd {
 			procs = append(procs, simProc{r.pid, r.name, apps[r.pid]})
 		}
 	}

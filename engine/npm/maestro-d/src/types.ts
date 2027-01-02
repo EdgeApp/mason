@@ -1095,7 +1095,7 @@ export interface MemoryResult {
   bytes: number
   /** Foreground first, then the largest. */
   processes: ProcessMemory[]
-  /** Processes found and not measured: one reading measures at most 32, and on Android for at most 20 s. */
+  /** Android: processes found and not measured. One reading measures at most 32, for at most 20 s. */
   more?: number
   /** Android: other packages share the app's uid, so only processes named after the package count. */
   sharedUid?: boolean

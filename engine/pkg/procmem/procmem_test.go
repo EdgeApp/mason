@@ -325,3 +325,16 @@ func TestAndroid_WorkProfile(t *testing.T) {
 		}
 	}
 }
+
+// An app started from Xcode has the debugger as its parent.
+func TestParseSimProcesses_ADebuggedApp(t *testing.T) {
+	jobs := simJobs + "505\t0\tcom.apple.backboardd\n"
+	table := "  502   700 /Users/x/My App.app/My App\n  700     1 /Xcode/debugserver\n  501   500 /System/SpringBoard\n  505   500 /System/backboardd\n  503   500 /System/com.apple.WebKit.WebContent\n  701   700 /Xcode/helper\n"
+	got := map[int]string{}
+	for _, p := range parseSimProcesses(jobs, table) {
+		got[p.pid] = p.app
+	}
+	if len(got) != 4 || got[502] != "com.example.app" {
+		t.Errorf("%v", got)
+	}
+}
