@@ -39,7 +39,7 @@ import type {
 } from '../../../../shared/api/vmHosts.js'
 import { fitsAtOnce, hostLimits, localPoolSummary } from './hostPools.js'
 import { glyph } from '../../../ui/icons.js'
-import type { Pool } from '../../../../shared/api/nodes.js'
+import type { Pool, PoolMachine } from '../../../../shared/api/nodes.js'
 import type {
   AccountSpend,
   CategorySpend,
@@ -3999,17 +3999,17 @@ describe('Browser pools', () => {
       [...children[0]!.querySelectorAll('.m-list__title')].map(text),
       ['Generic', 'GPU', 'GPU + video decode', 'GPU + video decode + HEVC'],
     )
-    for (const reveal of children.slice(1, 5)) {
+    for (const reveal of children.slice(1, 6)) {
       assert(reveal.matches('.m-grow'))
       assert.equal(reveal.hasAttribute('data-open'), false)
     }
     // The total keyed in its own Resize, so a new one cross-fades in over the old.
-    assert(children[5]!.matches('.m-resize'))
-    const total = children[5]!.querySelector(':scope > .m-swap')!
-    assert.equal(text(total), 'Total: 2 browsers per machine')
     assert(children[6]!.matches('.m-resize'))
+    const total = children[6]!.querySelector(':scope > .m-swap')!
+    assert.equal(text(total), 'Total: 2 browsers per machine')
+    assert(children[7]!.matches('.m-resize'))
     assert.equal(
-      text(children[6] ?? null),
+      text(children[7] ?? null),
       'Not probed yet: the first machine’s engine checks its browser',
     )
     assert.equal(
@@ -4025,7 +4025,7 @@ describe('Browser pools', () => {
         name: 'More browsers',
       }),
     )
-    const next = children[5]!.querySelector(':scope > .m-swap')!
+    const next = children[6]!.querySelector(':scope > .m-swap')!
     assert.equal(text(next), 'Total: 3 browsers per machine')
     assert.notEqual(next, total, 'a new total, keyed by its number')
   })
@@ -4682,6 +4682,125 @@ describe('Browser pools', () => {
       const stopped = reads(polled, PATHS.pools)
       await new Promise((resolve) => setTimeout(resolve, 150))
       assert.equal(reads(polled, PATHS.pools), stopped, 'stopped on a 4xx')
+    })
+  })
+
+  it('a browser machine keeps its chips, and the page its re-reads, once its pool offers no browsers', async () => {
+    await polling(async () => {
+      const old = browserMachine(
+        { generic: 2 },
+        { generic: 1 },
+        { madeFor: 'browsers' },
+      )
+      const pool = browserPool({ machines: [old] })
+      const app = openCloud({ ...hosts, [PATHS.pools]: [pool] })
+      const card = await poolsCard()
+      await within(card).findByText('pve-browsers')
+      const chips = (): Array<string | undefined> =>
+        [
+          ...row(card, 'pve-browsers').querySelectorAll<HTMLElement>(
+            '.m-nodes__machines .m-chip:not(.m-chip--mono)',
+          ),
+        ].map(text)
+      const capacity = (): Element =>
+        within(row(card, 'pve-browsers'))
+          .getByText(/of at most/)
+          .closest('.m-swap')!
+      await until(() => chips()[0] === 'Generic 1/2 leased', 'the chip')
+      const before = capacity()
+      const builds = { ...pool, browsers: undefined, type: 'linux-x64' }
+      app.node.set(PATHS.pools, [builds])
+      await until(
+        () => /1 stage at a time/.test(text(capacity()) ?? ''),
+        'the build pool',
+      )
+      assert.notEqual(capacity(), before, 'the line fades, it does not snap')
+      assert.deepEqual(chips(), ['Generic 1/2 leased'])
+      // Still read again: its lease ends.
+      app.node.set(PATHS.pools, [
+        {
+          ...builds,
+          machines: [
+            browserMachine({ generic: 2 }, {}, { madeFor: 'browsers' }),
+          ],
+        },
+      ])
+      await until(() => chips()[0] === 'Generic 0/2 leased', 'the lease’s end')
+      // Drained, it offers none: the line closes before the machine is gone.
+      const open = (): number =>
+        row(card, 'pve-browsers').querySelectorAll(
+          '.m-nodes__machines .m-stack > .m-grow[data-open]',
+        ).length
+      assert.equal(open(), 1)
+      app.node.set(PATHS.pools, [
+        {
+          ...builds,
+          machines: [browserMachine({}, {}, { madeFor: 'browsers' })],
+        },
+      ])
+      await until(() => open() === 0, 'the chip line closed')
+      // A changed maximum, and changed stages, fade the line too.
+      for (const change of [{ maxNodes: 7 }, { maxNodes: 7, slots: 2 }]) {
+        const shown = capacity()
+        app.node.set(PATHS.pools, [{ ...builds, ...change }])
+        await until(() => capacity() !== shown, 'the capacity line’s swap')
+      }
+    })
+  })
+
+  it('the sheet says which running machines keep the other use, as the counts cross 0, and nothing when none does', async () => {
+    await polling(async () => {
+      const builds = (id: number, state = 'ready'): PoolMachine => ({
+        id,
+        state,
+        madeFor: 'builds',
+      })
+      const web = browserMachine({ generic: 2 }, {}, { madeFor: 'browsers' })
+      const stored = browserPool({
+        machines: [
+          builds(1),
+          builds(2, 'creating'),
+          builds(3, 'retiring'),
+          web,
+        ],
+      })
+      const app = openCloud({ ...hosts, [PATHS.pools]: [stored] })
+      const sheet = await editSheet('pve-browsers')
+      const browsers = section(sheet)
+      const reveal = [
+        ...browsers.querySelectorAll(':scope > .m-stack > .m-grow'),
+      ].at(-1)!
+      const line = (): string | undefined =>
+        reveal.hasAttribute('data-open') ? text(reveal) : undefined
+      const generic = (name: string): void => {
+        fireEvent.click(
+          within(setRow(browsers, 'Generic')).getByRole('button', { name }),
+        )
+      }
+      assert.match(
+        line() ?? '',
+        /2 running machines keep taking builds until they retire\.$/,
+      )
+      const swap = reveal.querySelector('.m-resize > .m-swap')
+      assert.notEqual(swap, null)
+      // To no browsers: the whole line swaps to the browser machine's.
+      generic('Fewer browsers')
+      generic('Fewer browsers')
+      assert.match(
+        line() ?? '',
+        /1 running machine keeps offering browsers until it retires\.$/,
+      )
+      assert.notEqual(reveal.querySelector('.m-resize > .m-swap'), swap)
+      // The browser machine goes: the line closes, and opens for builds again.
+      app.node.set(PATHS.pools, [
+        { ...stored, machines: [builds(1), builds(3, 'snapshotting')] },
+      ])
+      await until(() => line() == null, 'the line closed')
+      generic('More browsers')
+      assert.match(
+        line() ?? '',
+        /1 running machine keeps taking builds until it retires\.$/,
+      )
     })
   })
 

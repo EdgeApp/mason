@@ -810,7 +810,7 @@ export async function build(ctx: Stage) {
       `the limit of ${most}`,
     )
   }
-  const save = async (maxNodes: number): Promise<number> => {
+  const save = async (maxNodes: number, extra: Json = {}): Promise<number> => {
     const saved = await c.master.master!.settings.set(
       { role: 'admin', label: 'paul' },
       'cloud',
@@ -825,6 +825,7 @@ export async function build(ctx: Stage) {
             ttlMinutes: 5,
             labels: ['builder', 'setup'],
             maxNodes,
+            ...extra,
           },
         ],
       },
@@ -1177,6 +1178,46 @@ export async function build(ctx: Stage) {
       release()
     }
     await until(() => pools.machines().length === 0, 'all wiped')
+  })
+
+  it('U8 at the account’s limit one idle Mac of an earlier setting stops for a waiting lease, and its place is held until NoMac has wiped it', async () => {
+    const { pools } = c.master.master!
+    await limit(2)
+    await save(3)
+    const now = Date.now() + offset
+    await mac('ready', now)
+    await mac('ready', now)
+    await save(3, { type: undefined, labels: [], browsers: { generic: 1 } })
+    const states = (): string[] => pools.machines().map(({ state }) => state)
+    const ask = (): string =>
+      pools.browserDemand(
+        { generic: { waiting: 1, paidWaiting: 1 } },
+        () => false,
+      ).generic!.reason
+    let release = (): void => undefined
+    fake.hang = new Promise((resolve) => {
+      release = resolve
+    })
+    try {
+      await until(() => {
+        if (states().includes('retiring')) return true
+        ask()
+        return false
+      }, 'one Mac going')
+      assert.deepEqual(states().sort(), ['ready', 'retiring'])
+      assert.equal(
+        ask(),
+        'Waiting for a mac machine of its earlier setting to retire',
+      )
+      await pools.tick()
+      assert.deepEqual(states().sort(), ['ready', 'retiring'])
+    } finally {
+      fake.hang = undefined
+      release()
+      await save(3)
+    }
+    offset += 6 * 60_000
+    await until(() => pools.machines().length === 0, 'both stopped')
   })
 
   it('U8 Macs that NoMac ended are dropped side by side, off the pass', async () => {

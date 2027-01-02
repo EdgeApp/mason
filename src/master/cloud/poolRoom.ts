@@ -3,12 +3,10 @@ import type { DatabaseSync } from 'node:sqlite'
 /** A pool's live machines: the ones it made for builds and browsers, and the test machines made in it. */
 export interface PoolCount {
   machines: number
-  /** Of `machines`, those being made or pairing. */
-  starting: number
   tests: number
 }
 
-const NONE: PoolCount = { machines: 0, starting: 0, tests: 0 }
+const NONE: PoolCount = { machines: 0, tests: 0 }
 
 /** A pool's name and the most machines it may have. */
 interface Limited {
@@ -28,6 +26,8 @@ export class PoolRoom {
       pools: () => Limited[]
       /** Pool machines being retired now, whose places are as good as free. */
       leaving: () => Iterable<number>
+      /** Those being retired now that hold their place until they are destroyed. */
+      holding: () => Iterable<number>
     },
   ) {}
 
@@ -41,16 +41,17 @@ export class PoolRoom {
       return count
     }
     // A machine retiring now goes soon, and so does one being snapshotted;
-    // one whose destroy failed keeps its place.
+    // one whose destroy failed keeps its place, and one of an earlier
+    // setting holds it all the way.
     for (const row of db
       .prepare(
-        "SELECT pool,COUNT(*) AS n,SUM(state IN ('creating','pairing')) AS starting FROM cloud_machines WHERE state IN ('creating','pairing','ready','retiring') AND NOT (state='retiring' AND id IN (SELECT value FROM json_each(?))) GROUP BY pool",
+        "SELECT pool,COUNT(*) AS n FROM cloud_machines WHERE state IN ('creating','pairing','ready','retiring','snapshotting') AND NOT (state='retiring' AND id IN (SELECT value FROM json_each(?))) AND NOT (state='snapshotting' AND id NOT IN (SELECT value FROM json_each(?))) GROUP BY pool",
       )
-      .all(JSON.stringify([...this.options.leaving()])))
-      Object.assign(of(String(row.pool)), {
-        machines: Number(row.n),
-        starting: Number(row.starting),
-      })
+      .all(
+        JSON.stringify([...this.options.leaving()]),
+        JSON.stringify([...this.options.holding()]),
+      ))
+      of(String(row.pool)).machines = Number(row.n)
     for (const row of db
       .prepare(
         "SELECT pool,COUNT(*) AS n FROM test_machines WHERE state<>'destroyed' AND pool IS NOT NULL GROUP BY pool",

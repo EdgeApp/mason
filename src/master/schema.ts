@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 64
+export const MASTER_SCHEMA = 65
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1208,6 +1208,15 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     CREATE INDEX IF NOT EXISTS holder_unreached_since ON holder_unreached(since);
     CREATE INDEX IF NOT EXISTS holder_unreached_newest
       ON holder_unreached(node, since, holder_id);`)
+  },
+  // 65: what each pool machine was made with (`MadeWith`, JSON), which it
+  // keeps whatever its pool is saved as; none for one made before, which
+  // the master fills from its pool as it starts.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(cloud_machines)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'made_with'))
+      db.exec('ALTER TABLE cloud_machines ADD COLUMN made_with TEXT')
   },
 ]
 

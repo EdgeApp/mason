@@ -944,6 +944,7 @@ export class Master {
             .pools()
             .filter((pool) => pool.account === id)
             .map((pool) => `pool ${pool.name}`),
+          ...this.pools.usedBy(id),
           ...this.cloudHosts.usedBy(id),
           ...this.testStorage.usedBy(id),
           ...this.testMachines.usedBy(id),
@@ -960,7 +961,6 @@ export class Master {
         () => this.cloudAccounts.all(),
         (fingerprint) => this.vmHosts.named(fingerprint),
         // Read at save time, once the pools are built.
-        (pool, browsers) => this.pools.liveMachines(pool, browsers),
         (account) => this.cloudAccounts.mostMacs(account),
       ),
       // Device Farm's push first, as before browser pools.

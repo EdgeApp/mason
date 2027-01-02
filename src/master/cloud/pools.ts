@@ -24,6 +24,7 @@ import {
   CLOUD_TYPE,
   ON_PREM_TYPE,
   type PoolBrowserProbe,
+  type PoolMachineRole,
 } from '../../shared/api/nodes.js'
 import {
   BROWSER_COUNT_MAX,
@@ -45,6 +46,7 @@ import {
   takeBrowsers,
 } from '../nodeBrowsers.js'
 import { imageById, imageMinimums } from '../../vmhost/images.js'
+import { madeBy, readMade, type MadeWith } from './madeWith.js'
 import { poolCap } from './poolCap.js'
 import { PoolRoom, type PoolCount } from './poolRoom.js'
 import type { TesterPool } from '../machines/providers.js'
@@ -768,14 +770,17 @@ export class PoolMachineMissing extends Error {}
  * Whether test machines are made in a pool: it is labelled `tester`, and its
  * machines are neither for browsers nor NoMac's, where the label does nothing.
  */
-const servesTests = (pool: PoolSetting): boolean =>
+const servesTests = (
+  pool: Pick<PoolSetting, 'labels' | 'browsers' | 'provider'>,
+): boolean =>
   pool.labels.includes(TESTER_LABEL) &&
   !isBrowserPool(pool) &&
   pool.provider !== 'nomac'
 
 /** Whether a pool makes test machines and runs no builds; its `setup` label still counts. */
-const testsOnly = (pool: PoolSetting): boolean =>
-  servesTests(pool) && !pool.labels.includes(BUILDER_LABEL)
+const testsOnly = (
+  pool: Pick<PoolSetting, 'labels' | 'browsers' | 'provider'>,
+): boolean => servesTests(pool) && !pool.labels.includes(BUILDER_LABEL)
 
 /** A pool machine as a public address's lease names it: by its `cloud_machines` id. */
 const poolHolder = (id: number): LeaseHolder => ({
@@ -816,20 +821,12 @@ export function providerLabel(name: string, provider?: string): string {
   return prefix == null ? name : `${prefix}: ${name}`
 }
 
-/**
- * How many of a pool's live machines (rows not `destroyed`) a save would
- * give another role: those that are not browser machines when `browsers`,
- * the browser machines when not.
- */
-export type LiveMachines = (pool: string, browsers: boolean) => number
-
 /** The most Macs a NoMac account runs at once; undefined until NoMac has said. */
 export type MostMacs = (account: string) => number | undefined
 
 export function cloudArea(
   accounts: () => CloudAccount[],
   hosts?: VmHostLookup,
-  liveMachines?: LiveMachines,
   mostMacs?: MostMacs,
 ): SettingsArea {
   return {
@@ -869,21 +866,6 @@ export function cloudArea(
         if (names.has(pool.name))
           throw new Error(`Pool ${pool.name} is listed twice`)
         names.add(pool.name)
-      }
-      // A build pool's running machines keep the slots and labels pairing
-      // gave them, and a browser pool's keep their browsers: none may
-      // change role under them. A stored pool that keeps its role matches
-      // its rows; a new name, or one removed and added back while its
-      // machines live, is checked against them.
-      for (const pool of pools) {
-        const was = stored?.find((entry) => entry.name === pool.name)
-        const browsers = isBrowserPool(pool)
-        if (was != null && isBrowserPool(was) === browsers) continue
-        const live = liveMachines?.(pool.name, browsers) ?? 0
-        if (live > 0)
-          throw new Error(
-            `Pool ${pool.name}: it has ${live} live machines; wait for them to retire before changing whether it offers browsers`,
-          )
       }
       // A value without deviceFarm keeps the stored one.
       const deviceFarm = asDeviceFarmSetting(
@@ -930,12 +912,22 @@ interface MachineRow {
   release_via: 'create-failed' | null
   /** 1 when it was made for a browser pool: it takes no stage, and offers its pool's browsers. */
   browsers: 0 | 1
+  /** What it was made with (`MadeWith`, JSON); none for a machine from before. */
+  made_with: string | null
 }
+
+/** What a machine's row says of its pool as it was when it made the machine. */
+type MadeRow = Pick<
+  MachineRow,
+  'account' | 'image' | 'size' | 'browsers' | 'made_with'
+>
 
 /** A pool machine, as `GET /api/v2/cloud/pools` lists it. */
 export interface PoolMachineAnswer {
   id: number
   state: MachineRow['state']
+  /** What it was made for, and does until it retires, whatever its pool is saved as since. */
+  madeFor: PoolMachineRole
   /** The link address; `vm:<name>` for a VM host's machine. */
   address: string | null
   /** The provider's name for it. */
@@ -975,6 +967,50 @@ export interface PoolAnswer {
   skipped: Array<{ pool: string; reason: string }>
   /** When it starts a machine for the stage: `<provider> on <host>, <image>, <size>`. */
   starting?: string
+}
+
+/** What a stage is told while a pool's machine boots for it. */
+const bootingText = (pool: string): string =>
+  `Waiting for a ${pool} machine to start`
+
+/** Why a request waits at a full pool while a machine gives way to it (`pickGivingWay`). */
+const givingWayText = (pool: string): string =>
+  `Waiting for a ${pool} machine of its earlier setting to retire`
+
+/**
+ * How long after it pairs an idle browser machine of an earlier setting is
+ * counted on while the mesh view lists none of its browsers. Its image may
+ * have none that works, which a save of another image may be for.
+ */
+const LISTING_MS = 5 * 60_000
+
+/**
+ * How long a Mac whose stop NoMac has not confirmed counts as going. It
+ * takes minutes to wipe one; what waits then asks another to make room.
+ */
+const WIPING_MS = 10 * 60_000
+
+/** What a request asks of a pool, or of a machine as the pool that made it was. */
+type PoolOffer = Pick<
+  PoolSetting,
+  'type' | 'labels' | 'browsers' | 'provider' | 'account' | 'image' | 'size'
+>
+
+/** No browser of any set. */
+const NO_BROWSERS: BrowserCounts = {
+  generic: 0,
+  gpu: 0,
+  videoDecode: 0,
+  hevc: 0,
+}
+
+/** A browser set's waiters left over at full pools, in the order they would take them. */
+interface CrowdedSet {
+  set: BrowserSet
+  need: number
+  /** Of `need`, those allowed to start a paid machine. */
+  paid: number
+  pools: Array<{ name: string; paid: boolean; effective: BrowserCounts }>
 }
 
 /** Something that happened to a pool's machine, for the stages waiting on the pool. */
@@ -1332,6 +1368,9 @@ const macsFull = (most: number): string =>
 /** Why an account with as many waiting starts as NoMac keeps starts no Mac. */
 const MACS_WAITING = `${NOMAC_WAITING_STARTS} Macs of its account are starting`
 
+/** The `lanes` key of a cloud machine that makes room. */
+const roomLane = (id: number): string => `room:${id}`
+
 /**
  * Cloud node pools: a node type backed by machines the master creates when
  * a stage needs one and none is free, reuses across stages up to `slots` at
@@ -1386,6 +1425,38 @@ export class Pools {
   >()
   private readonly retiring = new Set<number>()
   /**
+   * The stages and setups that found pools at their maximum when they last
+   * asked, each with the full pools of each of its entries, in the order it
+   * would take them.
+   */
+  private readonly crowded = new Map<string, Map<string, string[]>>()
+  /** The browser sets left waiting at full pools when they last asked, the most capable first. */
+  private crowdedSets: CrowdedSet[] = []
+  /** The machines whose browsers waiting leases counted on when they last asked. */
+  private readonly countedOn = new Set<number>()
+  /**
+   * The machines picked to make room (`pickGivingWay`), with their pool,
+   * until they are destroyed or not wanted gone any more.
+   */
+  private readonly givingWay = new Map<number, string>()
+  /**
+   * The Macs NoMac is still wiping though their retire is over (it failed,
+   * or the last master began it), since when a pass has seen so.
+   */
+  private readonly wiping = new Map<
+    number,
+    { pool: string; since: number; earlier: boolean }
+  >()
+  /** How often each live machine's retire was put off (`drained`), for `pickGivingWay`. */
+  private readonly passedOver = new Map<number, number>()
+  /**
+   * The machines of an earlier setting being retired now, whatever for,
+   * with their pool. Each holds its place in the pool's maximum until it
+   * is destroyed, so old and new machines stay within it together, and is
+   * not snapshotted.
+   */
+  private readonly holding = new Map<number, string>()
+  /**
    * Ready machines with no link, by ID: since when, when their provider was
    * last asked for them, and whether it then said they were off or gone.
    */
@@ -1436,7 +1507,9 @@ export class Pools {
     this.room = new PoolRoom({
       db: (): MasterDatabase['db'] => this.db,
       pools: (): PoolSetting[] => this.pools(),
-      leaving: (): Set<number> => this.retiring,
+      leaving: (): number[] =>
+        [...this.retiring].filter((id) => !this.holding.has(id)),
+      holding: (): Iterable<number> => this.holding.keys(),
     })
   }
 
@@ -1668,9 +1741,14 @@ export class Pools {
    * A pool labelled `tester` and not `builder` matches none.
    */
   poolsFor(entry: NodeSelector): PoolSetting[] {
+    return this.cheapestFirst(this.pools().filter(this.matching(entry)))
+  }
+
+  /** What `poolsFor` asks of a pool, or of a machine as the pool that made it was. */
+  private matching(entry: NodeSelector): (pool: PoolOffer) => boolean {
     const on = typeof entry === 'string' ? { type: entry } : entry
-    if (on.type == null || on.type === 'master') return []
-    const matches = this.pools().filter((pool) => {
+    return (pool) => {
+      if (on.type == null || on.type === 'master') return false
       // A browser pool's machines run no builds.
       if (isBrowserPool(pool) || pool.type !== on.type) return false
       if (testsOnly(pool)) return false
@@ -1683,8 +1761,7 @@ export class Pools {
         on.arch == null ||
         on.arch === poolMachineFacts(pool, this.hostArch(pool)).arch
       )
-    })
-    return this.cheapestFirst(matches)
+    }
   }
 
   /** Pools by `poolsFor`'s order: the lowest price first. */
@@ -1709,7 +1786,9 @@ export class Pools {
    * stage's entries and a host's facts come from its stored inventory.
    * An architecture not yet reported is read again on the next call.
    */
-  private hostArch(pool: PoolSetting): 'x64' | 'arm64' | undefined {
+  private hostArch(
+    pool: Pick<PoolSetting, 'provider' | 'account'>,
+  ): 'x64' | 'arm64' | undefined {
     if (pool.provider !== 'proxmox') return undefined
     const host = hostOf(pool.account)
     if (host == null) return undefined
@@ -1749,13 +1828,327 @@ export class Pools {
   }
 
   /**
-   * How many of a pool's live machines a save would give another role:
-   * with `browsers`, those not made as browser machines, else the browser
-   * machines.
+   * What a machine was made with: its row's record, else, for one from
+   * before the record, what its pool makes now.
    */
-  liveMachines(pool: string, browsers: boolean): number {
-    const flag = browsers ? 1 : 0
-    return this.machines(pool).filter((row) => row.browsers !== flag).length
+  private madeWith(
+    row: Pick<MachineRow, 'made_with'>,
+    pool: PoolSetting,
+  ): MadeWith {
+    return readMade(row.made_with) ?? madeBy(pool)
+  }
+
+  /** A machine's pool as it was when it made the machine, for what a request asks of it. */
+  private poolThen(row: MadeRow, pool: PoolSetting): PoolOffer {
+    const { type, labels, provider, browsers } = this.madeWith(row, pool)
+    return {
+      type,
+      labels,
+      provider,
+      account: row.account ?? pool.account,
+      image: row.image ?? pool.image,
+      size: row.size ?? pool.size,
+      ...(row.browsers === 1 ? { browsers } : {}),
+    }
+  }
+
+  /**
+   * Whether a machine is of an earlier setting: its role, type, labels,
+   * image, size or architecture is not what its pool makes now, so a
+   * request may wait for the pool that this machine cannot serve.
+   */
+  private earlier(row: MachineRow, pool: PoolSetting): boolean {
+    const then = this.poolThen(row, pool)
+    return (
+      (row.browsers === 1) !== isBrowserPool(pool) ||
+      then.type !== pool.type ||
+      [...then.labels].sort().join() !== [...pool.labels].sort().join() ||
+      then.image !== pool.image ||
+      then.size !== pool.size ||
+      (then.account !== pool.account &&
+        poolMachineFacts(then, this.hostArch(then)).arch !==
+          poolMachineFacts(pool, this.hostArch(pool)).arch)
+    )
+  }
+
+  /** Notes whether a machine being retired is of an earlier setting (`holding`). */
+  private hold(row: MachineRow): void {
+    const pool = this.pool(row.pool)
+    if (pool != null && this.earlier(row, pool))
+      this.holding.set(row.id, row.pool)
+    else this.holding.delete(row.id)
+  }
+
+  /** A machine is no longer being retired: it is gone, or stays. */
+  private release(id: number): void {
+    this.retiring.delete(id)
+    this.holding.delete(id)
+  }
+
+  /** The pool of each machine picked to make room or already going from an earlier setting. */
+  private goingPools(): string[] {
+    const wiped = [...this.wiping].filter(([, { earlier }]) => earlier)
+    return [
+      ...new Map([
+        ...this.givingWay,
+        ...this.holding,
+        ...wiped.map(([id, { pool }]) => [id, pool] as const),
+      ]).values(),
+    ]
+  }
+
+  /** Notes, among the live machines, the Macs being wiped (`wiping`), but for those NoMac refused to stop. */
+  private noteWiping(
+    machines: MachineRow[],
+    pools: Map<string, PoolSetting>,
+  ): void {
+    const seen = new Map(this.wiping)
+    this.wiping.clear()
+    for (const row of machines) {
+      if (row.state !== 'retiring' || this.retiring.has(row.id)) continue
+      const pool = pools.get(row.pool)
+      const made =
+        pool == null ? readMade(row.made_with) : this.madeWith(row, pool)
+      const stray =
+        row.provider_id == null ? undefined : this.strays.get(row.provider_id)
+      if (made?.provider !== 'nomac' || stray?.after != null) continue
+      const since = seen.get(row.id)?.since ?? this.now()
+      this.wiping.set(row.id, {
+        pool: row.pool,
+        since,
+        earlier:
+          pool != null &&
+          this.now() - since < WIPING_MS &&
+          this.earlier(row, pool),
+      })
+    }
+  }
+
+  /**
+   * The first of these full pools where a machine is going to make room.
+   * It reads nothing: a stage asks each second while it waits.
+   */
+  private makingRoom(full: PoolSetting[]): PoolSetting | undefined {
+    const going = new Set(this.goingPools())
+    return full.find((pool) => going.has(pool.name))
+  }
+
+  /**
+   * Picks, at the start of a pass, the machines that make room for what
+   * waited at a full pool when it last asked: idle ready ones of an earlier
+   * setting, the longest idle first, those whose retire was put off
+   * (`drained`) after the others. A place free
+   * or being freed by now counts first. Each stage takes the first of its
+   * pools that has one, and the stages take one machine of a pool at a
+   * time, as a pool starts its machines for them one at a time. Waiting
+   * browser leases take as many as they still need, each set from the
+   * browsers that the machines made for a more capable one leave spare; a
+   * machine just paired, whose browsers they count on, stays.
+   * Whether a machine is in use is asked only of those of an earlier
+   * setting in the pools waited for.
+   */
+  private pickGivingWay(): void {
+    const stages = [...this.crowded.values()]
+    const sets = this.crowdedSets
+    const countedOn = new Set(this.countedOn)
+    this.crowded.clear()
+    this.crowdedSets = []
+    this.countedOn.clear()
+    for (const id of this.givingWay.keys())
+      if (!this.retiring.has(id)) this.givingWay.delete(id)
+    if (stages.length === 0 && sets.length === 0) return
+    const machines = this.machines()
+    const live = new Set(machines.map((row) => row.id))
+    for (const id of this.passedOver.keys())
+      if (!live.has(id)) this.passedOver.delete(id)
+    const count = this.room.count()
+    const pools = new Map(this.pools().map((pool) => [pool.name, pool]))
+    const since = (row: MachineRow): number =>
+      row.last_used ?? row.ready_at ?? row.created_at
+    const passed = (row: MachineRow): number => this.passedOver.get(row.id) ?? 0
+    this.noteWiping(machines, pools)
+    /** The machines going, each with its pool. */
+    const going = new Map([...this.givingWay, ...this.holding])
+    for (const [id, { pool, since }] of this.wiping)
+      if (this.now() - since < WIPING_MS) going.set(id, pool)
+    interface Place {
+      /** Places free now or once the machines going are destroyed; below 0, how far the pool is over its maximum. */
+      room: number
+      /** The same of its NoMac account's own limit (`macsLeft`). */
+      left: number
+      /** The most machines that can start there, should all of `idle` go. */
+      most: number
+      idle: MachineRow[]
+      /** Of `idle`, those on the pool's account: only they make room there. */
+      own: MachineRow[]
+      taken: number
+      spare: BrowserCounts
+    }
+    const places = new Map<string, Place>()
+    const placeOf = (name: string): Place => {
+      const known = places.get(name)
+      if (known != null) return known
+      const pool = pools.get(name)
+      const { machines: made, tests } = count(name)
+      const leaving = [...going.values()].filter((of) => of === name).length
+      const room = (pool?.maxNodes ?? 0) - (made - leaving) - tests
+      const left =
+        pool == null ? Infinity : this.macsLeft(pool, machines, going)
+      const idle =
+        pool == null
+          ? []
+          : machines
+              .filter(
+                (row) =>
+                  row.pool === name &&
+                  row.state === 'ready' &&
+                  row.fingerprint != null &&
+                  row.provider_id != null &&
+                  !this.retiring.has(row.id) &&
+                  !countedOn.has(row.id) &&
+                  this.providerOf(this.accountOf(row)) != null &&
+                  this.earlier(row, pool) &&
+                  !this.options.busy(row.fingerprint),
+              )
+              .sort(
+                (a, b) =>
+                  passed(a) - passed(b) || since(a) - since(b) || a.id - b.id,
+              )
+      const place: Place = {
+        room,
+        left,
+        most: 0,
+        idle,
+        own: idle.filter((row) => this.accountOf(row) === pool?.account),
+        taken: 0,
+        spare: { ...NO_BROWSERS },
+      }
+      place.most = Math.min(room + idle.length, left + place.own.length)
+      places.set(name, place)
+      return place
+    }
+    for (const entries of stages) {
+      const place = [...entries.values()]
+        .flat()
+        .map(placeOf)
+        .find(({ most }) => most > 0)
+      if (place != null) place.taken = 1
+    }
+    for (const { set, pools, ...left } of sets) {
+      let { need, paid } = left
+      for (const { name, paid: costs, effective } of pools) {
+        const place = placeOf(name)
+        need -= takeBrowsers(place.spare, set, need)
+        paid = Math.min(paid, need)
+        const more = Math.min(
+          Math.ceil((costs ? paid : need) / servingCount(effective, set)),
+          place.most - place.taken,
+        )
+        if (more <= 0) continue
+        place.taken += more
+        for (const other of BROWSER_SETS)
+          place.spare[other] += effective[other] * more
+        // As `browserDemand` counts them once the machines start.
+        const taken = takeBrowsers(place.spare, set, need)
+        need -= taken
+        paid = Math.min(Math.max(0, paid - taken), need)
+      }
+    }
+    for (const [name, { room, left, idle, own, taken }] of places) {
+      // As many on its account as that needs, then any.
+      const there = own.slice(0, Math.max(0, taken - left))
+      const others = idle.filter((row) => !there.includes(row))
+      const more = Math.max(0, taken - room - there.length)
+      for (const row of [...there, ...others.slice(0, more)])
+        this.givingWay.set(row.id, name)
+    }
+  }
+
+  /**
+   * Keeps the live machines' records (`made_with`) current, at the start
+   * and after each `cloud` save: a browser machine follows its pool's
+   * counts while the pool offers browsers, and keeps the last ones once it
+   * does not; a machine from before the record gets its pool's setting, but
+   * the type, labels and slots its node paired with, as the pool may have
+   * been saved since. A machine whose pool is gone, or now makes the other role, is left as it is.
+   * One being retired now holds its place if the save made it earlier.
+   */
+  keepMade(): void {
+    const pools = new Map(this.pools().map((pool) => [pool.name, pool]))
+    const changed: Array<[string, number]> = []
+    for (const row of this.machines()) {
+      // One whose retire began before the save.
+      if (this.retiring.has(row.id)) this.hold(row)
+      const pool = pools.get(row.pool)
+      if (pool == null || isBrowserPool(pool) !== (row.browsers === 1)) continue
+      const made = readMade(row.made_with)
+      const kept: MadeWith =
+        made == null
+          ? { ...madeBy(pool), ...this.pairedWith(row) }
+          : pool.browsers == null
+            ? made
+            : { ...made, browsers: pool.browsers }
+      const text = JSON.stringify(kept)
+      if (text !== row.made_with) changed.push([text, row.id])
+    }
+    if (changed.length === 0) return
+    // One transaction: each commit waits for the disk.
+    this.options.master.transaction(() => {
+      const write = this.db.prepare(
+        'UPDATE cloud_machines SET made_with=? WHERE id=?',
+      )
+      for (const [text, id] of changed) write.run(text, id)
+    })
+  }
+
+  /** The type, labels and slots a paired machine's node has. */
+  private pairedWith(
+    row: MachineRow,
+  ): Partial<Pick<MadeWith, 'type' | 'labels' | 'slots'>> {
+    const node =
+      row.state !== 'ready' || row.fingerprint == null
+        ? undefined
+        : this.options.registry.get(row.fingerprint)
+    if (node == null) return {}
+    const { type, labels, slots } = node
+    // A browser machine pairs with no slots, whatever its pool's are.
+    return row.browsers === 1 ? { type, labels } : { type, labels, slots }
+  }
+
+  /**
+   * The browsers a live browser machine's node offers, by its fingerprint:
+   * its pool's counts while the pool offers browsers, those it had when the
+   * pool stopped, and none once the pool is removed.
+   */
+  countsFor(fingerprint: string): BrowserCounts | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed' AND browsers=1",
+      )
+      .get(fingerprint) as MachineRow | undefined
+    const pool = row == null ? undefined : this.pool(row.pool)
+    return row == null || pool == null
+      ? undefined
+      : (pool.browsers ?? readMade(row.made_with)?.browsers)
+  }
+
+  /**
+   * What still needs a cloud account beside the pools set to use it: the
+   * live machines made on it by a pool that is gone or has moved, as
+   * without the account they could not be destroyed. One whose destroy the
+   * provider refused for good (a revoked key) does not hold the account:
+   * removing it writes the machine off (`sweepStrays`).
+   */
+  usedBy(account: string): string[] {
+    return this.machines()
+      .filter(
+        (row) =>
+          this.accountOf(row) === account &&
+          this.pool(row.pool)?.account !== account &&
+          (row.provider_id == null ||
+            this.strays.get(row.provider_id)?.after == null),
+      )
+      .map((row) => `${row.pool} machine ${row.id} (it retires once idle)`)
   }
 
   /**
@@ -1780,6 +2173,19 @@ export class Pools {
         )
         .all() as Array<{ fingerprint: string }>
     ).map((row) => row.fingerprint)
+  }
+
+  /**
+   * Whether a ready browser machine still offers browsers though its pool
+   * offers none now. One whose pool is removed offers none.
+   */
+  keepsBrowsers(): boolean {
+    return this.machines().some(
+      (row) =>
+        row.browsers === 1 &&
+        row.state === 'ready' &&
+        this.pool(row.pool) != null,
+    )
   }
 
   /** The node and pool of every live browser pool machine that has a node yet, in one read of the state index. */
@@ -1809,11 +2215,12 @@ export class Pools {
 
   /**
    * A browser pool machine's end of life and its length in hours:
-   * `ready_at` (`created_at` before it is ready) plus its pool's
-   * `maxHoursPerNode`. A NoMac session is given its `maxSeconds` when it
-   * is made, and its boot, install and pairing come out of it, so its end
-   * is `created_at` plus those. Undefined for a build machine, or one whose
-   * pool is gone. `pool` is its pool's setting, when the caller has read it.
+   * `ready_at` (`created_at` before it is ready) plus the
+   * `maxHoursPerNode` it was made with, so no save ends its leases. A NoMac
+   * session is given its `maxSeconds` when it is made, and its boot, install
+   * and pairing come out of it, so its end is `created_at` plus those.
+   * Undefined for a build machine, or one whose pool is gone. `pool` is its
+   * pool's setting, when the caller has read it.
    */
   private lifeOf(
     row: MachineRow,
@@ -1821,16 +2228,20 @@ export class Pools {
   ): { end: number; hours: number } | undefined {
     if (row.browsers !== 1) return undefined
     if (pool == null) return undefined
-    if (pool.provider === 'nomac') {
-      const { maxSeconds } = nomacLimits(pool)
+    const { provider, hours } = this.madeWith(row, pool)
+    if (provider === 'nomac') {
+      const { maxSeconds } = nomacLimits({
+        maxHoursPerNode: hours,
+        ttlMinutes: pool.ttlMinutes,
+      })
       return {
         end: row.created_at + maxSeconds * 1000,
         hours: maxSeconds / 3600,
       }
     }
     return {
-      end: (row.ready_at ?? row.created_at) + pool.maxHoursPerNode * 3_600_000,
-      hours: pool.maxHoursPerNode,
+      end: (row.ready_at ?? row.created_at) + hours * 3_600_000,
+      hours,
     }
   }
 
@@ -1973,37 +2384,56 @@ export class Pools {
   }
 
   /**
-   * The pools with a machine creating or pairing, in one read of the state
-   * index; with an owner, only machines started for that stage.
+   * The pools with a build machine creating or pairing that, as it was made,
+   * `takes` what asks, whatever its pool is set to now, in one read of the state index; with an owner, also
+   * those started for that stage alone.
    */
-  private startingPools(owner?: string): Set<string> {
+  private startingPools(
+    takes: (pool: PoolOffer) => boolean,
+    owner?: string,
+  ): {
+    pools: Set<string>
+    owned: Set<string>
+  } {
     const rows = this.db
       .prepare(
-        "SELECT id,pool FROM cloud_machines WHERE state IN ('creating','pairing')",
+        "SELECT id,pool,account,image,size,browsers,made_with FROM cloud_machines WHERE state IN ('creating','pairing') AND browsers=0",
       )
-      .all() as Array<{ id: number; pool: string }>
+      .all() as unknown as Array<MadeRow & Pick<MachineRow, 'id' | 'pool'>>
     // A machine made (or gone) is no longer started for a stage.
     if (this.startedFor.size > 0) {
       const live = new Set(rows.map((row) => row.id))
       for (const id of this.startedFor.keys())
         if (!live.has(id)) this.startedFor.delete(id)
     }
-    return new Set(
-      rows
-        .filter((row) => owner == null || this.startedFor.get(row.id) === owner)
-        .map((row) => row.pool),
+    // Each read of the pools parses the whole setting, and every waiting
+    // stage asks each second: read once, and only when a machine boots.
+    const pools = new Map(
+      rows.length === 0 ? [] : this.pools().map((pool) => [pool.name, pool]),
     )
+    const serving = rows.filter((row) => {
+      const pool = pools.get(row.pool)
+      // One whose pool is gone is destroyed, not paired.
+      return pool != null && takes(this.poolThen(row, pool))
+    })
+    const names = (some: Array<Pick<MachineRow, 'pool'>>): Set<string> =>
+      new Set(some.map((row) => row.pool))
+    return {
+      pools: names(serving),
+      owned: names(
+        serving.filter(
+          (row) => owner == null || this.startedFor.get(row.id) === owner,
+        ),
+      ),
+    }
   }
 
   /**
-   * Whether a pool matching a selector has a machine creating or pairing;
+   * Whether a machine that a selector matches is creating or pairing;
    * with an owner (`<job>/<stage>`), one started for that stage.
    */
   starting(entry: NodeSelector, owner?: string): boolean {
-    const live = this.startingPools(owner)
-    return (
-      live.size > 0 && this.poolsFor(entry).some((pool) => live.has(pool.name))
-    )
+    return this.startingPools(this.matching(entry), owner).owned.size > 0
   }
   /** A machine's row as it is now, destroyed or not. */
   private machineRow(id: number): MachineRow | undefined {
@@ -2035,15 +2465,19 @@ export class Pools {
     )
   }
 
-  /** Whether a node is a machine of a pool that makes test machines and runs no builds. */
+  /**
+   * Whether a node is a machine made by a pool that made test machines and
+   * ran no builds, as the pool was set then.
+   */
   testsOnly(fingerprint: string): boolean {
     const row = this.db
       .prepare(
-        "SELECT pool FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
+        "SELECT pool,made_with FROM cloud_machines WHERE fingerprint=? AND state<>'destroyed'",
       )
-      .get(fingerprint) as { pool: string } | undefined
-    const pool = row == null ? undefined : this.pool(row.pool)
-    return pool != null && testsOnly(pool)
+      .get(fingerprint) as Pick<MachineRow, 'pool' | 'made_with'> | undefined
+    if (row == null) return false
+    const made = readMade(row.made_with) ?? this.pool(row.pool)
+    return made != null && testsOnly(made)
   }
 
   /** Whether a node is one of this master's pool machines. */
@@ -2109,6 +2543,14 @@ export class Pools {
   }
 
   start(): void {
+    this.keepMade()
+    // A snapshot the last master was waiting for is recorded nowhere, and
+    // nothing else ends its machine: the stray sweep destroys it.
+    this.db
+      .prepare(
+        "UPDATE cloud_machines SET state='retiring',error='The master stopped while it was snapshotted' WHERE state='snapshotting'",
+      )
+      .run()
     // Not after the reconciliation, which can wait minutes for Macs to stop.
     void this.options.macLimits?.read()
     void this.reconcile()
@@ -2412,26 +2854,57 @@ export class Pools {
    * later entry of the stage has a machine starting) no pool starts one,
    * and a pool that could serve answers nothing; so one stage never starts
    * machines in two pools. Undefined when no pool matches or answers; else
-   * the first full pool's answer, or the last pool's, when none serves.
+   * the first full pool's answer, or the last pool's, when none serves. When
+   * only full pools are left, an idle machine of an earlier setting in one
+   * of them makes room (`pickGivingWay`), and that pool answers.
    */
   demand(
     entry: NodeSelector,
     start = true,
     owner?: string,
   ): PoolAnswer | undefined {
-    return this.ask(this.poolsFor(entry), start, owner)
+    return this.ask(this.poolsFor(entry), this.matching(entry), start, owner)
   }
 
   /** Asks pools in order, as `demand` does. */
   private ask(
     pools: PoolSetting[],
+    takes: (pool: PoolOffer) => boolean,
     start = true,
     owner?: string,
   ): PoolAnswer | undefined {
     const skipped: PoolAnswer['skipped'] = []
-    const booting = this.startingPools(owner)
-    const starting = pools.findIndex((pool) => booting.has(pool.name))
+    const booting = this.startingPools(takes, owner)
+    const starting = pools.findIndex((pool) => booting.owned.has(pool.name))
+    // What it waited for when it last asked is settled by this answer.
+    const asker = owner ?? 'setup'
+    const entry = pools.map((pool) => pool.name).join()
+    if (start) this.crowded.get(asker)?.delete(entry)
+    // Its machine may boot in a pool that, saved since, no longer matches.
+    if (start && starting < 0)
+      for (const pool of booting.owned)
+        return { pool, reason: bootingText(pool), serving: true, skipped }
     let full: PoolAnswer | undefined
+    const fullPools: PoolSetting[] = []
+    /** The answer when only full pools are left: the one that makes room, else the first. */
+    const atFull = (answer: PoolAnswer): PoolAnswer => {
+      if (!start) return answer
+      const noted = this.crowded.get(asker) ?? new Map<string, string[]>()
+      this.crowded.set(asker, noted)
+      noted.set(
+        entry,
+        fullPools.map((pool) => pool.name),
+      )
+      const room = this.makingRoom(fullPools)
+      return room == null
+        ? answer
+        : {
+            pool: room.name,
+            reason: givingWayText(room.name),
+            serving: true,
+            skipped: skipped.filter(({ pool }) => pool !== room.name),
+          }
+    }
     // Every pool's machines, counted once for the whole ask.
     let counted: ((pool: string) => PoolCount) | undefined
     const count = (pool: string): PoolCount =>
@@ -2448,22 +2921,27 @@ export class Pools {
         owner,
         count,
         macs,
+        booting.pools,
       )
       if (answer == null) continue
       const { full: atLimit, ...rest } = answer
       const last = index === pools.length - 1
       if (atLimit === true) {
         full ??= { pool: pool.name, ...rest, skipped: [...skipped] }
-        if (last) return full
+        fullPools.push(pool)
+        if (last) return atFull(full)
         // A later pool of the entry may have room: the stage overflows to it.
         skipped.push({ pool: pool.name, reason: rest.reason })
         continue
       }
       if (rest.serving) return { pool: pool.name, ...rest, skipped }
-      if (last) return full ?? { pool: pool.name, ...rest, skipped }
+      if (last)
+        return full == null
+          ? { pool: pool.name, ...rest, skipped }
+          : atFull(full)
       skipped.push({ pool: pool.name, reason: rest.reason })
     }
-    return full
+    return full == null ? undefined : atFull(full)
   }
 
   /** The most Macs a NoMac pool's account runs at once, once NoMac has said; undefined for any other pool. */
@@ -2471,6 +2949,29 @@ export class Pools {
     return pool.provider === 'nomac'
       ? this.options.macLimits?.most(pool.account)
       : undefined
+  }
+
+  /**
+   * How many more Macs a NoMac pool's account may run once those of these
+   * live machines that are `going` are gone; no bound until NoMac has said
+   * its limit, or for any other pool.
+   */
+  private macsLeft(
+    pool: PoolSetting,
+    machines: MachineRow[],
+    going: Map<number, string>,
+  ): number {
+    const most = this.mostMacs(pool)
+    if (most == null) return Infinity
+    return (
+      most -
+      machines.filter(
+        (row) =>
+          this.accountOf(row) === pool.account &&
+          !this.retiring.has(row.id) &&
+          !going.has(row.id),
+      ).length
+    )
   }
 
   /**
@@ -2554,6 +3055,7 @@ export class Pools {
     owner: string | undefined,
     count: (pool: string) => PoolCount,
     macs: (account: string) => MacCount,
+    booting: Set<string>,
   ):
     | {
         reason: string
@@ -2570,13 +3072,13 @@ export class Pools {
     // A release still being checked serves once GitHub answers: wait for it.
     if ('reason' in installer)
       return { reason: installer.reason, serving: installer.pending }
-    const { machines, tests, starting } = count(pool.name)
-    if (starting > 0)
+    if (booting.has(pool.name))
       return {
-        reason: `Waiting for a ${pool.name} machine to start`,
+        reason: bootingText(pool.name),
         serving: true,
       }
     // Its test machines share its maximum.
+    const { machines, tests } = count(pool.name)
     if (machines + tests >= pool.maxNodes)
       return {
         reason: `The ${pool.name} pool is at its ${pool.maxNodes}-machine limit`,
@@ -2623,23 +3125,28 @@ export class Pools {
    * the pools whose own counts offer it, in listed order; a pool its probe
    * record rules out is skipped with the record's reason. A pool's machines
    * being made, pairing, or ready but not yet listed (and not claimed by
-   * their retire, which drains them first) are coming, unless in their
-   * last 10 minutes, when they are pushed no browser: their
-   * browsers, at the pool's effective counts, are counted on first, each
-   * once, so a set's waiters leave out what a more capable set's already
-   * count on, and the spare browsers of machines started for a more
-   * capable set count toward the less capable ones. A pool then starts
+   * their retire, which drains them first) are coming. Those in their last
+   * 10 minutes are not, as they are pushed no browser, nor is an idle one of
+   * an earlier setting not listed though it paired `LISTING_MS` ago or
+   * longer. Their browsers, at the pool's effective counts, are counted on
+   * first, each once, so a set's waiters leave out what a more capable
+   * set's already count on, and the spare browsers of machines started for
+   * a more capable set count toward the less capable ones. A pool then starts
    * enough machines for the rest (a paid pool, for the paid waiters left),
    * up to its `maxNodes`; the rest overflows to the next pool. A pool
    * that cannot start answers its gate's reason. Each set with waiters
    * gets one answer: what holds its last waiters back when some are left
-   * over, else the last pool they wait on.
+   * over, else the last pool they wait on. Waiters left over at pools that
+   * are full ask for idle machines of an earlier setting to make room
+   * (`pickGivingWay`).
    */
   browserDemand(
     demand: BrowserDemand,
     listed: (fingerprint: string) => boolean,
   ): Partial<Record<BrowserSet, BrowserDemandAnswer>> {
     const out: Partial<Record<BrowserSet, BrowserDemandAnswer>> = {}
+    this.crowdedSets = []
+    this.countedOn.clear()
     const pools = this.pools().filter(isBrowserPool)
     // Each pool's state across the sets: its spare coming browsers, its
     // live machines, and the machines this call started.
@@ -2686,12 +3193,20 @@ export class Pools {
         return (
           machine.state === 'ready' &&
           !this.retiring.has(machine.id) &&
-          (machine.fingerprint == null || !listed(machine.fingerprint))
+          (machine.fingerprint == null ||
+            (!listed(machine.fingerprint) &&
+              !(
+                now - (machine.ready_at ?? machine.created_at) >= LISTING_MS &&
+                this.earlier(machine, pool) &&
+                !this.options.busy(machine.fingerprint)
+              )))
         )
-      }).length
+      })
+      for (const machine of coming) this.countedOn.add(machine.id)
       const counted = (count ??= this.room.count())(pool.name)
       const spare = {} as BrowserCounts
-      for (const set of BROWSER_SETS) spare[set] = effective[set] * coming
+      for (const set of BROWSER_SETS)
+        spare[set] = effective[set] * coming.length
       state = {
         effective,
         spare,
@@ -2709,6 +3224,7 @@ export class Pools {
       let paid = Math.min(asked.paidWaiting, need)
       let served: BrowserDemandAnswer | undefined
       let held: BrowserDemandAnswer | undefined
+      const full: PoolSetting[] = []
       for (const pool of pools) {
         if (need === 0) break
         if (pool.browsers == null || servingCount(pool.browsers, set) === 0)
@@ -2787,7 +3303,8 @@ export class Pools {
             reason: startingText(pool.name, state.started),
           }
         }
-        if (starts < machines)
+        if (starts < machines) {
+          full.push(pool)
           held ??= {
             pool: pool.name,
             reason:
@@ -2797,12 +3314,30 @@ export class Pools {
                   ? `The ${pool.name} pool waits: ${macsFull(most)}`
                   : `The ${pool.name} pool waits: ${MACS_WAITING}`,
           }
+        }
         // The waiters left may not start a paid machine.
         else if (need > 0 && !onVmHost(pool))
           held ??= {
             pool: pool.name,
             reason: `Starting a ${pool.name} machine needs the testDevices.cloud permission`,
           }
+      }
+      // No paid machine starts for a waiter that may not ask for one.
+      const crowded = full.filter((pool) => paid > 0 || onVmHost(pool))
+      if (need > 0 && crowded.length > 0) {
+        this.crowdedSets.push({
+          set,
+          need,
+          paid,
+          pools: crowded.map((pool) => ({
+            name: pool.name,
+            paid: !onVmHost(pool),
+            effective: states.get(pool.name)!.effective,
+          })),
+        })
+        const room = this.makingRoom(crowded)
+        if (room != null)
+          held = { pool: room.name, reason: givingWayText(room.name) }
       }
       const answer = need > 0 ? (held ?? served) : (served ?? held)
       if (answer != null) out[set] = answer
@@ -2821,18 +3356,19 @@ export class Pools {
 
   /** `setupDemand`'s pool and its whole answer, for setup's placement log. */
   setupAnswer(): PoolAnswer | undefined {
-    const pools = this.cheapestFirst(
-      this.pools().filter(
-        (entry) => !isBrowserPool(entry) && entry.labels.includes(SETUP_LABEL),
-      ),
-    )
+    const setsUp = (entry: PoolOffer): boolean =>
+      !isBrowserPool(entry) && entry.labels.includes(SETUP_LABEL)
+    const pools = this.cheapestFirst(this.pools().filter(setsUp))
     // A Linux machine is cheaper and quicker for a setup than a Mac: a
     // NoMac Mac, or a macOS VM that may pull tens of GB and takes one of
     // its host's two macOS slots. So the Macs come last, whatever they cost.
-    return this.ask([
-      ...pools.filter((entry) => !poolMakesMacs(entry)),
-      ...pools.filter(poolMakesMacs),
-    ])
+    return this.ask(
+      [
+        ...pools.filter((entry) => !poolMakesMacs(entry)),
+        ...pools.filter(poolMakesMacs),
+      ],
+      setsUp,
+    )
   }
 
   /**
@@ -3084,7 +3620,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
         const id = Number(
           this.db
             .prepare(
-              "INSERT INTO cloud_machines(pool,account,state,size,image,created_at,browsers) VALUES(?,?,'creating',?,?,?,?)",
+              "INSERT INTO cloud_machines(pool,account,state,size,image,created_at,browsers,made_with) VALUES(?,?,'creating',?,?,?,?,?)",
             )
             .run(
               pool.name,
@@ -3093,6 +3629,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
               pool.image,
               now,
               isBrowserPool(pool) ? 1 : 0,
+              JSON.stringify(madeBy(pool)),
             ).lastInsertRowid,
         )
         return pool.publicIp === true
@@ -3290,6 +3827,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
     only?: 'retiring',
   ): void {
     this.forget(id)
+    this.wiping.delete(id)
     this.options.master.transaction(() => {
       this.db
         .prepare(
@@ -3674,13 +4212,15 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       // waiting on this pool is placed on it and stops listening.
       const took = Math.round((this.now() - row.created_at) / 1000)
       this.emit(row.pool, row.id, `paired as ${machine.name} in ${took} s`)
-      // A browser pool machine takes no stage: the scheduler places none
-      // on a node with no slots.
+      // What it was made with: its pool may have been saved since. A
+      // browser pool machine takes no stage: the scheduler places none on
+      // a node with no slots.
+      const made = this.madeWith(row, pool)
       await this.options.registry.assign(node.fingerprint, {
         name: machine.name,
-        type: pool.type,
-        labels: pool.labels,
-        slots: row.browsers === 1 ? 0 : pool.slots,
+        type: made.type,
+        labels: made.labels,
+        slots: row.browsers === 1 ? 0 : made.slots,
       })
       this.db
         .prepare(
@@ -3759,7 +4299,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       then?.()
       await this.discard(row, provider, why)
     } finally {
-      this.retiring.delete(row.id)
+      this.release(row.id)
     }
   }
 
@@ -3778,7 +4318,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       if (!(await this.drained(row)) || this.stopped) return
       await this.retireClaimed(row, why)
     } finally {
-      this.retiring.delete(row.id)
+      this.release(row.id)
     }
   }
 
@@ -3791,6 +4331,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
     )
       return false
     this.retiring.add(row.id)
+    this.hold(row)
     return true
   }
 
@@ -3845,13 +4386,15 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
     )
       this.options.registry.remove(row.fingerprint)
     await provider.powerOff(row.provider_id).catch(() => undefined)
-    // A provider without snapshots (NoMac) just stops the machine. A
-    // machine its pool would not make now (the pool is gone, starts from
-    // another image or is on another account) leaves nothing for a next
-    // machine.
+    // A provider without snapshots (NoMac) just stops the machine. One of
+    // an earlier setting holds its place until it is gone (`holding`), and
+    // a request may wait for it. A machine its pool would not make now (the
+    // pool is gone, starts from another image or is on another account)
+    // leaves nothing for a next machine.
     const pool = this.pool(row.pool)
     if (
       clean &&
+      !this.holding.has(row.id) &&
       provider.supportsSnapshots !== false &&
       pool != null &&
       this.accountOf(row) === pool.account &&
@@ -3965,6 +4508,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
         this.log(
           `Retire of ${machine} ${answer === 'leased' ? 'cancelled' : 'put off'}: ${held}`,
         )
+        this.passedOver.set(row.id, (this.passedOver.get(row.id) ?? 0) + 1)
         return false
       }
       this.log(
@@ -4052,6 +4596,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
   private async pass(): Promise<void> {
     if (this.stopped) return
     this.pruneProbes()
+    this.pickGivingWay()
     // A VM host's work goes to its lanes (`lanes`); the pass does the
     // cloud accounts' own.
     const cloud = (account: string): boolean => hostOf(account) == null
@@ -4088,6 +4633,8 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       const provider = this.providerOf(account)
       if (provider != null) await this.firewall(account, provider)
     }
+    // Before the loop, which waits for each build machine it retires.
+    this.startRoom(cloud)
     for (const row of this.machines()) {
       if (this.stopped) return
       if (row.state === 'creating') continue
@@ -4108,9 +4655,12 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
         continue
       }
       if (row.state !== 'ready' || row.fingerprint == null) continue
+      const account = this.accountOf(row)
+      // It is in its own lane, or was until now.
+      if (account != null && cloud(account) && this.givingWay.has(row.id))
+        continue
       const why = this.retireWhy(row, row.fingerprint, overBudget)
       if (why == null) continue
-      const account = this.accountOf(row)
       // A VM host's machine retires in its lane, once the lane is free.
       if (account != null && !cloud(account)) {
         if (!this.lanes.has(account))
@@ -4187,6 +4737,8 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
           this.machineRow(row.id)?.state !== 'ready'
         )
           continue
+        // One of an earlier setting holds its place until it is destroyed
+        // (`holding`).
         const drop = async (): Promise<void> =>
           await this.drop(row, provider, 'Its machine stopped', () =>
             this.options.workerGone?.(row.fingerprint!, 'Its machine stopped'),
@@ -4257,16 +4809,29 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
       if (this.lanes.has(key)) continue
       const lane = (async (): Promise<void> => {
         const claimed = chosen.filter(({ row }) => this.claim(row))
+        // Each is released at its own end: a later pass may claim it again,
+        // and its place is free while the others still go.
+        const held = new Set(claimed.map(({ row }) => row.id))
+        const done = (id: number): void => {
+          held.delete(id)
+          this.release(id)
+        }
         try {
           const goes = await Promise.all(
-            claimed.map(async ({ row }) => await this.drained(row)),
+            claimed.map(async ({ row }) => {
+              const goes = await this.drained(row)
+              if (!goes) done(row.id)
+              return goes
+            }),
           )
           for (const [index, { row, why }] of claimed.entries()) {
             if (this.stopped) return
-            if (goes[index] === true) await this.retireClaimed(row, why)
+            if (goes[index] !== true) continue
+            await this.retireClaimed(row, why)
+            done(row.id)
           }
         } finally {
-          for (const { row } of claimed) this.retiring.delete(row.id)
+          for (const id of held) this.release(id)
         }
       })()
         .catch((error: unknown) =>
@@ -4306,6 +4871,29 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
     return true
   }
 
+  /**
+   * Retires each cloud machine picked to make room in a lane of its own:
+   * what waits for one waits for no other machine's retire. A VM host's go
+   * in the host's lane, as its other retires do.
+   */
+  private startRoom(cloud: (account: string) => boolean): void {
+    if (this.stopped) return
+    for (const id of this.givingWay.keys()) {
+      const row = this.machineRow(id)
+      const account = row == null ? undefined : this.accountOf(row)
+      const key = roomLane(id)
+      if (account == null || !cloud(account) || this.lanes.has(key)) continue
+      const lane = this.retireIfDue(id)
+        .catch((error: unknown) =>
+          this.log(
+            `Retiring machine ${id} to make room failed: ${(error as Error).message}`,
+          ),
+        )
+        .finally(() => this.lanes.delete(key))
+      this.lanes.set(key, lane)
+    }
+  }
+
   /** Why an idle ready machine retires now, if it does. */
   private retireReason(
     row: MachineRow,
@@ -4313,10 +4901,15 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
   ): string | undefined {
     const pool = this.pool(row.pool)
     if (pool == null) return 'Its pool is gone'
-    if (overBudget && !onVmHost(pool)) return 'The monthly budget is spent'
+    // Its own account: its pool may have moved to a VM host since.
+    if (overBudget && hostOf(this.accountOf(row)) == null)
+      return 'The monthly budget is spent'
     // A stage that needs the master's release gets a machine that has it.
     const outdated = this.outdated(row)
     if (outdated?.replaceable === true) return outdated.reason
+    // A save since its pick may have made it current again.
+    if (this.givingWay.has(row.id) && this.earlier(row, pool))
+      return 'Makes room for a machine of its pool’s new setting'
     const idle = this.now() - (row.last_used ?? row.ready_at ?? row.created_at)
     if (idle >= pool.ttlMinutes * 60_000)
       return `Idle for ${pool.ttlMinutes} minutes`
@@ -4324,8 +4917,14 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
     const limit = this.atLimit(row)
     if (limit != null) return `Up for ${limit} hours`
     const age = this.now() - (row.ready_at ?? row.created_at)
-    if (age >= pool.maxHoursPerNode * 3_600_000)
-      return `Up for ${pool.maxHoursPerNode} hours`
+    // A browser machine's end and a NoMac session's length were set when it
+    // was made; any other idle build machine goes by its pool's hours now.
+    const made = this.madeWith(row, pool)
+    const hours =
+      row.browsers === 1 || made.provider === 'nomac'
+        ? made.hours
+        : pool.maxHoursPerNode
+    if (age >= hours * 3_600_000) return `Up for ${hours} hours`
     return undefined
   }
 
@@ -4402,14 +5001,15 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
   }
 
   /**
-   * Retires a VM host's machine the pass chose, if it still should go: its
-   * lane may reach it minutes later, after the host's other retires, and a
-   * stage may have taken it meanwhile.
+   * Retires a machine the pass chose, if it still should go: its lane may
+   * reach it minutes later, after a VM host's other retires or the rest of
+   * the pass, and a stage may have taken it meanwhile.
    */
   private async retireIfDue(id: number): Promise<void> {
     const row = this.machineRow(id)
     if (row?.state !== 'ready' || row.fingerprint == null) return
-    // The budget retires no VM host's machine (`retireReason`).
+    // The budget retires no VM host's machine (`retireReason`), and the
+    // pass itself retires a cloud account's build machine for it.
     const why = this.retireWhy(row, row.fingerprint, false)
     if (why != null) await this.retire(row, why)
   }
@@ -4722,6 +5322,7 @@ sudo -n /usr/local/bin/mason worker --install --pairing-file "$HOME/mason-pairin
             return {
               id: machine.id,
               state: machine.state,
+              madeFor: machine.browsers === 1 ? 'browsers' : 'builds',
               address: machine.address,
               ...(machine.provider_id == null
                 ? {}

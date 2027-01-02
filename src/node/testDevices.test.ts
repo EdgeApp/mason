@@ -1473,6 +1473,9 @@ describe('/api/v2/test-devices: the master’s lease hook', function () {
         ownerOf: (): undefined => undefined,
         pool: (): undefined => undefined,
         endOf: (): undefined => undefined,
+        keepMade: (): void => {},
+        countsFor: (): undefined => undefined,
+        keepsBrowsers: (): boolean => false,
       },
       registry: {
         get: (): undefined => undefined,

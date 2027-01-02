@@ -58,6 +58,9 @@ export interface BrowserPoolsOptions {
     | 'liveBrowserNodes'
     | 'browserDemand'
     | 'pruneProbes'
+    | 'keepMade'
+    | 'countsFor'
+    | 'keepsBrowsers'
     | 'ruledOut'
     | 'ownerOf'
     | 'pool'
@@ -321,12 +324,13 @@ function listing(
  * the leases waiting for one, whose demand starts pool machines.
  *
  * Reads are bounded: the mesh event stream is followed only while a
- * browser pool is stored; an event asks for a refresh only when it is a
- * lease or device event of a browser on a live pool machine; refreshes
- * are single-flight, at most one per 300 ms, with requests in between
- * folded into one trailing refresh; timers refresh every 5 s while a lease
- * waits and every 30 s while a pool machine is ready. One refresh is two
- * admin reads. With no engine attached it reads nothing.
+ * browser pool is stored or a browser machine keeps its browsers; an event
+ * asks for a refresh only when it is a lease or device event of a browser on
+ * a live pool machine; refreshes are single-flight, at most one per 300 ms,
+ * with requests in between folded into one trailing refresh; timers refresh
+ * every 5 s while a lease waits and every 30 s while a pool machine is
+ * ready. One refresh is two admin reads. With no engine attached it reads
+ * nothing.
  */
 export class BrowserPools {
   private engine: BrowserPoolsEngine | undefined
@@ -400,12 +404,15 @@ export class BrowserPools {
    * The `cloud` area changed, after Device Farm's push: the probe records
    * of pools gone or changed are dropped, every ready browser pool machine
    * is pushed its pool's counts again, and the event stream starts with
-   * the first browser pool and stops with the last. Never throws, since
-   * the save is already stored when it runs.
+   * the first browser pool and stops with the last, once no browser
+   * machine keeps its browsers. Never throws, since the save is already
+   * stored when it runs.
    */
   cloudChanged(): void {
     if (this.stopped) return
     try {
+      // A browser machine's counts follow its pool until it stops being a browser pool.
+      this.options.pools.keepMade()
       // A pool that now starts another image or size has no record yet.
       this.options.pools.pruneProbes()
       for (const fingerprint of this.options.pools.browserNodes())
@@ -427,6 +434,8 @@ export class BrowserPools {
   paired(): void {
     if (this.stopped) return
     this.hubs = undefined
+    // Its pool may be a build pool by now.
+    this.follow()
     this.requestRefresh()
     this.arm()
   }
@@ -544,7 +553,8 @@ export class BrowserPools {
 
   /**
    * The browsers a pool machine's node is pushed, read at each push
-   * (`push` true) and for its view: its pool's counts, or none while it
+   * (`push` true) and for its view: its pool's counts (those it had when
+   * its pool stopped offering browsers), or none while it
    * drains, within 10 minutes of its end, or once its pool is gone. Its
    * leases are capped at `max(60, remaining seconds − 480)` and its
    * reservations start at most 60 s ahead, so none ends after the
@@ -560,7 +570,7 @@ export class BrowserPools {
     const counts =
       ending || this.draining.has(fingerprint)
         ? defaultSettings()
-        : defaultSettings(this.options.pools.pool(pool)?.browsers)
+        : defaultSettings(this.options.pools.countsFor(fingerprint))
     if (push) this.lastPush.set(fingerprint, { at: now, ending })
     return {
       pool,
@@ -1388,10 +1398,12 @@ export class BrowserPools {
     void this.refresh()
   }
 
-  /** Follows the mesh's events while a browser pool is stored. */
+  /** Follows the mesh's events while a browser pool is stored or a browser machine keeps its browsers. */
   private follow(): void {
     if (this.stopped || this.engine == null) return
-    const wanted = this.options.pools.pools().some(isBrowserPool)
+    const wanted =
+      this.options.pools.pools().some(isBrowserPool) ||
+      this.options.pools.keepsBrowsers()
     if (wanted && this.stopStream == null)
       this.stopStream = this.engine.meshEvents(
         (event) => this.onEvent(event),
@@ -1593,6 +1605,8 @@ export class BrowserPools {
       // The last ready machine is gone: so are its notes, unless one still retires.
       this.forget()
     }
+    // Nor are the mesh's events of use, when its pool offers none either.
+    if (!ready && this.stopStream != null) this.follow()
   }
 
   private failed(what: string, error: unknown): void {

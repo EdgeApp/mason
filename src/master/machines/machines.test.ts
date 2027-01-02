@@ -3731,6 +3731,7 @@ describe('Test machines', function () {
             db: (): DatabaseSync => box.r!.database.db,
             pools: (): typeof limits => limits,
             leaving: (): [] => [],
+            holding: (): [] => [],
           }),
         })
         box.r = r
@@ -3960,6 +3961,7 @@ describe('Test machines', function () {
           db: (): DatabaseSync => r.database.db,
           pools: (): typeof limits => limits,
           leaving: (): [] => [],
+          holding: (): [] => [],
         })
         assert.equal(count.count()('a').tests, 1)
         assert.equal(count.full().has('a'), false)
