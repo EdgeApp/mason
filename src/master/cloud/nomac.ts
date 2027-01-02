@@ -54,6 +54,10 @@ export const NOMAC_LINK_PORT = 9310
 
 /** Tries of one start whose answer was lost (a timeout, an outage) before it fails. */
 const START_ATTEMPTS = 3
+/** What a Mac's spend cap allows over the price of its hours, in percent. */
+const SPEND_ROOM = 10
+/** How long a start waits for the price. */
+const PRICE_WAIT_MS = 10_000
 
 /**
  * NoMac's answers that it has no Mac for the account now: it runs its most,
@@ -75,6 +79,8 @@ export class NoMac implements CloudProvider {
     { script: string; job?: string; done?: boolean }
   >()
   private rate: number | undefined
+  /** The price an hour that NoMac last gave, in millionths of a dollar. */
+  private offered: number | undefined
 
   constructor(
     private readonly key: string,
@@ -99,6 +105,7 @@ export class NoMac implements CloudProvider {
     route: string,
     body?: unknown,
     idempotencyKey?: string,
+    timeoutMs = 60_000,
   ): Promise<T> {
     let response: Response
     try {
@@ -113,7 +120,7 @@ export class NoMac implements CloudProvider {
             : { 'Idempotency-Key': idempotencyKey }),
         },
         ...(body == null ? {} : { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(60_000),
+        signal: AbortSignal.timeout(timeoutMs),
       })
     } catch (error) {
       throw new ProviderError(
@@ -174,6 +181,11 @@ export class NoMac implements CloudProvider {
    */
   async create(spec: MachineSpec): Promise<ProviderMachine> {
     const limits = spec.limits ?? {}
+    // Once for all tries: a repeated key must come with the same body.
+    const cap =
+      limits.maxSeconds == null
+        ? undefined
+        : await this.spendCap(limits.maxSeconds)
     // A start whose answer was lost may have made a Mac: ask again with the
     // same key and body, which NoMac answers with that Mac, before giving up.
     const start = async (key: string, drive?: 'none'): Promise<Session> => {
@@ -192,6 +204,7 @@ export class NoMac implements CloudProvider {
                 ...(limits.idleSeconds == null
                   ? {}
                   : { idle_timeout_seconds: limits.idleSeconds }),
+                ...(cap == null ? {} : { spend_cap_microunits: cap }),
               },
               access: { prompts: 'auto', ...(drive == null ? {} : { drive }) },
             },
@@ -328,16 +341,39 @@ export class NoMac implements CloudProvider {
   /** A NoMac Mac accepts no inbound connection; its link is the gateway. */
   async firewall(): Promise<void> {}
 
-  /** NoMac's one size, at the offer's rate. */
-  async sizeFacts(): Promise<Map<string, SizeFacts>> {
+  /** Reads the account's price into `offered`; an answer without one keeps the last. */
+  private async readOffer(timeoutMs?: number): Promise<void> {
     const { credits } = await this.call<{
       credits?: {
         pricing?: { offer?: { rate_microunits_per_hour?: string } }
       }
-    }>('GET', '/mac/credits')
-    const priceHourly =
-      Number(credits?.pricing?.offer?.rate_microunits_per_hour ?? 800_000) /
-      1_000_000
+    }>('GET', '/mac/credits', undefined, undefined, timeoutMs)
+    const said = Number(credits?.pricing?.offer?.rate_microunits_per_hour)
+    if (Number.isSafeInteger(said) && said > 0) this.offered = said
+  }
+
+  /**
+   * The most a Mac of these seconds may cost, in millionths of a dollar: its
+   * hours at NoMac's price, and a little room. NoMac's own cap is 5 dollars,
+   * which ends a Mac before eight hours. Undefined, which leaves NoMac's own,
+   * while the price is not known.
+   */
+  private async spendCap(seconds: number): Promise<string | undefined> {
+    try {
+      await this.readOffer(PRICE_WAIT_MS)
+    } catch {
+      // The last price holds; the start itself says what is wrong.
+    }
+    if (this.offered == null) return undefined
+    return String(
+      Math.ceil((this.offered * seconds * (100 + SPEND_ROOM)) / 360_000),
+    )
+  }
+
+  /** NoMac's one size, at the offer's rate. */
+  async sizeFacts(): Promise<Map<string, SizeFacts>> {
+    await this.readOffer()
+    const priceHourly = (this.offered ?? 800_000) / 1_000_000
     this.rate = priceHourly
     return new Map([['standard', { priceHourly }]])
   }

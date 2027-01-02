@@ -72,6 +72,8 @@ export class FakeNoMac {
   most: number | undefined
   /** What `/mac/credits` says in place of `most`. */
   saysMost: unknown
+  /** The price of an hour, in millionths of a dollar; none said while undefined. */
+  price: string | undefined = '800000'
   /** Answer `/mac/credits` with this status. */
   failCredits: number | undefined
   /** Refuse each start with this code. */
@@ -217,6 +219,16 @@ export class FakeNoMac {
       const known = key == null ? undefined : this.byKey.get(key)
       if (known != null)
         return send(200, { session: this.view(this.sessions.get(known)!) })
+      // As NoMac's own client sends it: a string of digits, never a number.
+      const cap = (body?.limits as Record<string, unknown> | undefined)
+        ?.spend_cap_microunits
+      if (
+        cap !== undefined &&
+        !(typeof cap === 'string' && /^[1-9]\d{0,17}$/.test(cap))
+      )
+        return send(400, {
+          error: { code: 'invalid_request', message: 'Invalid spend cap' },
+        })
       if (this.credit <= 0)
         return send(402, {
           error: { code: 'insufficient_credit', message: 'No credit left' },
@@ -277,7 +289,9 @@ export class FakeNoMac {
         credits: {
           spendable_microunits: String(this.credit),
           ...(says == null ? {} : { concurrency_limit: says }),
-          pricing: { offer: { rate_microunits_per_hour: '800000' } },
+          ...(this.price == null
+            ? {}
+            : { pricing: { offer: { rate_microunits_per_hour: this.price } } }),
         },
       })
     }

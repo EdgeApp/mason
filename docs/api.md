@@ -1790,7 +1790,7 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | `maxNodes`                | the most machines at once, its own and its test machines together: any whole number of at least 1 (default 1); NoMac 1 to the account's `mostMacs`, or to the pool's own stored number when that is higher, and without a maximum while `mostMacs` is absent; a macOS image on a Mac 1–2 |
 | `slots`                   | 1–64 (default 1)                                                      |
 | `ttlMinutes`              | idle minutes before a builder machine goes, 1–1440 (default 60)       |
-| `maxHoursPerNode`         | the hours a builder machine lives, 1–720 (default 24); NoMac 1–8 (default 8) |
+| `maxHoursPerNode`         | the hours a builder machine lives, 1–720 (default 24); NoMac 1–8 (default 8), and NoMac ends a Mac that has cost a tenth more than these hours do at its price, or 5 dollars while it has given none |
 | `testerIdleMinutes`       | a `tester` pool's only: a test machine idle this many minutes is destroyed ([When a machine is idle](#when-a-machine-is-idle)), 10–1440 (default 30) |
 | `testerMaxHours`          | a `tester` pool's only: a test machine up this many hours is destroyed, even in use, 1–720 (default 8) |
 | `testerCpuPercent`        | a `tester` pool's only: idle is an average CPU below this percent of the machine, 0.1–100 with at most one decimal (default 0.5) |

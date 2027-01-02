@@ -293,7 +293,10 @@ until it has been idle for an hour:
   minute): the master starts a NoMac Mac, installs Mason on it for the user,
   runs the worker as a NoMac service, and reaches it through NoMac's SSH
   gateway, so the Mac accepts no inbound connection. Mason keeps a Mac for up
-  to eight hours. Its Macs are never snapshotted, and a retired one is stopped.
+  to eight hours, and has NoMac end it once it has cost a tenth more than the
+  pool's hours do at NoMac's price (5 dollars, NoMac's own cap, while NoMac
+  has given no price). Its Macs are never snapshotted, and a
+  retired one is stopped.
 - **How many Macs at once** is the NoMac account's own limit, which its owner
   raises at NoMac. Mason asks NoMac for it every five minutes, so a raised
   limit needs no restart; a pool keeps its `maxNodes` until someone raises

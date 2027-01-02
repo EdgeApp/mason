@@ -88,7 +88,11 @@ describe('NoMac Macs', function () {
     assert.deepEqual(created.body, {
       public_key: key.public,
       profile: 'standard',
-      limits: { max_duration_seconds: 3600, idle_timeout_seconds: 900 },
+      limits: {
+        max_duration_seconds: 3600,
+        idle_timeout_seconds: 900,
+        spend_cap_microunits: '880000',
+      },
       access: { prompts: 'auto' },
     })
     // A repeat with the same key is the same session.
@@ -339,6 +343,66 @@ describe('NoMac Macs', function () {
         error.code === 'capacity_unavailable',
     )
     session.state = 'stopped'
+  })
+
+  it('U7.9 a start’s spend cap is its hours at NoMac’s price and a tenth more; a price not read leaves the last, and none known leaves NoMac’s own cap', async () => {
+    const client = (): NoMac =>
+      new NoMac(FakeNoMac.KEY, {
+        api: fake.api,
+        fetch: fake.fetch,
+        sshKey,
+        // The price moves between two tries of one start.
+        wait: async (): Promise<void> => {
+          fake.price = '1200000'
+          await Promise.resolve()
+        },
+      })
+    const capped = async (
+      by: NoMac,
+      name: string,
+      hours?: number,
+    ): Promise<unknown> => {
+      const made = await by.create({
+        ...spec(name),
+        ...(hours == null ? {} : { limits: { maxSeconds: hours * 3600 } }),
+      })
+      const session = fake.sessions.get(made.id)!
+      session.state = 'stopped'
+      return session.limits.spend_cap_microunits
+    }
+    const one = client()
+    try {
+      fake.price = '900000'
+      assert.equal(await capped(one, 'cap-8', 8), '7920000')
+      assert.equal(await capped(one, 'cap-1', 1), '990000')
+      assert.equal(await capped(one, 'cap-none'), undefined)
+      // A new price counts from the next start on.
+      fake.price = '1500000'
+      assert.equal(await capped(one, 'cap-dearer', 8), '13200000')
+      fake.failCredits = 503
+      assert.equal(await capped(one, 'cap-away', 8), '13200000')
+      assert.equal(await capped(client(), 'cap-never', 8), undefined)
+      fake.failCredits = undefined
+      for (const wrong of [undefined, '0', 'many']) {
+        fake.price = wrong
+        assert.equal(await capped(one, `cap-last-${wrong}`, 8), '13200000')
+        assert.equal(await capped(client(), `cap-${wrong}`, 8), undefined)
+      }
+      // A start asked again has the same cap, whatever the price does.
+      fake.price = '900000'
+      const from = fake.requests.length
+      fake.loseNextStart = true
+      assert.equal(await capped(one, 'cap-lost', 8), '7920000')
+      const starts = fake.requests
+        .slice(from)
+        .filter((request) => request.path.endsWith('/mac/sessions'))
+      assert.equal(starts.length, 2)
+      assert.deepEqual(starts[1]!.body, starts[0]!.body)
+      assert.equal(fake.price, '1200000')
+    } finally {
+      fake.price = '800000'
+      fake.failCredits = undefined
+    }
   })
 
   it('U7.5 the gateway client accepts only the host key /access reported', async () => {
@@ -650,7 +714,11 @@ export async function build(ctx: Stage) {
           (request) => request.path === '/api/v1/mac/sessions',
         )!.body as Json
       ).limits,
-      { max_duration_seconds: 8 * 3600, idle_timeout_seconds: 15 * 60 },
+      {
+        max_duration_seconds: 8 * 3600,
+        idle_timeout_seconds: 15 * 60,
+        spend_cap_microunits: '7040000',
+      },
     )
     // A dropped tunnel is a dropped link; the master dials again through a new token.
     const machine = c.master.master!.pools.machines()[0]! as Json
