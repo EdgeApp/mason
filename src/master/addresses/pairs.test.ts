@@ -67,10 +67,10 @@ describe('The address pool', function () {
   beforeEach(() => {
     const dir = root()
     clock = 1796032800000
-    database = new MasterDatabase(
-      new DatabaseSync(path.join(dir, 'master.sqlite')),
-      () => clock,
-    )
+    const file = new DatabaseSync(path.join(dir, 'master.sqlite'))
+    // Hundreds of commits a test: none waits for the disk.
+    file.exec('PRAGMA synchronous=OFF')
+    database = new MasterDatabase(file, () => clock)
     edits = 0
     database.edits.add(() => {
       edits++
