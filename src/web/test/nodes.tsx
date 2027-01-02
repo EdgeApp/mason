@@ -440,7 +440,7 @@ export const nomacAccount = (
   provider: 'nomac',
   key: { set: true },
   adminKeyed: true,
-  mostMacs: 2,
+  mostMacs: 10,
   ...fields,
 })
 

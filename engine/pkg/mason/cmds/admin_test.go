@@ -76,6 +76,21 @@ func TestCloudAccountsAddKey(t *testing.T) {
 	}
 }
 
+// TestNoMacLimit: the limit the master last read stands for the check's, and
+// shows with no check and beside a failed one.
+func TestNoMacLimit(t *testing.T) {
+	ctl := newFakeControl(t, `{"ok":true,"result":[
+		{"id":"d","provider":"nomac","name":"D","check":{"state":"ok","nomac":{"credit":5,"concurrency":0}}},
+		{"id":"a","provider":"nomac","name":"A","mostMacs":10,"check":{"state":"ok","nomac":{"credit":5,"concurrency":2}}},
+		{"id":"b","provider":"nomac","name":"B","mostMacs":4},
+		{"id":"c","provider":"nomac","name":"C","mostMacs":3,"check":{"state":"timeout","message":"late"}}]}`)
+	out, err := runCmd([]string{"HOME=" + t.TempDir()}, "cloud", "accounts", "list", "--data", ctl.dir)
+	want := "d  nomac  D  ok: $5.00 credit\na  nomac  A  ok: $5.00 credit, 10 at a time\nb  nomac  B  not checked, 4 at a time\nc  nomac  C  timeout: late, 3 at a time\n"
+	if err != nil || out != want {
+		t.Errorf("list = %q, %v", out, err)
+	}
+}
+
 type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, errors.New("broken pipe") }

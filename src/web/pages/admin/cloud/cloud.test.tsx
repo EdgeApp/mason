@@ -67,6 +67,33 @@ describe('Cloud', () => {
       [ACCOUNTS]: [
         doAccount(),
         nomacAccount(),
+        nomacAccount({ id: 'nomac-2', name: 'NoMac raised', mostMacs: 10 }),
+        nomacAccount({
+          id: 'nomac-3',
+          name: 'NoMac unchecked',
+          check: undefined,
+          mostMacs: 7,
+        }),
+        nomacAccount({
+          id: 'nomac-4',
+          name: 'NoMac down',
+          check: { state: 'unavailable', checkedAt: Date.now() },
+          mostMacs: 8,
+        }),
+        nomacAccount({
+          id: 'nomac-5',
+          name: 'NoMac silent',
+          check: {
+            state: 'ok',
+            checkedAt: Date.now(),
+            nomac: {
+              credit: 5,
+              spendableSeconds: 3600,
+              concurrency: 0,
+              spendingBlocked: false,
+            },
+          },
+        }),
         doAccount({ id: 'do-new', name: 'Fresh', check: undefined }),
         failing('do-staging', 'refused', 'Unable to authenticate you.'),
         failing('do-slow', 'timeout', 'No answer in 10 s'),
@@ -105,6 +132,30 @@ describe('Cloud', () => {
       'Spending',
       'Paused for the account',
     ])
+    // The master reads the limit between checks too.
+    const raised = card('NoMac raised')
+    assert.deepEqual(
+      [...raised.querySelectorAll('dt, dd')].map(text).slice(2, 4),
+      ['Macs at a time', '10'],
+    )
+    for (const [name, limit, says] of [
+      ['NoMac unchecked', '7', 'Not checked yet.'],
+      ['NoMac down', '8', 'Unavailable'],
+    ] as const) {
+      const unread = card(name)
+      assert.deepEqual([...unread.querySelectorAll('dt, dd')].map(text), [
+        'Macs at a time',
+        limit,
+      ])
+      within(unread).getByText(says, {
+        selector: 'p, .m-banner__title',
+      })
+    }
+    // A check whose answer had no number says none.
+    assert.deepEqual(
+      [...card('NoMac silent').querySelectorAll('dt')].map(text),
+      ['Credit'],
+    )
     // NoMac accounts carry no keying notice.
     assert.equal(within(nomac).queryByText(/administrator/), null)
     const fresh = card('Fresh')

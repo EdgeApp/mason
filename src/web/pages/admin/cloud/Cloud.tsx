@@ -93,14 +93,39 @@ export const checkWords = (check: CloudAccountCheck | undefined): string =>
 export const credit = (dollars: number, seconds: number): string =>
   `$${dollars.toFixed(2)} (${(seconds / 3600).toFixed(1)} hours)`
 
+/** The most Macs an account runs at once: as the master last read it, else as the check did; 0 when NoMac has not said. */
+const mostOf = (
+  check: CloudAccountView['check'],
+  mostMacs: number | undefined,
+): number => mostMacs ?? check?.nomac?.concurrency ?? 0
+
 /** What the last check found: the provider's facts, or why it failed. */
 function CheckState({
   check,
+  mostMacs,
 }: {
   check: CloudAccountCheck | undefined
+  /** A NoMac account's most Macs at once, which the master reads between checks too. */
+  mostMacs: number | undefined
 }): JSX.Element {
+  const limit = (most: number): JSX.Element => (
+    <>
+      <dt>Macs at a time</dt>
+      <dd className="m-num">
+        <Shifting value={most} />
+      </dd>
+    </>
+  )
+  const most = mostOf(check, mostMacs)
+  // Known without a check, and beside one that failed.
+  const known = mostMacs != null && <dl className="m-kv">{limit(mostMacs)}</dl>
   if (check == null)
-    return <p className="m-t-callout m-cloud__line">Not checked yet.</p>
+    return (
+      <>
+        {known}
+        <p className="m-t-callout m-cloud__line">Not checked yet.</p>
+      </>
+    )
   const when = (
     <span className="m-t-subhead m-tertiary">
       Checked{' '}
@@ -115,6 +140,7 @@ function CheckState({
         <Banner tone="danger" title={FAILURES[check.state].words}>
           {check.message ?? ''}
         </Banner>
+        {known}
         {when}
       </>
     )
@@ -161,10 +187,7 @@ function CheckState({
               value={credit(check.nomac.credit, check.nomac.spendableSeconds)}
             />
           </dd>
-          <dt>Macs at a time</dt>
-          <dd className="m-num">
-            <Shifting value={check.nomac.concurrency} />
-          </dd>
+          {most >= 1 && limit(most)}
           {check.nomac.spendingBlocked && (
             <>
               <dt>Spending</dt>
@@ -188,7 +211,11 @@ const unmetered = (devices: Record<string, number>): string =>
  * Which facts an account's card shows, and those that are words: a change of
  * these cross-fades the facts, where a changed figure fades in its place.
  */
-const factsShown = ({ adminKeyed, check }: CloudAccountView): string =>
+const factsShown = ({
+  adminKeyed,
+  check,
+  mostMacs,
+}: CloudAccountView): string =>
   JSON.stringify([
     adminKeyed,
     check?.state,
@@ -199,6 +226,7 @@ const factsShown = ({ adminKeyed, check }: CloudAccountView): string =>
     check?.aws?.project,
     check?.aws == null ? undefined : unmetered(check.aws.unmeteredDevices),
     check?.nomac?.spendingBlocked,
+    mostOf(check, mostMacs) >= 1,
   ])
 
 /**
@@ -336,7 +364,7 @@ const AccountCard = memo(function AccountCard({
                 </dd>
               </dl>
             )}
-            <CheckState check={account.check} />
+            <CheckState check={account.check} mostMacs={account.mostMacs} />
           </div>
         </Resize>
         <Reveal open={failed != null}>

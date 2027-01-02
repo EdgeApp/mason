@@ -1763,7 +1763,7 @@ describe('Cloud pools', () => {
     )
   })
 
-  it('adds a NoMac pool: up to two Macs for up to eight hours, no region, size or image', async () => {
+  it('adds a NoMac pool: as many Macs as its account runs at once, for up to eight hours, no region, size or image', async () => {
     const add = held()
     openCloud({ [`POST ${PATHS.pools}`]: add.reply })
     fireEvent.click(
@@ -1775,7 +1775,7 @@ describe('Cloud pools', () => {
       name: 'Add a pool on NoMac',
     })
     within(sheet).getByText(
-      'NoMac runs an Apple silicon Mac with Xcode for up to eight hours, and two at once when the account has bought credit and NoMac has a Mac to spare.',
+      'NoMac runs an Apple silicon Mac with Xcode for up to eight hours.',
     )
     assert.equal(within(sheet).queryByLabelText('Region'), null)
     assert.equal(within(sheet).queryByLabelText('Size'), null)
@@ -1795,10 +1795,12 @@ describe('Cloud pools', () => {
     const max = within(sheet).getByLabelText('Max machines') as HTMLInputElement
     assert.equal(max.value, '1')
     const more = within(sheet).getByRole('button', { name: 'More machines' })
-    fireEvent.click(more)
-    assert.equal(max.value, '2')
-    // Two at most: NoMac runs the second beside the first, and no third.
+    for (let i = 0; i < 9; i++) fireEvent.click(more)
+    assert.equal(max.value, '10')
     assert.equal((more as HTMLButtonElement).disabled, true)
+    within(sheet).getByText(
+      '1–10. NoMac runs up to 10 Macs at once for this account, and its pools share them.',
+    )
     const hours = within(sheet).getByLabelText(
       'Retire builder VM after hours up',
     ) as HTMLInputElement
@@ -1814,7 +1816,7 @@ describe('Cloud pools', () => {
       name: 'macos-cloud',
       type: 'cloud',
       labels: ['builder'],
-      maxNodes: 2,
+      maxNodes: 10,
       slots: 1,
       ttlMinutes: 60,
       maxHoursPerNode: 6,
@@ -1823,6 +1825,112 @@ describe('Cloud pools', () => {
     await within(sheet).findByText('A pool named macos-cloud already exists')
     fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
     await discard()
+  })
+
+  it('edits a NoMac pool: one set to two stays at two until it is raised, and one above a limit that fell keeps its own', async () => {
+    const edit = async (
+      maxNodes: number,
+      mostMacs: number | undefined,
+    ): Promise<{
+      sheet: HTMLElement
+      max: HTMLInputElement
+      more: HTMLButtonElement
+      saved: () => Promise<unknown>
+    }> => {
+      cleanup()
+      window.sessionStorage.clear()
+      const put = held()
+      openCloud({
+        [PATHS.accounts]: [nomacAccount({ mostMacs })],
+        [PATHS.pools]: [macPool({ maxNodes })],
+        [`PUT ${PATHS.pools}/macos-cloud`]: put.reply,
+      })
+      fireEvent.click(
+        await within(await poolsCard()).findByRole('button', {
+          name: 'Edit macos-cloud',
+        }),
+      )
+      const sheet = await screen.findByRole('dialog', {
+        name: 'Edit macos-cloud',
+      })
+      const max = within(sheet).getByLabelText<HTMLInputElement>('Max machines')
+      assert.equal(max.value, String(maxNodes))
+      return {
+        sheet,
+        max,
+        more: within(sheet).getByRole('button', { name: 'More machines' }),
+        saved: async (): Promise<unknown> => {
+          fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+          await until(() => put.body() != null, 'the saved pool')
+          return (put.body() as { maxNodes: number }).maxNodes
+        },
+      }
+    }
+
+    const two = await edit(2, 10)
+    fireEvent.click(two.more)
+    assert.equal(two.max.value, '3')
+    assert.equal(await two.saved(), 3)
+
+    const above = await edit(6, 4)
+    within(above.sheet).getByText(
+      'NoMac now runs up to 4 Macs at once for this account, and its pools share them. This pool keeps its 6 until you lower it.',
+    )
+    assert.equal(above.more.disabled, true)
+    fireEvent.click(
+      within(above.sheet).getByRole('button', { name: 'More stages' }),
+    )
+    assert.equal(await above.saved(), 6)
+
+    within((await edit(2, 1)).sheet).getByText(
+      'NoMac now runs 1 Mac at a time for this account, and its pools share it. This pool keeps its 2 until you lower it.',
+    )
+    within((await edit(1, 1)).sheet).getByText(
+      'NoMac runs 1 Mac at a time for this account, and its pools share it.',
+    )
+    const unknown = await edit(6, undefined)
+    within(unknown.sheet).getByText(
+      'NoMac has not said how many Macs this account may run at once. Mason starts no more than NoMac allows.',
+    )
+    fireEvent.click(unknown.more)
+    assert.equal(unknown.max.value, '7')
+  })
+
+  it('swaps the help and the maximum of an open NoMac sheet when a check reads another limit', async () => {
+    const check = held()
+    const app = openCloud({
+      [PATHS.accounts]: [nomacAccount({ mostMacs: 1 })],
+      [`POST ${PATHS.accounts}/nomac/check`]: check.reply,
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Check NoMac' }))
+    await until(
+      () => app.node.requests.some((request) => request.endsWith('/check')),
+      'the check',
+    )
+    fireEvent.click(
+      await within(await poolsCard()).findByRole('button', {
+        name: 'Add a pool on NoMac',
+      }),
+    )
+    const sheet = await screen.findByRole('dialog', {
+      name: 'Add a pool on NoMac',
+    })
+    const more = within(sheet).getByRole<HTMLButtonElement>('button', {
+      name: 'More machines',
+    })
+    assert.equal(more.disabled, true)
+    const old = within(sheet)
+      .getByText(/^NoMac runs 1 Mac/)
+      .closest('.m-swap')!
+    const box = old.parentElement!
+    assert(box.matches('.m-resize'))
+    check.answer(200, nomacAccount({ mostMacs: 10 }))
+    const shown = (await within(sheet).findByText(/^1–10\. /)).closest(
+      '.m-swap',
+    )!
+    assert.notEqual(shown, old, 'keyed by its text')
+    assert.equal(shown.parentElement, box, 'in the Resize that was there')
+    assert.equal(more.disabled, false)
   })
 
   it('M9 grows the catalog’s failure in above the Machine section, outside its grid, and the text fields become selects inside a Resize when it lands, one in use once it is left', async () => {
