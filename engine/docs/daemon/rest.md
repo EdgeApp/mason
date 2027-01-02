@@ -1329,11 +1329,19 @@ restarts and stops nothing:
   An app's processes are those under its uid, whatever `android:process`
   names them, and its isolated ones. When packages share a uid
   (`sharedUid: true`), only those named after the package count.
+- iOS and tvOS 17 or later (`footprint`) are read from the device's own
+  process table, which Xcode's Activity Monitor shows too, over the
+  CoreDevice tunnel: about 1.5 s. An app's processes are its own and those
+  that work for it, such as its WebContent processes. `foreground` is true
+  for those that run at the priority of what is on screen, so for
+  `{"appId": "com.apple.mobilesafari", "process":
+  "com.apple.WebKit.WebContent"}` the first process is the one that holds
+  the page in front. It needs Developer Mode and the developer disk image.
 - A simulator (`footprint`) is read from the Mac's own process table. It does
   not tell which app a process belongs to, so `appId` with `process` is
   `UNSUPPORTED` there.
-- The browser, the computer device, cloud devices and Android 7 and older
-  answer `UNSUPPORTED`.
+- The browser, the computer device, cloud devices, Android 7 and older
+  and iOS and tvOS 16 and older answer `UNSUPPORTED`.
 
 **Samplers.** `startSampler` (`{"kind": "cpu"|"memory"|"frames", "appId",
 "intervalMs"}`) answers `{kind, appId, intervalMs}` and samples in the

@@ -24,9 +24,4 @@ func (d *Driver) SampleProbe(kind, appID string) (core.SampleFunc, error) {
 }
 
 // MemorySource reads processes' footprint (procmem.MemorySourcer).
-func (d *Driver) MemorySource() (procmem.Source, error) {
-	if d.isSimulator() {
-		return procmem.NewSimulator(d.udid), nil
-	}
-	return nil, &core.UnsupportedError{Msg: "reading memory is not available on a physical iOS or tvOS device"}
-}
+func (d *Driver) MemorySource() (procmem.Source, error) { return procmem.ForApple(d.info, d.udid) }
