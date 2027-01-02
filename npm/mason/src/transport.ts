@@ -260,7 +260,8 @@ export function isRetryableResponse(status: number, body: string): boolean {
   return status !== 503
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+/** Waits `ms`, or rejects with INTERRUPTED as `signal` aborts. */
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted)
       return reject(MasonError.of('INTERRUPTED', 'request aborted'))

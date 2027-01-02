@@ -219,6 +219,17 @@ a listed name or UDID) is `POST /v1/devices`, and `deleteDevice()` is
 `DELETE /v1/devices/{id}?delete=true`. `e2e/deviceManagement.e2e.ts` runs
 the whole lifecycle on a real simulator and emulator.
 
+`device.restart({allowPasscode, wait, signal})` restarts a leased phone on a
+Mason node and resolves, with how it went, once the phone is ready again; the
+lease stays, and the next command attaches again. `md.restartDevice(id, …)` is
+the same by id, also for a phone that nobody has with `testDevices.manage`. Both
+reject with `COMMAND_FAILED` when the phone is not ready afterwards: the message
+says why and what a person must do, and `err.details.restart` has the rest.
+`wait: false` resolves as the restart begins, and aborting `signal` ends the
+wait, not the restart. They send
+[`POST /v1/devices/{id}/restart`](rest.md#post-v1devicesidrestart) once, then
+ask `GET` of the same path every 2 s.
+
 `md.devices(query)` filters the listing as `GET /v1/devices` does and every
 entry carries `location` (`local`, `mesh` or `cloud`) relative to this
 computer: `md.devices({location: ['local']})`, `md.devices({platform:

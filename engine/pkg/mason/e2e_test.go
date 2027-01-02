@@ -271,9 +271,9 @@ func TestE2E_LifecycleHandoff(t *testing.T) {
 
 // signingProxy is masond's front door in miniature: HTTPS, the API key
 // checked, /api/v2/test-devices/... sent to the engine's front socket as
-// /v1/... with a principal signed by key for node, and the stream passed
-// through.
-func signingProxy(t *testing.T, frontSocket string, key []byte, node, apiKey string) (url, pin string) {
+// /v1/... with a principal signed by key for node, which may read and lease
+// test devices and do what perms adds, and the stream passed through.
+func signingProxy(t *testing.T, frontSocket string, key []byte, node, apiKey string, perms ...string) (url, pin string) {
 	t.Helper()
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
@@ -289,7 +289,7 @@ func signingProxy(t *testing.T, frontSocket string, key []byte, node, apiKey str
 			r.Out.Header.Del("Authorization")
 			now := time.Now()
 			r.Out.Header.Set("X-Mason-Principal", masonengine.SignPrincipal(key, daemon.Principal{
-				Sub: "key:7", Role: "developer", Perms: []string{daemon.PermTestDevicesRead, daemon.PermTestDevicesLease},
+				Sub: "key:7", Role: "developer", Perms: append([]string{daemon.PermTestDevicesRead, daemon.PermTestDevicesLease}, perms...),
 				Node: node, IssuedAt: now.Unix(), Expires: now.Add(time.Minute).Unix()}))
 		},
 	}
@@ -331,25 +331,31 @@ func proxyLeases(t *testing.T, url, apiKey string) []daemon.Lease {
 	return out.Leases
 }
 
-// The built mason, with --target from config.json, against the built
-// mason-engine serve behind a signing TLS proxy: list, lease, a one-shot,
-// a flow and the release.
-func TestE2E_MasonTarget(t *testing.T) {
-	e := newBinE2E(t)
+// buildEngine builds cmd/mason-engine, with -cover as newBinE2E does.
+func (e *binE2E) buildEngine() string {
+	e.t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
-		t.Fatal(err)
+		e.t.Fatal(err)
 	}
-	engineBin := filepath.Join(e.dir, "bin", "mason-engine")
-	args := []string{"build", "-o", engineBin, "./cmd/mason-engine"}
+	bin := filepath.Join(e.dir, "bin", "mason-engine")
+	args := []string{"build", "-o", bin, "./cmd/mason-engine"}
 	if e.coverDir != "" {
 		args = append([]string{"build", "-cover"}, args[1:]...)
 	}
 	build := exec.Command("go", args...)
 	build.Dir = root
 	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build mason-engine: %v\n%s", err, out)
+		e.t.Fatalf("build mason-engine: %v\n%s", err, out)
 	}
+	return bin
+}
+
+// serveTarget runs engineBin serve as node behind a signing TLS proxy, and
+// makes that the target "t" of e's config.json. It returns the proxy's url.
+func (e *binE2E) serveTarget(engineBin, node string, env, args []string, perms ...string) string {
+	t := e.t
+	t.Helper()
 	// Socket paths stay short: macOS caps them at 104 bytes.
 	sockets, err := os.MkdirTemp("/tmp", "mt")
 	if err != nil {
@@ -362,16 +368,9 @@ func TestE2E_MasonTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	front := filepath.Join(sockets, "engine", "front.sock")
-	// The name masond gives a node on a mixed-case host: the engine
-	// qualifies its ids with it, and the router reads every suffix sent
-	// back lowercase.
-	node := daemon.HubNameOf("Lab-MacBook-Pro.local")
-	if node != "lab-macbook-pro" {
-		t.Fatalf("node name %q", node)
-	}
-	serve := exec.Command(engineBin, "serve", "--home", filepath.Join(e.dir, "engine-home"), "--admin-socket", filepath.Join(sockets, "engine", "admin.sock"),
-		"--front-socket", front, "--principal-key-file", keyFile, "--name", node, "--share-local")
-	serve.Env = append(slices.Clone(e.env), "MASON_ENGINE_DISCOVERY=mock", "MAESTRO_D_MOCK_DEVICES=mock-1,mock-2")
+	serve := exec.Command(engineBin, append([]string{"serve", "--home", filepath.Join(e.dir, "engine-home"), "--admin-socket", filepath.Join(sockets, "engine", "admin.sock"),
+		"--front-socket", front, "--principal-key-file", keyFile, "--name", node}, args...)...)
+	serve.Env = append(slices.Clone(e.env), env...)
 	stdout, err := serve.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -397,7 +396,7 @@ func TestE2E_MasonTarget(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("the engine never said READY")
 	}
-	url, pin := signingProxy(t, front, key, node, "e2e-key")
+	url, pin := signingProxy(t, front, key, node, "e2e-key", perms...)
 	home := filepath.Join(e.dir, "home")
 	if err := os.MkdirAll(filepath.Join(home, ".mason"), 0o700); err != nil {
 		t.Fatal(err)
@@ -406,7 +405,26 @@ func TestE2E_MasonTarget(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, ".mason", "config.json"), []byte(doc), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return url
+}
 
+// The built mason, with --target from config.json, against the built
+// mason-engine serve behind a signing TLS proxy: list, lease, a one-shot,
+// a flow and the release.
+func TestE2E_MasonTarget(t *testing.T) {
+	e := newBinE2E(t)
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The name masond gives a node on a mixed-case host: the engine
+	// qualifies its ids with it, and the router reads every suffix sent
+	// back lowercase.
+	node := daemon.HubNameOf("Lab-MacBook-Pro.local")
+	if node != "lab-macbook-pro" {
+		t.Fatalf("node name %q", node)
+	}
+	url := e.serveTarget(e.buildEngine(), node, []string{"MASON_ENGINE_DISCOVERY=mock", "MAESTRO_D_MOCK_DEVICES=mock-1,mock-2"}, []string{"--share-local"})
 	if r := e.ok("devices", "--target", "t"); !strings.Contains(r.stdout, "mock-1") || !strings.Contains(r.stdout, "mock-2") {
 		t.Errorf("devices: %s", r.stdout)
 	}
