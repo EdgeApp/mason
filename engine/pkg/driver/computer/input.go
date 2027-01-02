@@ -6,6 +6,7 @@ import (
 	"image"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
@@ -265,11 +266,12 @@ func (d *Driver) tapKey(keysym uint32) error {
 }
 
 func (d *Driver) typeText(text string) error {
-	for _, r := range text {
+	for i, r := range []rune(text) {
 		if r > 0xffff {
 			// Measured on macOS 26: Screen Sharing drops a keysym beyond
-			// the Basic Multilingual Plane without a trace.
-			return fmt.Errorf("Screen Sharing cannot type %q (U+%04X): only characters up to U+FFFF reach the Mac; nothing was typed", r, r)
+			// the Basic Multilingual Plane without a trace. The character is
+			// part of the typed text, so the error says only where it is.
+			return fmt.Errorf("Screen Sharing cannot type a character beyond U+FFFF (character %d of %d); nothing was typed", i+1, utf8.RuneCountInString(text))
 		}
 	}
 	// A Windows line break is one Return, not two.

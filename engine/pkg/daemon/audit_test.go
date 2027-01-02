@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -107,12 +108,17 @@ func auditDeps(cleanups *int32) Deps {
 }
 
 // notFoundDriver fails every tapOn as a real driver does when the element
-// is missing: its message quotes the selector, expanded.
+// is missing: its message quotes the selector, expanded. It fails every step
+// that types, quoting the text.
 type notFoundDriver struct{ *mock.Driver }
 
 func (d notFoundDriver) Execute(step flow.Step) *core.CommandResult {
 	if tap, ok := step.(*flow.TapOnStep); ok {
 		msg := "Element not found: " + tap.Selector.Describe()
+		return &core.CommandResult{Success: false, Error: errors.New(msg), Message: msg}
+	}
+	if texts := flow.TypedTexts(step); len(texts) > 0 {
+		msg := "could not type: " + texts[0]
 		return &core.CommandResult{Success: false, Error: errors.New(msg), Message: msg}
 	}
 	return d.Driver.Execute(step)
@@ -283,7 +289,7 @@ func TestAudit_InputTextShapeAndFailure(t *testing.T) {
 			t.Fatalf("inputText %v: %d %s", body, a.status, a.body)
 		}
 		recs := env.sink.all()
-		if len(recs) != 1 || argsJSON(t, recs[0]) != `{"text":"hello"}` {
+		if len(recs) != 1 || argsJSON(t, recs[0]) != `{"text":{"redacted":5}}` {
 			t.Errorf("inputText %v: %+v", body, recs)
 		}
 	}
@@ -323,7 +329,7 @@ func TestAudit_StepsShareTheFlowID(t *testing.T) {
 	if len(recs) != 3 || flowID == "" || len(flowID) != 16 {
 		t.Fatalf("flow id %q, records %+v", flowID, recs)
 	}
-	want := []string{`{"text":"A"}`, `{"text":"hunter2"}`, `{}`}
+	want := []string{`{"text":"A"}`, `{"text":{"redacted":7}}`, `{}`}
 	for i, r := range recs {
 		if r.Kind != audit.KindStep || r.FlowID != flowID || argsJSON(t, r) != want[i] || r.Principal != "key:7" {
 			t.Errorf("step %d: %+v %s", i, r, argsJSON(t, r))
@@ -395,7 +401,7 @@ func TestAudit_FlowRecordAndSteps(t *testing.T) {
 			t.Errorf("%s is in a record", secret)
 		}
 	}
-	if !bytes.Contains(all, []byte(`{"text":"${API_TOKEN}"}`)) || !bytes.Contains(all, []byte(`"DB_PASSWORD":{"redacted":11}`)) {
+	if !bytes.Contains(all, []byte(`{"text":{"redacted":12}}`)) || !bytes.Contains(all, []byte(`"DB_PASSWORD":{"redacted":11}`)) {
 		t.Errorf("records: %s", all)
 	}
 	// A test case is a flow of its own, with its own flow id.
@@ -405,7 +411,7 @@ func TestAudit_FlowRecordAndSteps(t *testing.T) {
 		t.Fatalf("test case: %d %s", a.status, a.body)
 	}
 	recs = env.sink.all()
-	if len(recs) != 2 || recs[0].Kind != audit.KindStep || argsJSON(t, recs[0]) != `{"text":"case-typed"}` ||
+	if len(recs) != 2 || recs[0].Kind != audit.KindStep || argsJSON(t, recs[0]) != `{"text":{"redacted":10}}` ||
 		recs[1].Kind != audit.KindFlow || recs[1].FlowID == flowID || recs[1].FlowID != a.header.Get(HeaderFlowID) {
 		t.Errorf("test case records: %+v", recs)
 	}
@@ -422,11 +428,11 @@ func TestAudit_FlowRecordAndSteps(t *testing.T) {
 	}
 }
 
-// Step events show typed text as upstream's placeholder (flow.TypedTexts,
-// InputTextStep.Describe), as reports, logs and answers do; Mason's records
-// keep it in args. The three texts differ in length, so each placeholder
-// names one of them.
-func TestAudit_TypedTextInRecordsNotEvents(t *testing.T) {
+// Neither step events nor records hold typed text: events show upstream's
+// placeholder (flow.TypedTexts, InputTextStep.Describe), as reports, logs and
+// answers do, and records its length in args. The three texts differ in
+// length, so each placeholder and length names one of them.
+func TestAudit_TypedTextInNeitherRecordsNorEvents(t *testing.T) {
 	env := newAuditEnv(t, &captureSink{})
 	env.attach("mock-1")
 	ch, _, cancel := env.s.events.Subscribe("mock-1", 0)
@@ -461,8 +467,8 @@ func TestAudit_TypedTextInRecordsNotEvents(t *testing.T) {
 	}
 	all, _ := json.Marshal(env.sink.all())
 	for _, w := range []string{"typed-one", "typed-two-2", "typed-three-33"} {
-		if !bytes.Contains(all, []byte(w)) {
-			t.Errorf("%s is not in the records", w)
+		if bytes.Contains(all, []byte(w)) || !bytes.Contains(all, []byte(fmt.Sprintf(`{"text":{"redacted":%d}}`, len(w)))) {
+			t.Errorf("the records do not hold %s as its length: %s", w, all)
 		}
 	}
 }
@@ -936,5 +942,164 @@ func TestAudit_SecretValuesLeaveErrorText(t *testing.T) {
 	// runFlow's tapOn and runFlow itself, the flow, the step list's tapOn, the one-shot.
 	if n != 5 {
 		t.Errorf("%d failed records name %s, want 5: %s", n, audit.RedactedValue, all)
+	}
+}
+
+// typedEnv is an audit env with mock-1 and echo-1 (a notFoundDriver) attached,
+// and a directory of flow files.
+func typedEnv(t *testing.T, files map[string]string) (*auditEnv, string) {
+	t.Helper()
+	env := newAuditEnv(t, &captureSink{})
+	env.attach("mock-1")
+	env.attach("echo-1")
+	dir := t.TempDir()
+	for name, text := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return env, dir
+}
+
+// run sends a request as a local caller, which may name a directory, and
+// gives the records it made.
+func (e *auditEnv) run(wantOK bool, device, path string, body any) []audit.Record {
+	e.t.Helper()
+	e.sink.reset()
+	a := do(e.t, e.unix, "POST", "/v1/devices/"+device+path, body, nil)
+	if (a.status == http.StatusOK) != wantOK {
+		e.t.Fatalf("%s: %d %s", path, a.status, a.body)
+	}
+	return e.sink.all()
+}
+
+// recordedEnv lists each record's env, and its test options' env, as
+// kind:name=<env as JSON>.
+func recordedEnv(t *testing.T, recs []audit.Record) []string {
+	t.Helper()
+	var out []string
+	for _, r := range recs {
+		for _, from := range []any{r.ArgsRedacted, r.ArgsRedacted["test"]} {
+			m, _ := from.(map[string]any)
+			if env, ok := m["env"]; ok {
+				data, _ := json.Marshal(env)
+				out = append(out, string(r.Kind)+":"+r.Name+"="+string(data))
+			}
+		}
+	}
+	return out
+}
+
+// A variable a call types is its length in every record of the call made once
+// Mason knows that it is typed, and any other variable is kept.
+func TestAudit_TypedVariables(t *testing.T) {
+	env, dir := typedEnv(t, map[string]string{
+		"types.yaml":  "appId: a\n---\n- inputText: ${USER_EMAIL}\n",
+		"header.yaml": "appId: a\nenv:\n  USERNAME: ${ACCOUNT}\n---\n- inputText: ${USERNAME}\n",
+	})
+	const email = "ada@host.example"
+	const header = `{"ACCOUNT":{"redacted":12},"API_HOST":"h.example","USERNAME":{"redacted":10}}`
+	for _, c := range []struct {
+		name, path string
+		body       map[string]any
+		want       []string
+	}{
+		{"a flow's env", "/flows", map[string]any{"yaml": "env:\n  USER_EMAIL: " + email + "\n  API_HOST: h.example\n---\n- inputText: ${USER_EMAIL}\n- tapOn: ${API_HOST}\n"},
+			[]string{`flow:inline.yaml={"API_HOST":"h.example","USER_EMAIL":{"redacted":16}}`}},
+		{"a flow's --env", "/flows", map[string]any{"yaml": "- inputText: $USER_EMAIL\n", "env": map[string]string{"USER_EMAIL": email}},
+			[]string{`flow:inline.yaml={"USER_EMAIL":{"redacted":16}}`}},
+		{"a hook", "/flows", map[string]any{"yaml": "onFlowComplete:\n  - inputText: ${USER_EMAIL}\nenv: {USER_EMAIL: " + email + "}\n---\n- back\n"},
+			[]string{`flow:inline.yaml={"USER_EMAIL":{"redacted":16}}`}},
+		{"a test case's env", "/flows", map[string]any{"yaml": "- inputText: ${USER_EMAIL}\n", "test": map[string]any{"env": map[string]string{"USER_EMAIL": email, "API_HOST": "h.example"}}},
+			[]string{`flow:inline.yaml={"API_HOST":"h.example","USER_EMAIL":{"redacted":16}}`}},
+		{"defineVariables", "/steps", map[string]any{"yaml": "- defineVariables: {USER_EMAIL: " + email + ", API_HOST: h.example}\n- inputText: ${USER_EMAIL}\n"},
+			[]string{`step:defineVariables={"API_HOST":"h.example","USER_EMAIL":{"redacted":16}}`}},
+		{"a sub-flow file that alone types it", "/flows", map[string]any{"cwd": dir, "yaml": "env: {USER_EMAIL: " + email + "}\n---\n- runFlow: {file: types.yaml, env: {USER_EMAIL: " + email + "}}\n"},
+			[]string{`step:runFlow={"USER_EMAIL":{"redacted":16}}`, `flow:inline.yaml={"USER_EMAIL":{"redacted":16}}`}},
+		{"through a sub-flow file's header", "/flows", map[string]any{"cwd": dir, "yaml": "env: {ACCOUNT: ada-lovelace}\n---\n- runFlow: {file: header.yaml, env: {ACCOUNT: ada-lovelace, USERNAME: overridden, API_HOST: h.example}}\n"},
+			[]string{"step:runFlow=" + header, `flow:inline.yaml={"ACCOUNT":{"redacted":12}}`}},
+		{"through an else file's header", "/flows", map[string]any{"cwd": dir, "yaml": "env: {ACCOUNT: ada-lovelace}\n---\n- runFlow: {when: {platform: nothing}, file: types.yaml, else: header.yaml, env: {ACCOUNT: ada-lovelace, USERNAME: overridden, API_HOST: h.example}}\n"},
+			[]string{"step:runFlow=" + header, `flow:inline.yaml={"ACCOUNT":{"redacted":12}}`}},
+		{"through a retried file's header", "/flows", map[string]any{"cwd": dir, "yaml": "env: {ACCOUNT: ada-lovelace}\n---\n- retry: {file: header.yaml, env: {ACCOUNT: ada-lovelace, USERNAME: overridden, API_HOST: h.example}}\n"},
+			[]string{"step:retry=" + header, `flow:inline.yaml={"ACCOUNT":{"redacted":12}}`}},
+		{"a one-shot runFlow", "/commands/runFlow", map[string]any{"file": filepath.Join(dir, "types.yaml"), "env": map[string]string{"USER_EMAIL": email, "API_HOST": "h.example"}},
+			[]string{`command:runFlow={"API_HOST":"h.example","USER_EMAIL":{"redacted":16}}`}},
+		{"a typed key", "/flows", map[string]any{"yaml": "env: {K: q, NAMED: enter}\n---\n- pressKey: ${K}\n- pressKey: ${NAMED}\n"},
+			[]string{`flow:inline.yaml={"K":{"redacted":1},"NAMED":"enter"}`}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			recs := env.run(true, "mock-1", c.path, c.body)
+			if got := recordedEnv(t, recs); strings.Join(got, "\n") != strings.Join(c.want, "\n") {
+				t.Errorf("recorded\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(c.want, "\n"))
+			}
+			all, _ := json.Marshal(recs)
+			for _, typed := range []string{email, "ada-lovelace", "overridden"} {
+				if bytes.Contains(all, []byte(typed)) {
+					t.Errorf("%s is in a record: %s", typed, all)
+				}
+			}
+		})
+	}
+	// A separate vars call knows nothing of what later calls type.
+	env.sink.reset()
+	if a := do(t, env.unix, "PUT", "/v1/devices/mock-1/vars", map[string]any{"USER_EMAIL": email, "API_TOKEN": "tok-1"}, nil); a.status != http.StatusOK {
+		t.Fatalf("vars: %d %s", a.status, a.body)
+	}
+	if got := argsJSON(t, env.sink.all()[0]); got != `{"vars":{"API_TOKEN":{"redacted":5},"USER_EMAIL":"`+email+`"}}` {
+		t.Errorf("vars recorded %s", got)
+	}
+}
+
+// A failed step's error holds no text the call typed, however short, in its
+// own record nor in those of the steps and flow that pass it on.
+func TestAudit_TypedTextLeavesErrorText(t *testing.T) {
+	env, _ := typedEnv(t, nil)
+	for _, c := range []struct{ name, yaml, want string }{
+		{"a short text", "env: {QTY: \"1\"}\n---\n- inputText: ${QTY}\n", "could not type: <redacted, 1 chars>"},
+		{"a key, through a runFlow", "env: {K: Q}\n---\n- runFlow:\n    commands:\n      - pressKey: ${K}\n", "could not type: <redacted, 1 chars>"},
+		{"a typed variable a later step quotes", "env: {QTY: \"12\", NICK: lovelace}\n---\n- inputText: {text: \"${NICK} ${QTY}\", optional: true}\n- tapOn: ${NICK} 12 a12\n",
+			"<redacted, 8 chars> <redacted, 2 chars> a12"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			recs := env.run(false, "echo-1", "/flows", map[string]any{"yaml": c.yaml})
+			failed := 0
+			for i, r := range recs {
+				if r.Error == "" {
+					continue
+				}
+				failed++
+				if i > 0 && r.Kind == audit.KindFlow && !strings.Contains(r.Error, c.want) {
+					t.Errorf("%s %s: error %q, want %q in it", r.Kind, r.Name, r.Error, c.want)
+				}
+			}
+			if failed < 2 || !strings.Contains(recs[len(recs)-2].Error, c.want) {
+				t.Errorf("records: %+v", recs)
+			}
+		})
+	}
+}
+
+// What is refused before a step runs quotes no typed text: a denied step's
+// reason names a permission, and a refused eval or vars names its field.
+func TestAudit_RefusalsHoldNoTypedText(t *testing.T) {
+	env := newAuditEnv(t, &captureSink{})
+	env.attach("mock-1")
+	const typed = "refused-typed-text"
+	env.fdo("POST", "/v1/devices/mock-1/steps", map[string]any{"yaml": "- inputText: " + typed + "\n- runShell: echo x\n"})
+	env.fdo("POST", "/v1/devices/mock-1/flows", map[string]any{"yaml": "- runFlow:\n    env: {NICK: " + typed + "}\n    commands:\n      - runShell: echo x\n      - inputText: ${NICK}\n"})
+	env.fdo("POST", "/v1/devices/mock-1/eval", map[string]any{"script": 1, "other": typed})
+	env.fdo("PUT", "/v1/devices/mock-1/vars", map[string]any{"vars": map[string]any{"A": []string{typed}}})
+	recs := env.sink.all()
+	refused := 0
+	for _, r := range recs {
+		if r.Error != "" {
+			refused++
+		}
+		if strings.Contains(r.Error, typed) {
+			t.Errorf("%s %s: error %q", r.Kind, r.Name, r.Error)
+		}
+	}
+	if refused < 6 {
+		t.Errorf("%d records with an error, want the denied step, the three around the denied nested one, eval and vars: %+v", refused, recs)
 	}
 }

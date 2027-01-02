@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -43,13 +45,16 @@ func (r *recSink) all() []StepRecord {
 	return append([]StepRecord(nil), r.recs...)
 }
 
-// labels names each record as name[:text]@depth.
+// labels names each record as name[:text]@depth, a typed text as <length>.
 func (r *recSink) labels() []string {
 	var out []string
 	for _, rec := range r.all() {
 		l := rec.Name
-		if text, ok := rec.Args["text"]; ok {
-			l += fmt.Sprintf(":%v", text)
+		switch text := rec.Args["text"].(type) {
+		case string:
+			l += ":" + text
+		case map[string]any:
+			l += fmt.Sprintf(":<%v>", text["redacted"])
 		}
 		out = append(out, fmt.Sprintf("%s@%d", l, rec.Depth))
 	}
@@ -157,7 +162,7 @@ func TestStepRecord_ExecuteAllThreeSteps(t *testing.T) {
 	if got := argsJSON(t, recs[0].Args); got != `{"text":"Login"}` {
 		t.Errorf("tapOn args %s", got)
 	}
-	if got := argsJSON(t, recs[1].Args); got != `{"text":"hello"}` {
+	if got := argsJSON(t, recs[1].Args); got != `{"text":{"redacted":5}}` {
 		t.Errorf("inputText args %s", got)
 	}
 	if !recs[0].Success || recs[0].Error != "" || !recs[1].Success {
@@ -213,7 +218,7 @@ onFlowStart:
 	want := []string{
 		"tapOn:Hook@1", "tapOn:A@1",
 		"tapOn:B@2", "tapOn:C@3", "runFlow@2", "back@2", "runFlow@1",
-		"inputText:d@1",
+		"inputText:<1>@1",
 	}
 	if got := sink.labels(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("records %v, want %v", got, want)
@@ -270,11 +275,11 @@ onFlowStart:
 	}
 }
 
-// API_TOKEN set in a flow's env is recorded as written, ${API_TOKEN},
-// wherever the step runs and on both passes of a repeat; the driver gets
-// its value.
+// A typed API_TOKEN set in a flow's env is recorded as the length of the text
+// as written, ${API_TOKEN}, wherever the step runs and on both passes of a
+// repeat; the driver gets its value.
 func TestStepRecord_StepAsWritten(t *testing.T) {
-	const written = `{"text":"${API_TOKEN}"}`
+	const written = `{"text":{"redacted":12}}`
 	check := func(t *testing.T, sink *recSink, d *typingDriver, wantInputs int) {
 		t.Helper()
 		recs := sink.all()
@@ -614,10 +619,9 @@ func (d *echoDriver) Execute(step flow.Step) *core.CommandResult {
 	return d.Driver.Execute(step)
 }
 
-// A record keeps the typed text in its args, as Mason's device-command
-// records always have, while its error and the step's answer carry the
-// engine's "<redacted, N chars>" placeholder instead.
-func TestStepRecord_KeepsTypedTextInArgsOnly(t *testing.T) {
+// A record holds the typed text as its length in its args, and its error and
+// the step's answer carry the engine's "<redacted, N chars>" placeholder.
+func TestStepRecord_HoldsNoTypedText(t *testing.T) {
 	const typed = "hunter2pin"
 	d := &echoDriver{Driver: mock.New(mock.Config{Platform: "android"})}
 	s, err := NewSession(context.Background(), d, RunnerConfig{OutputDir: t.TempDir(), Artifacts: ArtifactNever}, SessionConfig{})
@@ -631,8 +635,8 @@ func TestStepRecord_KeepsTypedTextInArgsOnly(t *testing.T) {
 	if len(outs) != 1 || len(recs) != 1 {
 		t.Fatalf("%d outcomes, %d records %v; want 1 and 1", len(outs), len(recs), sink.labels())
 	}
-	if got := argsJSON(t, recs[0].Args); got != `{"text":"hunter2pin"}` {
-		t.Errorf("record args %s, want the typed text", got)
+	if got := argsJSON(t, recs[0].Args); got != `{"text":{"redacted":10}}` {
+		t.Errorf("record args %s, want the typed text's length", got)
 	}
 	if recs[0].Success || !strings.Contains(recs[0].Error, "<redacted, 10 chars>") || strings.Contains(recs[0].Error, typed) {
 		t.Errorf("record error %q, want the placeholder and no typed text", recs[0].Error)
@@ -645,4 +649,37 @@ func TestStepRecord_KeepsTypedTextInArgsOnly(t *testing.T) {
 		t.Errorf("the step answer carries the typed text: %s", answer)
 	}
 	t.Logf("record args %s, error %q; answer %s", argsJSON(t, recs[0].Args), recs[0].Error, answer)
+}
+
+// However often a repeat runs a flow file, the call's Secrets know after the
+// last pass what they knew after the first: the same names, references and
+// values.
+func TestStepRecord_RepeatedFileAddsNothing(t *testing.T) {
+	s, d := recSession(t, "android", SessionConfig{})
+	file := filepath.Join(t.TempDir(), "sub.yaml")
+	body := "env:\n  LOGIN: ${ACCOUNT}\n---\n- defineVariables:\n    NICK: ${LOGIN}\n" +
+		"- inputText: ${NICK}\n- pressKey: ${K}\n" + strings.Repeat("- tapOn: A\n", 7)
+	if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.SetVar("ACCOUNT", "ada-lovelace")
+	s.SetVar("K", "q")
+	sec := &audit.Secrets{}
+	var passes [][3]int
+	ctx := WithStepRecorder(context.Background(), func(rec StepRecord) {
+		if rec.Name == string(flow.StepRunFlow) {
+			names, followed, values := sec.Counts()
+			passes = append(passes, [3]int{names, followed, values})
+		}
+	}, sec)
+	if out := s.Execute(ctx, mustStep(t, `{"repeat": {"times": 1000, "commands": [{"runFlow": "`+file+`"}]}}`)); !out.Success {
+		t.Fatalf("%+v", out.Error)
+	}
+	if len(passes) != 1000 || len(d.typedTexts()) != 1000 || d.typedTexts()[999] != "ada-lovelace" {
+		t.Fatalf("%d passes typed %d texts", len(passes), len(d.typedTexts()))
+	}
+	// NICK, LOGIN, ACCOUNT and K; NICK to LOGIN to ACCOUNT; one text and one key.
+	if want := [3]int{4, 2, 2}; passes[0] != want || passes[999] != want {
+		t.Errorf("names, followed, values: %v after the first pass, %v after the last, want %v", passes[0], passes[999], want)
+	}
 }

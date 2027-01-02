@@ -1,7 +1,8 @@
 package masonengine
 
-// End to end: the built mason-engine binary records, redacts named secrets,
-// keeps typed text, spools, and continues its sequence after a restart.
+// End to end: the built mason-engine binary records, reduces named secrets and
+// typed text to their length, spools, and continues its sequence after a
+// restart.
 
 import (
 	"context"
@@ -62,7 +63,13 @@ func TestE2E_MasonEngineAudit(t *testing.T) {
 	if code, body := e.callLease(e.frontSocket(), "POST", "/v1/devices/mock-1@scratch/commands/inputText", p, id, map[string]any{"text": "e2e-typed-text"}); code != 200 {
 		t.Fatalf("inputText: %d %v", code, body)
 	}
-	yaml := "appId: com.example\nenv:\n  API_HOST: e2e-host.example\n  API_TOKEN: e2e-secret-token\n---\n- inputText: ${API_TOKEN}\n- back\n"
+	for _, key := range []string{"😀", "enter"} {
+		if code, body := e.callLease(e.frontSocket(), "POST", "/v1/devices/mock-1@scratch/commands/pressKey", p, id, map[string]any{"key": key}); code != 200 {
+			t.Fatalf("pressKey %s: %d %v", key, code, body)
+		}
+	}
+	yaml := "appId: com.example\nenv:\n  API_HOST: e2e-host.example\n  API_TOKEN: e2e-secret-token\n  USER_EMAIL: e2e-ada@host.example\n---\n" +
+		"- inputText: ${API_TOKEN}\n- inputText: ${USER_EMAIL}\n- back\n"
 	if code, body := e.callLease(e.frontSocket(), "POST", "/v1/devices/mock-1@scratch/flows", p, id, map[string]any{"yaml": yaml}); code != 200 {
 		t.Fatalf("flow: %d %v", code, body)
 	}
@@ -84,20 +91,33 @@ func TestE2E_MasonEngineAudit(t *testing.T) {
 	for _, r := range page.Records {
 		names = append(names, r["kind"].(string)+":"+r["name"].(string))
 	}
-	want := "lease:lease.acquire,command:inputText,step:inputText,step:back,flow:inline.yaml,lease:lease.release"
+	want := "lease:lease.acquire,command:inputText,command:pressKey,command:pressKey,step:inputText,step:inputText,step:back,flow:inline.yaml,lease:lease.release"
 	if strings.Join(names, ",") != want {
 		t.Errorf("records in order: %v", names)
 	}
-	text := string(raw)
-	if !strings.Contains(text, `"text":"e2e-typed-text"`) || !strings.Contains(text, `"API_HOST":"e2e-host.example"`) ||
-		!strings.Contains(text, `"text":"${API_TOKEN}"`) || strings.Contains(text, "e2e-secret-token") {
-		t.Errorf("records: %s", raw)
+	var args []string
+	for _, r := range page.Records {
+		if r["kind"] != "lease" {
+			data, _ := json.Marshal(r["argsRedacted"])
+			args = append(args, string(data))
+		}
 	}
-	files, _ := os.ReadDir(auditDir)
+	wantArgs := []string{`{"text":{"redacted":14}}`, `{"key":{"redacted":1}}`, `{"key":"enter"}`,
+		`{"text":{"redacted":12}}`, `{"text":{"redacted":13}}`, `{}`,
+		`{"appId":"com.example","env":{"API_HOST":"e2e-host.example","API_TOKEN":{"redacted":16},"USER_EMAIL":{"redacted":20}},"source":"inline"}`}
+	if strings.Join(args, "\n") != strings.Join(wantArgs, "\n") {
+		t.Errorf("args\n%s\nwant\n%s", strings.Join(args, "\n"), strings.Join(wantArgs, "\n"))
+	}
+	files, err := os.ReadDir(auditDir)
+	if err != nil || len(files) == 0 {
+		t.Fatalf("the spool: %v %v", files, err)
+	}
 	for _, f := range files {
 		data, _ := os.ReadFile(filepath.Join(auditDir, f.Name()))
-		if strings.Contains(string(data), "e2e-secret-token") {
-			t.Errorf("%s holds the secret", f.Name())
+		for _, typed := range []string{"e2e-typed-text", "😀", "e2e-secret-token", "e2e-ada@host.example"} {
+			if strings.Contains(string(data), typed) || strings.Contains(string(raw), typed) {
+				t.Errorf("%s or the answer holds %s", f.Name(), typed)
+			}
 		}
 	}
 	if code, body := e.call(e.frontSocket(), "GET", "/v1/audit", p, nil); code != 403 {

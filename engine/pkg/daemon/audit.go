@@ -110,16 +110,19 @@ func compoundStep(step flow.Step) bool {
 
 // stepRecorder is the per-call recorder of a step list's or flow's steps on
 // device: each executed step is one step record under o's flow id, refused
-// with the denial's reason once the caller's policy denied the call. It
-// gives o the call's Secrets, which the executor fills with the call's
-// secret-named variables, so every record made with o (the steps', and
-// the handler's own command or flow record) has their values taken out of
-// its error text.
-func (s *Server) stepRecorder(ctx context.Context, o *audit.Origin, device string) context.Context {
+// with the denial's reason once the caller's policy denied the call. steps
+// are all the call runs, hooks included, as written, and env the maps that
+// become their variables. It gives o the call's Secrets, which learn from
+// them which variables the call types and which the executor fills with the
+// call's secret-named and typed values. So every record made with o (the
+// steps', and the handler's own command or flow record) holds a typed
+// variable as its length and none of these values in its error text.
+func (s *Server) stepRecorder(ctx context.Context, o *audit.Origin, device string, steps []flow.Step, env ...map[string]string) context.Context {
 	if !s.audit.Enabled() {
 		return ctx
 	}
 	o.Secrets = &audit.Secrets{}
+	o.Secrets.AddSteps(steps, env...)
 	so := *o
 	return executor.WithStepRecorder(ctx, func(sr executor.StepRecord) {
 		result, errText, cost := audit.ResultRefused, sr.Error, (*float64)(nil)

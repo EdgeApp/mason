@@ -1,14 +1,15 @@
 package audit
 
-// redact.go: what a record keeps of what the caller sent. Only values whose
-// name marks them as secret are reduced to their length, wherever they are:
-// request fields, settings, and the entries of env maps, --env and vars,
-// which are maps whose keys are names. Every other value is kept, typed
-// text included. Any string over MaxStringChars is cut, and arguments over
+// redact.go: what a record keeps of what the caller sent. Two kinds of value
+// are reduced to their length. Values whose name marks them as secret are,
+// wherever they are: request fields, settings, and the entries of env maps,
+// --env and vars, which are maps whose keys are names. So is the text a step
+// types, and the variables it types through ${NAME} (typed.go). Every other
+// value is kept. Any string over MaxStringChars is cut, and arguments over
 // MaxArgsBytes as JSON are kept only as their size, which bounds a record;
-// that is not redaction. The cut is made once, by the recorder:
-// RedactStep reduces secrets but keeps strings whole, so no text a caller
-// sends is ever taken for a cut already made.
+// that is not redaction. The cut is made once, by the recorder: RedactStep
+// reduces values but keeps strings whole, so no text a caller sends is ever
+// taken for a cut already made, and a typed text's length is its own.
 
 import (
 	"encoding/json"
@@ -16,7 +17,6 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
@@ -58,8 +58,24 @@ func IsSecretName(name string) bool {
 // A secret-named value already reduced to {"redacted": n} is kept, so
 // redacting twice changes nothing. An object over MaxArgsBytes as JSON is
 // {"truncated": <its bytes>}.
-func RedactArgs(v any) map[string]any {
-	norm := normalize(v)
+func RedactArgs(v any) map[string]any { return redactNormal(normalize(v)) }
+
+// recordArgs is v as the argsRedacted of a record of kind, called name: typed
+// text and the variables in typed are reduced, then RedactArgs's rules apply.
+// A flow's name is the caller's, so it names no command.
+func recordArgs(kind Kind, name string, v any, typed *Secrets) map[string]any {
+	norm := normalize(v) // a copy: v is not changed
+	if args, ok := norm.(map[string]any); ok {
+		if kind == KindCommand || kind == KindStep {
+			redactTyped(name, args)
+		}
+		typed.redactVariables(args)
+	}
+	return redactNormal(norm)
+}
+
+// redactNormal is RedactArgs of a value normalize gave.
+func redactNormal(norm any) map[string]any {
 	out := redactMap(norm, true)
 	if data, err := json.Marshal(out); err == nil && len(data) > MaxArgsBytes {
 		return map[string]any{"truncated": len(data)}
@@ -153,7 +169,7 @@ func redactValue(v any, capped bool) any {
 	return v
 }
 
-// redacted is a secret value reduced to its length.
+// redacted is a secret or typed value reduced to its length.
 func redacted(v any) any {
 	if m, ok := v.(map[string]any); ok && len(m) == 1 {
 		switch m["redacted"].(type) {
@@ -219,9 +235,10 @@ var stepType = reflect.TypeOf((*flow.Step)(nil)).Elem()
 
 // RedactStep is a step's argsRedacted: the parsed step's fields under the
 // names a flow file uses (their yaml tags), inline fields flattened, zero
-// values and a compound step's children left out, then RedactArgs's rules
-// but for the cut: strings are kept whole, and the recorder's RedactArgs
-// cuts them once, so the count it notes is the step's own. It builds a new
+// values and a compound step's children left out, the text it types reduced
+// to its length, then RedactArgs's rules but for the cut: strings are kept
+// whole, and the recorder cuts them once, so the count it notes is the
+// step's own. It builds a new
 // map, so a later in-place expansion of the step cannot change it.
 func RedactStep(step flow.Step) map[string]any {
 	if step == nil {
@@ -239,6 +256,7 @@ func RedactStep(step flow.Step) map[string]any {
 	}
 	m := map[string]any{}
 	walkStruct(v, m)
+	redactTyped(string(step.Type()), m)
 	return redactMap(normalize(m), false)
 }
 
@@ -394,62 +412,4 @@ func isZero(x any) bool {
 		return len(t) == 0
 	}
 	return false
-}
-
-// RedactedValue stands in, in a record's error text, for the value of a
-// secret-named variable (Secrets.Scrub).
-const RedactedValue = "[redacted]"
-
-// Secrets are the values of the secret-named variables (IsSecretName) a
-// call has seen, so they can be taken out of its records' error text: a
-// failing step's message can quote what a ${VAR} in it expanded to
-// (tapOn: ${API_TOKEN} fails with "Element not found: <the value>"). The
-// executor adds the call's variables as its steps run; the recorder scrubs
-// every record whose Origin carries them. A nil *Secrets holds nothing.
-// Safe for concurrent use.
-type Secrets struct {
-	mu     sync.Mutex
-	values map[string]struct{}
-}
-
-// AddVars keeps the non-empty value of every secret-named entry of vars.
-func (s *Secrets) AddVars(vars map[string]string) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for name, v := range vars {
-		if v == "" || !IsSecretName(name) {
-			continue
-		}
-		if s.values == nil {
-			s.values = map[string]struct{}{}
-		}
-		s.values[v] = struct{}{}
-	}
-}
-
-// Scrub is text with every value s holds replaced by RedactedValue, the
-// longest first, so a value that contains another is taken out whole.
-func (s *Secrets) Scrub(text string) string {
-	if s == nil || text == "" {
-		return text
-	}
-	s.mu.Lock()
-	values := make([]string, 0, len(s.values))
-	for v := range s.values {
-		values = append(values, v)
-	}
-	s.mu.Unlock()
-	sort.Slice(values, func(i, j int) bool {
-		if len(values[i]) != len(values[j]) {
-			return len(values[i]) > len(values[j])
-		}
-		return values[i] < values[j]
-	})
-	for _, v := range values {
-		text = strings.ReplaceAll(text, v, RedactedValue)
-	}
-	return text
 }
