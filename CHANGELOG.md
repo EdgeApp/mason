@@ -3,6 +3,7 @@
 ## Unreleased
 
 - changed: Device-command records record typed text as its length, `{"redacted": N}`: the text of `inputText` and `setClipboard`, the `promptText` of `answerJavascriptDialog`, and the key of `pressKey`, `keyDown` and `keyUp` when it types one character. A variable the call types is recorded as its length too, and a failed step's `error` holds no typed text. In `GET /api/v2/logs/device-commands` these fields of `argsRedacted` are objects, not strings, and Logs and Test commands show `[redacted, N characters]`. Nodes and the master bring the records of older nodes to the same form as they pass on, also into OpenSearch; records already stored are not rewritten. See "Audit and system logs" in `docs/api.md`, also for what stays in an older node's records until it is upgraded.
+- fixed: A `swipe` or `dragAndDrop` in a frame that `switchFrame` selected no longer fails with `Cannot read properties of null (reading 'innerWidth')` when a document inside the frame is replaced as it starts and the browser is slow to answer. It looks for the new document for a second, and that second now starts at the first look that failed, not at the start of a look that may take longer itself.
 
 ## 2.19.1 (2027-01-02)
 

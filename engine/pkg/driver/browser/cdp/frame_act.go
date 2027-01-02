@@ -153,9 +153,11 @@ func (m *frameMouse) MoveTo(at proto.Point) error {
 // watchPress listens for the press of a drag at m.at in the document it goes to.
 // The mouse is there already, as the page may show something else under it. A
 // document inside the frame may be replaced meanwhile, and is then looked for
-// again.
+// again, until answerWait after the first look that failed: one look may take
+// longer than that.
 func (m *frameMouse) watchPress() error {
-	for deadline := time.Now().Add(answerWait); ; {
+	var deadline time.Time
+	for {
 		root, err := m.d.frameElement()
 		if err == nil {
 			root, err = m.d.pressDocument(root, m.at)
@@ -163,7 +165,12 @@ func (m *frameMouse) watchPress() error {
 		if err == nil && root != nil {
 			m.press, err = m.d.watchInput(m.document, root, pressEvents...)
 		}
-		if err == nil || time.Now().After(deadline) {
+		if err == nil {
+			return nil
+		}
+		if deadline.IsZero() {
+			deadline = time.Now().Add(answerWait)
+		} else if time.Now().After(deadline) {
 			return err
 		}
 		if !sleepContext(m.document, pressPoll) {
