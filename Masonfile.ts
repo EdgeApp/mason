@@ -17,6 +17,67 @@ const onMac = [
 const tools = { node: '24', go: '1.24' }
 
 /**
+ * The Linux machines of the checks: two pools have this type, the free
+ * host's and the cloud's, and nothing else asks for it. As fields, a master
+ * without such a pool keeps the checks waiting; a bare name that it does not
+ * know would fail every setup of this file, the release build's too.
+ */
+const onCheckLinux = {
+  type: 'mason-checks',
+  os: 'linux' as const,
+  arch: 'x64' as const,
+}
+
+/** The checks' tools. The engine is built with Go 1.25.6, as its linter is. */
+const engineTools = { go: '1.25.6', node: '22' }
+const clientTools = { go: '1.25.6', node: '24' }
+
+/** What a bare Ubuntu lacks to build Go with cgo and to archive. */
+const engineApt = ['build-essential', 'zip', 'unzip']
+
+/** What the Chromium that the engine's tests download needs, by Ubuntu 24.04's and later names. */
+const chromiumApt = [
+  'libnss3',
+  'libatk1.0-0t64',
+  'libatk-bridge2.0-0t64',
+  'libcups2t64',
+  'libdrm2',
+  'libgbm1',
+  'libgtk-3-0t64',
+  'libxkbcommon0',
+  'libxcomposite1',
+  'libxdamage1',
+  'libxfixes3',
+  'libxrandr2',
+  'libpango-1.0-0',
+  'libcairo2',
+  'libasound2t64',
+  'fonts-liberation',
+  'fonts-noto-color-emoji',
+]
+
+/**
+ * What every check has: it starts at once, and is placed after any other
+ * work (releases and app builds have priority 0).
+ */
+const everyCheck = { needs: [], priority: -50 }
+
+/** Linux: GitHub's limit of an hour. */
+const linuxCheck = {
+  ...everyCheck,
+  on: onCheckLinux,
+  timeout: '60m' as const,
+}
+
+/** A check takes any free slot on our Macs, and gives it back to an app build that waits. */
+const macCheck = {
+  ...everyCheck,
+  on: { os: 'macos' as const, arch: 'arm64' as const },
+  givesWay: true,
+  timeout: '60m' as const,
+}
+
+/**
  * The version a request builds: package.json, or a prerelease of it. The
  * same rule as `releaseVersion`, so the tarball names and the GitHub tag match.
  */
@@ -248,6 +309,73 @@ export async function publishNpm(ctx: Stage): Promise<void> {
   )
 }
 
+/**
+ * Mason's own checks. Each stage runs one script of `scripts/checks/`, which
+ * does the same on any computer with the tools; docs/checks.md has the table.
+ * Without forced colour, which changes what some tests read.
+ */
+async function check(
+  ctx: Stage,
+  script: string,
+  ...args: string[]
+): Promise<void> {
+  await ctx.exec('bash', [`scripts/checks/${script}.sh`, ...args], {
+    color: false,
+  })
+}
+
+export async function checkStatic(ctx: Stage): Promise<void> {
+  await check(ctx, 'static')
+}
+
+export async function checkUnitTests(ctx: Stage): Promise<void> {
+  await check(ctx, 'unit-tests')
+}
+
+export async function checkMacosCoverage(ctx: Stage): Promise<void> {
+  await check(ctx, 'macos-coverage')
+}
+
+export async function checkUdmConditioner(ctx: Stage): Promise<void> {
+  await check(ctx, 'udm-conditioner')
+}
+
+export async function checkEngineStatic(ctx: Stage): Promise<void> {
+  await check(ctx, 'engine-static')
+}
+
+export async function checkEngineTests(ctx: Stage): Promise<void> {
+  await check(ctx, 'engine-tests')
+}
+
+export async function checkEngineJs(ctx: Stage): Promise<void> {
+  await check(ctx, 'engine-js')
+}
+
+export async function checkBrowserTests0(ctx: Stage): Promise<void> {
+  await check(ctx, 'browser-tests', '0')
+}
+
+export async function checkBrowserTests1(ctx: Stage): Promise<void> {
+  await check(ctx, 'browser-tests', '1')
+}
+
+export async function checkClient(ctx: Stage): Promise<void> {
+  await check(ctx, 'client')
+}
+
+export async function checkPackages(ctx: Stage): Promise<void> {
+  await check(ctx, 'packages')
+}
+
+export async function checkReleaseSnapshot(ctx: Stage): Promise<void> {
+  await check(ctx, 'release-snapshot')
+}
+
+export async function checkCommits(ctx: Stage): Promise<void> {
+  await check(ctx, 'commits')
+}
+
 export function setup(m: Setup): void {
   m.apiVersion(1)
   m.workflow(
@@ -314,6 +442,111 @@ export function setup(m: Setup): void {
           run: publishNpm,
         })
       }
+    },
+  )
+  m.workflow(
+    'checks',
+    {
+      triggers: [{ push: true }, { request: true }],
+      failFast: false,
+      // Waiting for a machine counts here; each stage has its own limit from
+      // its start.
+      timeout: '24h',
+      // A newer push to a branch ends its older run. Each master commit has a
+      // group of its own, and so keeps its result.
+      concurrency: {
+        group: m.branch === 'master' ? `checks-${m.commit}` : 'branch',
+        cancelPrevious: true,
+      },
+      keep: { days: 14, stashes: 1 },
+    },
+    (w) => {
+      // Our Macs' stages first: they wait longest.
+      w.stage('macos-coverage', {
+        ...macCheck,
+        tools: { node: '24' },
+        run: checkMacosCoverage,
+      })
+      w.stage('client-macos', {
+        ...macCheck,
+        tools: clientTools,
+        run: checkClient,
+      })
+      w.stage('unit-tests', {
+        ...linuxCheck,
+        tools: {
+          node: '24',
+          apt: [
+            ...engineApt,
+            'expect',
+            'git-lfs',
+            'openssl',
+            'openssh-client',
+            'python3',
+          ],
+        },
+        run: checkUnitTests,
+      })
+      w.stage('browser-tests-0', {
+        ...linuxCheck,
+        tools: { ...engineTools, apt: [...engineApt, ...chromiumApt] },
+        run: checkBrowserTests0,
+      })
+      w.stage('browser-tests-1', {
+        ...linuxCheck,
+        tools: { ...engineTools, apt: [...engineApt, ...chromiumApt] },
+        run: checkBrowserTests1,
+      })
+      w.stage('engine-tests', {
+        ...linuxCheck,
+        // Some of its tests start Chromium too.
+        tools: { ...engineTools, apt: [...engineApt, ...chromiumApt] },
+        run: checkEngineTests,
+      })
+      w.stage('engine-static', {
+        ...linuxCheck,
+        tools: { ...engineTools, apt: engineApt },
+        // The linter, built once.
+        cache: [{ key: 'checks-tools', paths: ['dist/tools'] }],
+        run: checkEngineStatic,
+      })
+      w.stage('engine-js', {
+        ...linuxCheck,
+        tools: { ...engineTools, apt: engineApt },
+        run: checkEngineJs,
+      })
+      w.stage('release-snapshot', {
+        ...linuxCheck,
+        tools: { ...engineTools, apt: engineApt },
+        run: checkReleaseSnapshot,
+      })
+      w.stage('packages', {
+        ...linuxCheck,
+        tools: { ...clientTools, apt: ['build-essential'] },
+        run: checkPackages,
+      })
+      w.stage('client-linux', {
+        ...linuxCheck,
+        tools: { ...clientTools, apt: ['build-essential'] },
+        run: checkClient,
+      })
+      w.stage('static', {
+        ...linuxCheck,
+        tools: { node: '24', apt: ['build-essential'] },
+        run: checkStatic,
+      })
+      w.stage('udm-conditioner', {
+        ...linuxCheck,
+        tools: { python: '3.13', apt: ['make'] },
+        timeout: '15m',
+        run: checkUdmConditioner,
+      })
+      if (m.branch !== 'master')
+        w.stage('commits', {
+          ...linuxCheck,
+          timeout: '10m',
+          run: checkCommits,
+        })
     },
   )
 }
