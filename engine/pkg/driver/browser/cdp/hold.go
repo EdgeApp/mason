@@ -135,6 +135,7 @@ type heldRequest struct {
 // to end a request's hold in state.
 type attempt struct {
 	state   string
+	late    bool         // it was posted once the page gave the request up
 	took    bool         // Chrome took it
 	refused error        // why Chrome did not, when the request is still paused
 	ended   bool         // one of both, or something else settled the request
@@ -385,7 +386,7 @@ func (i *interceptor) letPass(r *heldRequest) {
 // letGo has send post the call that is to end r's hold in state. The log shows
 // that before Chrome is told, so the outcome's entry has its marks. mu is held.
 func (i *interceptor) letGo(r *heldRequest, state string, send func(then func(error))) *attempt {
-	a := &attempt{state: state, done: newPendingCall(state, nil, nil)}
+	a := &attempt{state: state, late: r.over, done: newPendingCall(state, nil, nil)}
 	r.attempts = append(r.attempts, a)
 	i.show(r)
 	i.later(func() { send(func(err error) { i.answered(r, a, err) }) })
@@ -432,13 +433,13 @@ func (i *interceptor) answered(r *heldRequest, a *attempt, err error) {
 	case r.state != "": // another call, or the session's end, came first
 	case err == nil:
 		a.took = true
-		i.settle(r, a.state)
+		i.settle(r, a.state, a.late)
 	case errors.Is(err, errInterceptionGone):
-		i.settle(r, holdCanceled)
+		i.settle(r, holdCanceled, r.over)
 	case errors.Is(err, rodcdp.ErrSessionNotFound):
 		i.sessionGone(r.s)
 	case r.over && len(r.attempts) == 0:
-		i.settle(r, r.leftAs())
+		i.settle(r, r.leftAs(), true)
 	default:
 		a.refused, r.refused = err, err
 		i.show(r)
@@ -463,9 +464,10 @@ func (i *interceptor) end(a *attempt) {
 	}
 }
 
-// settle ends r in state, and with it a hold of count 1, unless the page gave r
-// up: then the hold takes the next. mu is held.
-func (i *interceptor) settle(r *heldRequest, state string) {
+// settle ends r in state, and with it a hold of count 1, unless left says that
+// the page gave r up before a call for it came: then the hold takes the next. What
+// a hold that ends took since goes on. mu is held.
+func (i *interceptor) settle(r *heldRequest, state string, left bool) {
 	r.state = state
 	i.drop(r)
 	i.show(r)
@@ -487,13 +489,14 @@ func (i *interceptor) settle(r *heldRequest, state string) {
 	}
 	switch {
 	case h.ended != "":
-	case r.over:
+	case left:
 		if state == holdCanceled && h.last == whyLeft {
 			h.last = whyCanceled
 		}
 	case h.all || state == holdCanceled:
 		h.last = why
 	default:
+		i.letAllGo(h)
 		i.endHold(h, why)
 	}
 	i.giveWaiting()
@@ -693,7 +696,7 @@ func (i *interceptor) sessionGone(s *fetchSession) {
 			if r.hold != nil && !r.over {
 				r.over, r.hold.last = true, whyLeft
 			}
-			i.settle(r, r.leftAs())
+			i.settle(r, r.leftAs(), true)
 		}
 	}
 }
@@ -1098,7 +1101,9 @@ func (i *interceptor) release(ctx context.Context, step *flow.ReleaseNetworkStep
 	if step.All() {
 		h.releasing--
 	}
-	return i.tally(ctx, step, h, requests, attempts)
+	released, err = i.tally(ctx, step, h, requests, attempts)
+	i.giveWaiting() // h takes again, should it stay in force
+	return released, err
 }
 
 // settler is how step settles a request. All of them share one copy of a body.
@@ -1129,7 +1134,7 @@ func (i *interceptor) tally(ctx context.Context, step *flow.ReleaseNetworkStep, 
 		switch r := requests[n]; {
 		case a.took:
 			released++
-		case a.refused != nil:
+		case a.refused != nil && r.state == "" && !r.over:
 			refused = a.refused
 		case !a.ended:
 			unanswered++

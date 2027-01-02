@@ -860,6 +860,63 @@ func TestHoldNotReplacedCountsWhatWentOn(t *testing.T) {
 	wantError(t, g.wait("h", 0, 20), whyNone, "1 matching request went on while")
 }
 
+// The log can tell that the page gave a request up before Chrome answers its
+// release. When Chrome took that, a hold of count 1 is over, and what it took
+// since goes on. Otherwise the hold keeps that.
+func TestHoldReleaseAnsweredAfterThePageLeft(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		count    string
+		canceled bool
+		answer   error
+		why      string
+	}{
+		{"taken", flow.HoldOne, false, nil, ""},
+		{"taken, canceled", flow.HoldOne, true, nil, ""},
+		{"taken, all", flow.HoldAll, false, nil, ""},
+		{"gone", flow.HoldOne, false, errInterceptionGone, whyCanceled},
+		{"refused", flow.HoldOne, false, errors.New("not now"), "the page "},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g := newHeldRig(t)
+			g.hold("h", "a", c.count)
+			g.sent("1", "a")
+			g.pause("s1", "1", "a")
+			g.wantState("1", holdHeld)
+			g.wantHas("h", "1")
+			g.chrome.refuses(func(call fakeCall) error {
+				switch {
+				case call.pausedID() != "1":
+					return nil
+				case call.Method == "Fetch.failRequest":
+					return c.answer
+				}
+				return errInterceptionGone
+			})
+			g.chrome.hold("s1")
+			done := make(chan *core.CommandResult, 1)
+			go func() { done <- g.release(flow.ReleaseNetworkStep{Name: "h", Action: flow.ReleaseFail}) }()
+			g.wantAnswered("s1", "1", "fail")
+			g.over("1", c.canceled)
+			g.wantAnswered("s1", "1", "fail", "continue")
+			g.pause("s1", "2", "a")
+			if c.count == flow.HoldOne {
+				g.wantHas("h", "2")
+			}
+			g.chrome.release("s1")
+			if c.why != "" {
+				wantError(t, <-done, "released nothing", c.why)
+				g.wantHas("h", "2")
+				return
+			}
+			g.wantReleased(<-done, 1)
+			g.wantAnswers("s1", "2", "continue")
+			wantError(t, g.wait("h", 0, 10_000), "is over", whyReleased)
+			g.wantFetchCalls("enable disable", "s1")
+		})
+	}
+}
+
 // A release may still run when a new hold takes the name of its hold, which the
 // page emptied. Its end does not touch the new one, nor is it remembered as its.
 func TestHoldReplacedDuringItsRelease(t *testing.T) {
@@ -885,6 +942,32 @@ func TestHoldReplacedDuringItsRelease(t *testing.T) {
 	g.chrome.end("", "s2")
 	eventually(t, "the tab's end", func() bool { return g.has("h") == "" })
 	wantError(t, g.wait("h", 0, 10_000), "is over", whyClosed)
+}
+
+// When a release of all fails, its hold gets the requests that wait for another.
+func TestHoldTakesWhatWaitsAfterAFailedRelease(t *testing.T) {
+	shorten(t, &fullHoldWait, time.Hour)
+	g := newHeldRig(t)
+	g.hold("one", "a", flow.HoldOne)
+	g.hold("all", "*", flow.HoldAll)
+	g.pause("s1", "1", "a")
+	g.pause("s1", "2", "b")
+	g.wantHas("all", "2")
+	g.chrome.refuses(func(fakeCall) error { return errors.New("not now") })
+	g.chrome.hold("s1")
+	done := make(chan *core.CommandResult, 1)
+	go func() { done <- g.release(releaseOf("all")) }()
+	g.wantAnswered("s1", "2", "continue")
+	g.pause("s1", "3", "a")
+	eventually(t, "it to wait", func() bool {
+		g.i.mu.Lock()
+		defer g.i.mu.Unlock()
+		return len(g.i.waiting) == 1
+	})
+	g.chrome.release("s1")
+	wantError(t, <-done, "refused the rest, which stay held")
+	g.wantHas("all", "2 3")
+	g.wantHas("one", "1")
 }
 
 // A wait that began with the older hold of the name sees what the new one has as
