@@ -924,10 +924,31 @@ export interface NetworkLogEntryBase {
   tab?: number
   /** The `tabLabel` `openTab` gave the tab. */
   tabLabel?: string
-  /** `mockNetwork` answered the request. */
+  /** `mockNetwork` answered the request, or a release of a held one with `fulfill`. */
   mocked?: true
-  /** `blockNetwork` refused the request. */
+  /** `blockNetwork` refused the request, or a release of a held one with `fail`. */
   blocked?: true
+}
+
+/** What a hold did with a request. */
+export interface NetworkRequestHold {
+  /** The hold's name. */
+  name: string
+  /**
+   * `held` while the request waits, and then how that ended. `continued` says
+   * that Mason let the request go; the entry's other fields and the request's
+   * outcome say whether it was answered.
+   */
+  state:
+    | 'held'
+    | 'continued'
+    | 'fulfilled'
+    | 'failed'
+    | 'timedOut'
+    | 'canceled'
+    | 'cleared'
+  /** How long the request was held, in milliseconds, once it no longer is. */
+  heldMs?: number
 }
 
 /** A request, with its headers as sent, cookies included. */
@@ -940,6 +961,8 @@ export interface NetworkRequestEntry extends NetworkLogEntryBase {
   postData?: string
   /** `postData` was cut at `maxPayloadBytes`, or left out by the browser. */
   postDataTruncated?: true
+  /** The hold that has or had the request; absent when none did. */
+  hold?: NetworkRequestHold
 }
 
 /** A response, a redirect's included. */
