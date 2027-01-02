@@ -150,6 +150,12 @@ func TestNetworkStepsExpandedHoldNoVariable(t *testing.T) {
 			"waitForRequest since":    func(x bool) error { return ValidateWaitForRequest(&WaitForRequestStep{Since: v}, x) },
 			"waitForResponse since":   func(x bool) error { return ValidateWaitForResponse(&WaitForResponseStep{URL: "a", Since: v}, x) },
 			"waitForResponse outcome": func(x bool) error { return ValidateWaitForResponse(&WaitForResponseStep{URL: "a", Outcome: v}, x) },
+			"holdNetwork count":       func(x bool) error { return ValidateHoldNetwork(&HoldNetworkStep{Name: "a", URL: "a", Count: v}, x) },
+			"releaseNetwork action":   func(x bool) error { return ValidateReleaseNetwork(&ReleaseNetworkStep{Name: "a", Action: v}, x) },
+			"releaseNetwork count":    func(x bool) error { return ValidateReleaseNetwork(&ReleaseNetworkStep{Name: "a", Count: v}, x) },
+			"releaseNetwork reason": func(x bool) error {
+				return ValidateReleaseNetwork(&ReleaseNetworkStep{Name: "a", Action: ReleaseFail, Reason: v}, x)
+			},
 		} {
 			if err := check(false); err != nil {
 				t.Errorf("%s %s before it is expanded: %v", name, v, err)
@@ -158,5 +164,106 @@ func TestNetworkStepsExpandedHoldNoVariable(t *testing.T) {
 				t.Errorf("%s %s after: %v", name, v, err)
 			}
 		}
+	}
+}
+
+func TestNetworkHoldParsing(t *testing.T) {
+	step := func(y string) Step {
+		t.Helper()
+		s, err := parseOne(t, y)
+		if err != nil {
+			t.Fatalf("%s: %v", y, err)
+		}
+		return s
+	}
+	h := step(`holdNetwork: {name: save, url: "*/api?token=secret", method: POST, count: all, holdTimeoutMs: 600000}`).(*HoldNetworkStep)
+	if h.Type() != StepHoldNetwork || h.Name != "save" || h.URL != "*/api?token=secret" || h.Method != "POST" || h.Count != HoldAll ||
+		h.EffectiveHoldTimeoutMs() != 600_000 || h.Describe() != "holdNetwork: save" {
+		t.Errorf("holdNetwork %+v", h)
+	}
+	if h := step("holdNetwork: {name: a, url: b}").(*HoldNetworkStep); h.EffectiveHoldTimeoutMs() != DefaultHoldTimeoutMs || h.Count != "" {
+		t.Errorf("holdNetwork's defaults %+v", h)
+	}
+	for _, count := range []string{"1", `"1"`} {
+		if h := step("holdNetwork: {name: a, url: b, count: " + count + ", holdTimeoutMs: 1}").(*HoldNetworkStep); h.Count != HoldOne || h.EffectiveHoldTimeoutMs() != 1 {
+			t.Errorf("count %s: %+v", count, h)
+		}
+		if r := step("releaseNetwork: {name: a, count: " + count + "}").(*ReleaseNetworkStep); r.Count != HoldOne || r.All() {
+			t.Errorf("count %s: %+v", count, r)
+		}
+	}
+	w := step("waitForHeldRequest: {name: save, index: 2, timeout: 700, output: REQ}").(*WaitForHeldRequestStep)
+	if w.Type() != StepWaitForHeldRequest || w.Name != "save" || w.Index != 2 || w.EffectiveTimeoutMs() != 700 || w.Output != "REQ" || w.Describe() != "waitForHeldRequest: save" {
+		t.Errorf("waitForHeldRequest %+v", w)
+	}
+	if w := step("waitForHeldRequest: save").(*WaitForHeldRequestStep); w.Name != "save" || w.Index != 0 || w.EffectiveTimeoutMs() != DefaultNetworkWaitMs {
+		t.Errorf("bare %+v", w)
+	}
+	r := step(`releaseNetwork: {name: save, action: fulfill, count: all, response: {status: 503, headers: {X-A: b}, body: no}}`).(*ReleaseNetworkStep)
+	if r.Type() != StepReleaseNetwork || !r.All() || r.Describe() != "releaseNetwork: save" {
+		t.Errorf("releaseNetwork %+v", r)
+	}
+	if m := r.Response.Mock(); m.Status != 503 || m.Headers["X-A"] != "b" || m.Body != "no" {
+		t.Errorf("its answer %+v", m)
+	}
+	if r := step("releaseNetwork: save").(*ReleaseNetworkStep); r.Name != "save" || r.Action != "" || !r.All() || r.Response.Mock().Status != 0 {
+		t.Errorf("bare %+v", r)
+	}
+	for _, status := range []string{"200", "599"} {
+		step("releaseNetwork: {name: a, action: fulfill, response: {status: " + status + "}}")
+	}
+	if r := step("releaseNetwork: {name: a, action: fulfill, response: {body: b}}").(*ReleaseNetworkStep); r.Response.Mock().Status != 0 {
+		t.Errorf("no status: %+v", r.Response.Mock())
+	}
+	for _, reason := range append([]string{"${WHY}", "$WHY"}, NetworkErrorReasons...) {
+		step("releaseNetwork: {name: a, action: fail, reason: '" + reason + "'}")
+	}
+	step(`releaseNetwork: {name: a, action: "${HOW}", reason: Aborted}`)
+	step(`holdNetwork: {name: a, url: b, count: $N}`)
+	step(`holdNetwork: {name: a, url: "https://x/?u=ws://y"}`)
+
+	for y, want := range map[string]string{
+		"holdNetwork: {url: a}":                                                                  "holdNetwork needs a name",
+		"holdNetwork: {name: a}":                                                                 "holdNetwork needs a url",
+		"holdNetwork: {name: a, url: ' '}":                                                       "holdNetwork url is blank",
+		"holdNetwork: {name: ' ', url: a}":                                                       "holdNetwork name is blank",
+		"holdNetwork: {name: a, url: 'WSS://x/*'}":                                               "cannot hold a WebSocket",
+		"holdNetwork: {name: a, url: 'ws://x'}":                                                  "cannot hold a WebSocket",
+		"holdNetwork: {name: a, url: b, count: 2}":                                               `count must be 1 or all, got "2"`,
+		"holdNetwork: {name: a, url: b, holdTimeoutMs: 0}":                                       "holdTimeoutMs must be from 1 to 600000, got 0",
+		"holdNetwork: {name: a, url: b, holdTimeoutMs: 600001}":                                  "got 600001",
+		"holdNetwork: a":                                                                         "",
+		"holdNetwork: [a]":                                                                       "",
+		"waitForHeldRequest: {index: 1}":                                                         "waitForHeldRequest needs a name",
+		"waitForHeldRequest: {name: a, index: -1}":                                               "index must be 0 or more",
+		"waitForHeldRequest: [a]":                                                                "",
+		"releaseNetwork: {action: fail}":                                                         "releaseNetwork needs a name",
+		"releaseNetwork: [a]":                                                                    "",
+		"releaseNetwork: {name: a, action: drop}":                                                `action must be continue, fulfill or fail, got "drop"`,
+		"releaseNetwork: {name: a, count: 0}":                                                    `count must be 1 or all, got "0"`,
+		"releaseNetwork: {name: a, action: fail, reason: Nope}":                                  "reason must be Failed",
+		"releaseNetwork: {name: a, reason: Failed}":                                              "a reason only with action: fail",
+		"releaseNetwork: {name: a, action: fulfill, reason: Failed}":                             "a reason only with action: fail",
+		"releaseNetwork: {name: a, response: {status: 200}}":                                     "a response only with action: fulfill",
+		"releaseNetwork: {name: a, action: fulfill, response: {status: 199}}":                    "status must be from 200 to 599, got 199",
+		"releaseNetwork: {name: a, action: fulfill, response: {status: 600}}":                    "got 600",
+		"releaseNetwork: {name: a, action: fulfill, response: {status: 0}}":                      "got 0",
+		"releaseNetwork: {name: a, action: fulfill, response: {headers: {'a b': c}}}":            "not an HTTP token",
+		"releaseNetwork: {name: a, action: fulfill, response: {headers: {'': c}}}":               "not an HTTP token",
+		`releaseNetwork: {name: a, action: fulfill, response: {headers: {a: "b\r\nsecret: d"}}}`: "line break or a NUL",
+		`releaseNetwork: {name: a, action: fulfill, response: {headers: {a: "secret\0"}}}`:       "line break or a NUL",
+	} {
+		_, err := parseOne(t, y)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: error %v, want %q", y, err, want)
+		}
+		if err != nil && strings.Contains(err.Error(), "secret") {
+			t.Errorf("%s: the error tells a header's value: %v", y, err)
+		}
+	}
+	// REST sends the count as a number.
+	built, err := BuildStep("holdNetwork", map[string]any{"name": "a", "url": "b", "count": float64(1)}, "test.yaml")
+	if err != nil || built.(*HoldNetworkStep).Count != HoldOne {
+		t.Errorf("count 1 as a number: %+v %v", built, err)
 	}
 }

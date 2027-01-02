@@ -814,7 +814,7 @@ func TestNetworkRecorderPasses(t *testing.T) {
 	<-entered
 	// A mocked request does not wait for the pass.
 	d.fetch = startInterceptor(&recordingClient{postingClient: f}, d.netlog)
-	if err := d.fetch.mock(context.Background(), "s", &networkMock{pattern: "/m"}); err != nil {
+	if err := d.fetch.mock(context.Background(), "s", "T", &networkMock{pattern: "/m"}); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})

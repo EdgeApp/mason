@@ -71,12 +71,21 @@ func newRecordingClient(real postingClient) *recordingClient {
 	go func() {
 		defer close(c.events)
 		for e := range real.Event() {
-			if i := c.fetch.Load(); i != nil && i.take(e) {
+			i := c.fetch.Load()
+			if i != nil && i.take(e) {
 				continue
 			}
-			if r := c.rec.Load(); r == nil || !r.take(e) {
+			r := c.rec.Load()
+			recorded := r != nil && r.take(e)
+			if i != nil {
+				i.hearNews()
+			}
+			if !recorded {
 				c.events <- e
 			}
+		}
+		if i := c.fetch.Load(); i != nil {
+			i.lose()
 		}
 		// With no recorder yet, startRecorder's call fails instead.
 		if r := c.rec.Load(); r != nil {

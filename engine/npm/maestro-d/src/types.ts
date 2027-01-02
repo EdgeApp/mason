@@ -1064,6 +1064,34 @@ export interface NetworkIdleResult {
   nextSeq: number
 }
 
+/** The answer `releaseNetwork` gives a held request with `action: 'fulfill'`. */
+export interface NetworkMockResponse {
+  /** 200 to 599 (default 200). */
+  status?: number
+  headers?: Record<string, string>
+  body?: string
+}
+
+/**
+ * What `waitForHeldRequest` answers, in the step's `data`: the request as the
+ * page sent it, credentials included. Browser only: other devices reject it,
+ * and `holdNetwork` and `releaseNetwork`, with `UNSUPPORTED`.
+ */
+export interface HeldRequest {
+  url: string
+  method: string
+  headers: Record<string, string>
+  postData?: string
+  /** `postData` was cut at the network log's `maxPayloadBytes`, or left out. */
+  postDataTruncated?: true
+}
+
+/** What `releaseNetwork` answers, in the step's `data`. */
+export interface NetworkReleaseResult {
+  /** How many requests the step settled. */
+  released: number
+}
+
 /** A browser attach's `extra.networkLog`: what its network log keeps. */
 export interface NetworkLogOptions {
   /** Keep response bodies (default false). */

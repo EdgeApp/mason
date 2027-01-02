@@ -1047,6 +1047,24 @@ func (se *ScriptEngine) ExpandStep(step flow.Step) {
 		s.Method = se.expandFilter(s.Method)
 		s.Since = se.expandChecked(s.Since)
 		s.Outcome = se.expandChecked(s.Outcome)
+	case *flow.HoldNetworkStep: // maestro-d: requests the browser holds
+		s.Name = se.expandFilter(s.Name)
+		s.URL = se.expandFilter(s.URL)
+		s.Method = se.expandFilter(s.Method)
+		s.Count = se.expandChecked(s.Count)
+	case *flow.WaitForHeldRequestStep: // maestro-d
+		s.Name = se.expandFilter(s.Name)
+	case *flow.ReleaseNetworkStep: // maestro-d
+		s.Name = se.expandFilter(s.Name)
+		s.Action = se.expandChecked(s.Action)
+		s.Count = se.expandChecked(s.Count)
+		s.Reason = se.expandChecked(s.Reason)
+		if r := s.Response; r != nil {
+			for name, value := range r.Headers {
+				r.Headers[name] = se.ExpandVariables(value)
+			}
+			r.Body = se.ExpandVariables(r.Body)
+		}
 	case *flow.WaitForNetworkIdleStep: // maestro-d
 		for i, p := range s.Ignore {
 			s.Ignore[i] = se.expandFilter(p)

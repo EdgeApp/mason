@@ -797,28 +797,29 @@ func (l *networkLog) holdsFrom(i *interceptor) {
 
 // holdChanged shows the state of m's hold, which changed, on its request. When
 // the log has not heard of the request yet, requestSent shows it. It says
-// whether the request is already over. The interceptor's mutex must be free.
-func (l *networkLog) holdChanged(m *heldMark) (over bool) {
+// whether the request is already over, and whether the page canceled it. The
+// interceptor's mutex must be free.
+func (l *networkLog) holdChanged(m *heldMark) (over, canceled bool) {
 	if l == nil {
-		return false
+		return false, false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	rec := l.records[m.id]
 	if rec == nil { // a closed log has none
-		return false
+		return false, false
 	}
 	hop := rec.heldHop(m)
 	if hop == nil {
 		// Of a redirect that is over, the next hop is too, and the log does
 		// not hear of it.
-		return rec.finished && m.redirected
+		return rec.finished && m.redirected, rec.canceled
 	}
 	l.showHold(rec, hop, m)
 	if hop.request != nil {
 		l.changed(hop.request)
 	}
-	return rec.finished
+	return rec.finished, rec.canceled
 }
 
 // heldHop is the hop whose request m is about: the one that has m, or the

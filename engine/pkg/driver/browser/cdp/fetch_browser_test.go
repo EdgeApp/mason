@@ -55,6 +55,10 @@ func newFetchSite(t *testing.T) *fetchSite {
 			}
 			return
 		}
+		if to := r.URL.Query().Get("redirect"); to != "" {
+			http.Redirect(w, r, to, http.StatusTemporaryRedirect)
+			return
+		}
 		if r.URL.Path != "/cacheable" { // no-store keeps a page out of the back/forward cache
 			w.Header().Set("Cache-Control", "no-store")
 		}

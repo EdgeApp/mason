@@ -29,9 +29,9 @@ type fetchRig struct {
 	rod    chan *rodcdp.Event
 }
 
-func newFetchRig(t *testing.T) *fetchRig {
+func newFetchRig(t *testing.T, keep ...NetworkLogConfig) *fetchRig {
 	t.Helper()
-	g := &fetchRig{t: t, chrome: newSessionChrome(t), l: newNetworkLog(NetworkLogConfig{}), rod: make(chan *rodcdp.Event, 100)}
+	g := &fetchRig{t: t, chrome: newSessionChrome(t), l: newNetworkLog(append(keep, NetworkLogConfig{})[0]), rod: make(chan *rodcdp.Event, 100)}
 	c := newSocketClient(g.chrome)
 	g.socket = c.socket
 	g.client = newRecordingClient(c)
@@ -47,7 +47,7 @@ func newFetchRig(t *testing.T) *fetchRig {
 
 func (g *fetchRig) mock(session string, step *flow.MockNetworkStep) {
 	g.t.Helper()
-	if err := g.i.mock(context.Background(), session, &networkMock{pattern: step.URL, method: step.Method, answer: newCannedAnswer(step.Response)}); err != nil {
+	if err := g.i.mock(context.Background(), session, strings.Replace(session, "s", "T", 1), &networkMock{pattern: step.URL, method: step.Method, answer: newCannedAnswer(step.Response)}); err != nil {
 		g.t.Fatal(err)
 	}
 }
@@ -102,7 +102,7 @@ func TestFetchRules(t *testing.T) {
 	g.mock("s1", &flow.MockNetworkStep{URL: "*/a", Response: flow.MockResponseSpec{Body: "older"}})
 	g.mock("s1", &flow.MockNetworkStep{URL: "*/a*", Response: flow.MockResponseSpec{Status: 404, Body: "newer"}})
 	g.mock("s2", &flow.MockNetworkStep{URL: "*/post", Method: "post"})
-	if err := g.i.block(context.Background(), "s2", &networkBlock{patterns: []string{"*/b", "*/a/blocked"}}); err != nil {
+	if err := g.i.block(context.Background(), "s2", "T2", &networkBlock{patterns: []string{"*/b", "*/a/blocked"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ session, id, path, want string }{
@@ -145,7 +145,7 @@ func TestFetchPausesDoNotWait(t *testing.T) {
 	g.chrome.hold("s1")
 	done := make(chan error, 1)
 	go func() {
-		done <- g.i.mock(context.Background(), "s1", &networkMock{pattern: "*/a", answer: newCannedAnswer(flow.MockResponseSpec{})})
+		done <- g.i.mock(context.Background(), "s1", "T1", &networkMock{pattern: "*/a", answer: newCannedAnswer(flow.MockResponseSpec{})})
 	}()
 	eventually(t, "Fetch.enable", func() bool { return g.count("s1", "Fetch.enable") == 1 })
 	for _, id := range []string{"1", "2"} {
@@ -200,8 +200,8 @@ func TestFetchRefusals(t *testing.T) {
 		return nil
 	})
 	for name, err := range map[string]error{
-		"mock":  g.i.mock(context.Background(), "s1", &networkMock{pattern: "*"}),
-		"block": g.i.block(context.Background(), "s1", &networkBlock{patterns: []string{"*"}}),
+		"mock":  g.i.mock(context.Background(), "s1", "T1", &networkMock{pattern: "*"}),
+		"block": g.i.block(context.Background(), "s1", "T1", &networkBlock{patterns: []string{"*"}}),
 	} {
 		if err == nil || !strings.Contains(err.Error(), "not now") {
 			t.Errorf("%s: %v", name, err)
@@ -238,7 +238,7 @@ func TestFetchStepEnds(t *testing.T) {
 	g.chrome.hold("s1")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- g.i.mock(ctx, "s1", &networkMock{pattern: "*/a"}) }()
+	go func() { done <- g.i.mock(ctx, "s1", "T1", &networkMock{pattern: "*/a"}) }()
 	eventually(t, "Fetch.enable", func() bool { return g.count("s1", "Fetch.enable") == 1 })
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
@@ -271,7 +271,7 @@ func TestFetchSessionEnds(t *testing.T) {
 
 	// One whose end nobody told of before it was used.
 	g.chrome.refuses(func(fakeCall) error { return rodcdp.ErrSessionNotFound })
-	if err := g.i.mock(context.Background(), "s3", &networkMock{pattern: "*"}); !errors.Is(err, rodcdp.ErrSessionNotFound) {
+	if err := g.i.mock(context.Background(), "s3", "T3", &networkMock{pattern: "*"}); !errors.Is(err, rodcdp.ErrSessionNotFound) {
 		t.Errorf("a mock on a session that is gone: %v", err)
 	}
 	g.i.mu.Lock()

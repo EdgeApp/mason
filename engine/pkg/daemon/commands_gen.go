@@ -260,7 +260,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 	}},
-	"clearNetworkMocks": {Name: "clearNetworkMocks", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Clears all network mocks and blocks.", Fields: []FieldSpec{
+	"clearNetworkMocks": {Name: "clearNetworkMocks", Scalar: "", ValueLess: true, Compound: false, FreeForm: false, Doc: "Clears all network mocks, blocks and holds; what is held goes on to its server.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
@@ -492,6 +492,17 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+	}},
+	"holdNetwork": {Name: "holdNetwork", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Holds the requests of the current browser tab, its frames and dedicated workers that match url and method: each waits, unsent, until releaseNetwork settles it. A request held for holdTimeoutMs goes on by itself, and none is left held by clearNetworkMocks or the end of the session. Of two holds that match a request the older takes it; a hold comes before blockNetwork and mockNetwork, which then meet a request that goes on. A WebSocket cannot be held. The browser (cdp) only; other drivers answer UNSUPPORTED.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "name", Type: "string", Doc: "The name waitForHeldRequest and releaseNetwork use"},
+		{Key: "url", Type: "string", Doc: "The request's URL pattern, as mockNetwork's url"},
+		{Key: "method", Type: "string", Doc: "Only this HTTP method; a CORS preflight is held only for OPTIONS"},
+		{Key: "count", Type: "string", Doc: "1 (the default) holds one request, all every one until releaseNetwork"},
+		{Key: "holdTimeoutMs", Type: "*int", Doc: "How long a request is held at most, in ms: 1 to 600000 (default 60000)"},
 	}},
 	"holdOn": {Name: "holdOn", Scalar: "text", BareField: "text", ValueLess: false, Compound: false, FreeForm: false, Doc: "Presses an element (at its point:, default the centre) or a point on the screen, holds it for duration, then releases: on the browser, Android and iOS.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
@@ -859,6 +870,17 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 		{Key: "key", Type: "string", Doc: "The key; escape (or esc) works on Android too (KEYCODE_ESCAPE), as in the browser and on the computer device, and on iOS with up, down, left and right (typeKey, iOS 17 or later)"},
+	}},
+	"releaseNetwork": {Name: "releaseNetwork", Scalar: "name", BareField: "name", ValueLess: false, Compound: false, FreeForm: false, Doc: "Settles the requests a hold has now, and answers {released}, how many it settled: continue sends them on, fulfill answers them with response, fail fails them with reason. With count all, the default, the hold ends too. It fails when the hold has no request, and says why. The browser (cdp) only; other drivers answer UNSUPPORTED.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "name", Type: "string", Doc: "The hold's name"},
+		{Key: "action", Type: "string", Doc: "continue (the default), fulfill or fail"},
+		{Key: "count", Type: "string", Doc: "all (the default), or 1 for the oldest request"},
+		{Key: "response", Type: "*NetworkResponseSpec", Doc: "With fulfill: the answer {status, headers, body}; status 200 to 599 (default 200)"},
+		{Key: "reason", Type: "string", Doc: "With fail: Chrome's Network.ErrorReason, such as ConnectionRefused (default Failed)"},
 	}},
 	"removeInitScript": {Name: "removeInitScript", Scalar: "name", BareField: "name", ValueLess: false, Compound: false, FreeForm: false, Doc: "Removes an init script by its name, from the next document on. The browser (cdp) only; other drivers answer UNSUPPORTED.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
@@ -1349,6 +1371,15 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 		{Key: "saveTo", Type: "string", Doc: "Directory to save downloaded file", Output: true},
 		{Key: "assertFilename", Type: "string", Doc: "Expected filename (optional)"},
+	}},
+	"waitForHeldRequest": {Name: "waitForHeldRequest", Scalar: "name", BareField: "name", ValueLess: false, Compound: false, FreeForm: false, Doc: "Waits until the hold has a request, and answers {url, method, headers, postData, postDataTruncated} of the oldest one it has now, or the one index names. It changes nothing, so it can be repeated. It fails at the timeout (default 30000 ms), and at once when the hold has ended. The data holds credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "name", Type: "string", Doc: "The hold's name"},
+		{Key: "index", Type: "int", Doc: "Which of the requests held now, 0 (the default) being the oldest"},
+		{Key: "output", Type: "string", Doc: "Variable that receives the data as JSON"},
 	}},
 	"waitForNetworkIdle": {Name: "waitForNetworkIdle", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Waits until the current browser tab, its frames and workers have had at most maxInflight requests running for idleMs, counted from the start of the step, and answers {idleMs, inflight, nextSeq}. WebSockets and event streams do not count. It fails at the timeout (default 30000 ms), naming the requests still running. The browser (cdp) only; other drivers answer UNSUPPORTED.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},

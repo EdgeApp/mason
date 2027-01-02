@@ -138,3 +138,25 @@ func TestIdempotencyWaitingRetryGetsALargeAnswer(t *testing.T) {
 		t.Errorf("%d bytes counted after it was forgotten", s.idem.bytes)
 	}
 }
+
+// A wait for a held request only reads, so a retry whose answer went reads
+// again. A release does not: its retry never releases twice.
+func TestIdempotencyOfTheHoldSteps(t *testing.T) {
+	for step, want := range map[string]int{"waitForHeldRequest": 2, "releaseNetwork": 1, "holdNetwork": 1} {
+		s := &Server{idem: newIdemCache(), idemGrace: idemGrace}
+		runs := 0
+		h := s.Idempotent(func(w http.ResponseWriter, _ *http.Request) {
+			runs++
+			_, _ = w.Write(make([]byte, idemMaxBytes+1))
+		})
+		for range 2 {
+			r := httptest.NewRequest(http.MethodPost, "/v1/devices/a/commands/"+step, nil)
+			r.SetPathValue("id", "a")
+			r.Header.Set(HeaderRequestID, "x")
+			h(httptest.NewRecorder(), r)
+		}
+		if runs != want {
+			t.Errorf("%s ran %d times, want %d", step, runs, want)
+		}
+	}
+}

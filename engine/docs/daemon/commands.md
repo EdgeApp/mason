@@ -30,7 +30,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`clearConsoleLogs`](#clearconsolelogs) | _none_ | Clears captured browser console logs. |
 | [`clearKeychain`](#clearkeychain) | _none_ | Clears keychain. |
 | [`clearNetworkLog`](#clearnetworklog) | — | Empties the browser session's network log and answers {nextSeq}, the seq the next entry gets. The browser (cdp) only; other drivers answer UNSUPPORTED. |
-| [`clearNetworkMocks`](#clearnetworkmocks) | _none_ | Clears all network mocks and blocks. |
+| [`clearNetworkMocks`](#clearnetworkmocks) | _none_ | Clears all network mocks, blocks and holds; what is held goes on to its server. |
 | [`clearState`](#clearstate) | `appId` | Clears the app's data: pm clear on Android, an uninstall and reinstall on iOS. A simulator reinstalls the app it has installed; a physical iPhone or iPad reinstalls the attach's app file, else the build installApp (url and appId) last installed on it, which the device's own hub keeps. With neither it fails, naming installApp. |
 | [`clickOn`](#clickon) | `point` | Clicks a mouse button on the computer, optionally after moving to a point. |
 | [`closeTab`](#closetab) | _none_ | Closes the current tab and switches to the previous one. |
@@ -52,6 +52,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`getNetworkLog`](#getnetworklog) | `output` | Answers the browser session's network log as data {entries, nextSeq, dropped, more?}: every request, response, failure and WebSocket event of its tabs, frames and workers, oldest first. nextSeq is the since that reads on from here; dropped counts entries the log no longer holds. One read answers at most 8 MB, then more is true. entries: false answers a mark: nextSeq one past the newest entry, and no entries. The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`grantPermissions`](#grantpermissions) | — | Grants browser permissions to the current page's origin (or origin:), all origins on a page without one such as about:blank. Takes Maestro and Permissions API names: clipboard-read (CDP clipboardReadWrite), clipboard-write (clipboardSanitizedWrite), camera (videoCapture), microphone (audioCapture), location (geolocation), notifications, persistent-storage (durableStorage), screen-wake-lock, accelerometer and the other sensors (sensors), and any CDP Browser.PermissionType by its own name; case, '-' and '_' do not matter. A clipboard grant also emulates focus on the page, which the Clipboard API needs. An unknown name fails, listing the known ones. |
 | [`hideKeyboard`](#hidekeyboard) | _none_ | Hides the keyboard. |
+| [`holdNetwork`](#holdnetwork) | — | Holds the requests of the current browser tab, its frames and dedicated workers that match url and method: each waits, unsent, until releaseNetwork settles it. A request held for holdTimeoutMs goes on by itself, and none is left held by clearNetworkMocks or the end of the session. Of two holds that match a request the older takes it; a hold comes before blockNetwork and mockNetwork, which then meet a request that goes on. A WebSocket cannot be held. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`holdOn`](#holdon) | `text` | Presses an element (at its point:, default the centre) or a point on the screen, holds it for duration, then releases: on the browser, Android and iOS. |
 | [`hoverOn`](#hoveron) | `text` | Moves the pointer onto an element (at its point:, default the centre) or a point on the screen without pressing, then waits duration: the browser and the computer device. A touch screen has no hover: Android and iOS answer UNSUPPORTED. |
 | [`inputRandom`](#inputrandom) | `type` | Generates random input. |
@@ -79,6 +80,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`pointerMove`](#pointermove) | `point` | Moves the pointer to a point in steps moves (default 1), pressed when pointerDown holds it: the browser only (CDP Input.dispatchMouseEvent mouseMoved with buttons 1 while held, or dispatchTouchEvent touchMove). A mouse moves without a press too, as a hover; a touch moves only while held. Other drivers answer UNSUPPORTED. |
 | [`pointerUp`](#pointerup) | `point` | Releases the pointer pointerDown holds, at a point or where it is: the browser only (CDP Input.dispatchMouseEvent mouseReleased, or dispatchTouchEvent touchEnd). It fails when nothing is held. Other drivers answer UNSUPPORTED. |
 | [`pressKey`](#presskey) | `key` | Presses a key. Native iOS supports LOCK and UNLOCK to set and verify screen lock state; UNLOCK does not bypass a passcode. On iOS (WebDriverAgent) up, down, left, right (or dpad_up, …) and escape (or esc) are hardware keys sent with XCUITest's typeKey, which needs iOS or iPadOS 17: an older device answers UNSUPPORTED for them. tab, enter, delete and space are typed into the focused field. |
+| [`releaseNetwork`](#releasenetwork) | `name` | Settles the requests a hold has now, and answers {released}, how many it settled: continue sends them on, fulfill answers them with response, fail fails them with reason. With count all, the default, the hold ends too. It fails when the hold has no request, and says why. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`removeInitScript`](#removeinitscript) | `name` | Removes an init script by its name, from the next document on. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`removeMedia`](#removemedia) | _none_ | Clears media added by addMedia (Android: MediaStore index). |
 | [`repeat`](#repeat) | — | Repeats steps. |
@@ -128,6 +130,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`uploadFile`](#uploadfile) | — | Sets files on a file input element. |
 | [`waitForAnimationToEnd`](#waitforanimationtoend) | — | Waits for animations. |
 | [`waitForDownload`](#waitfordownload) | `saveTo` | Waits for a browser download to complete. |
+| [`waitForHeldRequest`](#waitforheldrequest) | `name` | Waits until the hold has a request, and answers {url, method, headers, postData, postDataTruncated} of the oldest one it has now, or the one index names. It changes nothing, so it can be repeated. It fails at the timeout (default 30000 ms), and at once when the hold has ended. The data holds credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`waitForNetworkIdle`](#waitfornetworkidle) | — | Waits until the current browser tab, its frames and workers have had at most maxInflight requests running for idleMs, counted from the start of the step, and answers {idleMs, inflight, nextSeq}. WebSockets and event streams do not count. It fails at the timeout (default 30000 ms), naming the requests still running. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`waitForRequest`](#waitforrequest) | `url` | Waits for a specific network request to be made. |
 | [`waitForResponse`](#waitforresponse) | `url` | Waits for the response to a request of the current browser tab, its frames and workers, and answers {request, response}, or {request, failed}, as getNetworkLog's entries. With since, the request must be at or after it, so one already answered counts; without, any response that arrives after the step starts. A request that fails, also after its headers came, does not satisfy outcome response: the step waits on for a retry, and names the failures when it times out (default 30000 ms). The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED. |
@@ -588,7 +591,7 @@ await m.clearNetworkLog({ … })
 
 ## `clearNetworkMocks`
 
-Clears all network mocks and blocks.
+Clears all network mocks, blocks and holds; what is held goes on to its server.
 
 ```sh
 maestro-d clearNetworkMocks
@@ -1102,6 +1105,29 @@ await m.hideKeyboard()
 | `label` | `string` |  |
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+
+## `holdNetwork`
+
+Holds the requests of the current browser tab, its frames and dedicated workers that match url and method: each waits, unsent, until releaseNetwork settles it. A request held for holdTimeoutMs goes on by itself, and none is left held by clearNetworkMocks or the end of the session. Of two holds that match a request the older takes it; a hold comes before blockNetwork and mockNetwork, which then meet a request that goes on. A WebSocket cannot be held. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d holdNetwork --key value […]
+```
+```js
+await m.holdNetwork({ … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `name` | `string` | The name waitForHeldRequest and releaseNetwork use |
+| `url` | `string` | The request's URL pattern, as mockNetwork's url |
+| `method` | `string` | Only this HTTP method; a CORS preflight is held only for OPTIONS |
+| `count` | `1 | 'all' | WithVariable` | 1 (the default) holds one request, all every one until releaseNetwork |
+| `holdTimeoutMs` | `number` | How long a request is held at most, in ms: 1 to 600000 (default 60000) |
 
 ## `holdOn`
 
@@ -1831,6 +1857,31 @@ await m.pressKey({ key: '<key>', … })
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 | `key` | `string` | The key; escape (or esc) works on Android too (KEYCODE_ESCAPE), as in the browser and on the computer device, and on iOS with up, down, left and right (typeKey, iOS 17 or later) |
+
+## `releaseNetwork`
+
+Settles the requests a hold has now, and answers {released}, how many it settled: continue sends them on, fulfill answers them with response, fail fails them with reason. With count all, the default, the hold ends too. It fails when the hold has no request, and says why. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d releaseNetwork <name>
+maestro-d releaseNetwork --name <name> [--key value …]
+```
+```js
+await m.releaseNetwork('<name>')
+await m.releaseNetwork({ name: '<name>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `name` | `string` | The hold's name |
+| `action` | `'continue' | 'fulfill' | 'fail' | WithVariable` | continue (the default), fulfill or fail |
+| `count` | `1 | 'all' | WithVariable` | all (the default), or 1 for the oldest request |
+| `response` | `NetworkMockResponse` | With fulfill: the answer {status, headers, body}; status 200 to 599 (default 200) |
+| `reason` | `string` | With fail: Chrome's Network.ErrorReason, such as ConnectionRefused (default Failed) |
 
 ## `removeInitScript`
 
@@ -2967,6 +3018,29 @@ await m.waitForDownload({ saveTo: '<saveTo>', … })
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 | `saveTo` | `string` | Directory to save downloaded file Written on the device's host: fetched back from a hub. |
 | `assertFilename` | `string` | Expected filename (optional) |
+
+## `waitForHeldRequest`
+
+Waits until the hold has a request, and answers {url, method, headers, postData, postDataTruncated} of the oldest one it has now, or the one index names. It changes nothing, so it can be repeated. It fails at the timeout (default 30000 ms), and at once when the hold has ended. The data holds credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED.
+
+```sh
+maestro-d waitForHeldRequest <name>
+maestro-d waitForHeldRequest --name <name> [--key value …]
+```
+```js
+await m.waitForHeldRequest('<name>')
+await m.waitForHeldRequest({ name: '<name>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `name` | `string` | The hold's name |
+| `index` | `number` | Which of the requests held now, 0 (the default) being the oldest |
+| `output` | `string` | Variable that receives the data as JSON |
 
 ## `waitForNetworkIdle`
 

@@ -104,6 +104,15 @@ var commandOverrides = map[string]func(*Command){
 		setTSType(c, "since", "number | string")
 		setTSType(c, "outcome", "'response' | 'failed' | 'any'")
 	},
+	// maestro-d: a flow may write a variable for these too.
+	"holdNetwork": func(c *Command) {
+		setTSType(c, "count", "1 | 'all' | WithVariable")
+	},
+	"releaseNetwork": func(c *Command) {
+		setTSType(c, "action", "'continue' | 'fulfill' | 'fail' | WithVariable")
+		setTSType(c, "count", "1 | 'all' | WithVariable")
+		setTSType(c, "response", "NetworkMockResponse")
+	},
 	// Decoded by a helper (flow/trafficshape.go), which the AST walk does
 	// not follow: it takes a map of its fields, each optional.
 	"setTrafficShape": func(c *Command) { c.ValueLess = false },
@@ -817,7 +826,7 @@ func renderGoSource(cmds []Command) []byte {
 func renderTS(cmds []Command, types string) []byte {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "// %s\n\n", header)
-	fmt.Fprintf(&b, "import type { AIThresholds, Condition, DeviceEmulationKey, DeviceMediaFeaturesInput, NetworkLogEntryType, SafeAreaInsets, ScreenshotRegions, Selector, Step, TouchEmulation, WithVariable } from '%s'\n\n", types)
+	fmt.Fprintf(&b, "import type { AIThresholds, Condition, DeviceEmulationKey, DeviceMediaFeaturesInput, NetworkLogEntryType, NetworkMockResponse, SafeAreaInsets, ScreenshotRegions, Selector, Step, TouchEmulation, WithVariable } from '%s'\n\n", types)
 	for _, c := range cmds {
 		tn := paramsTypeName(c.Name)
 		if c.Doc != "" {

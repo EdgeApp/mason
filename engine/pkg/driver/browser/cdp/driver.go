@@ -832,9 +832,10 @@ func needsDownload(browserDir string) bool {
 func (d *Driver) Close() error {
 	d.closeOnce.Do(func() {
 		close(d.stopCh)
-		stuck := d.stuckName() != ""
-		d.netlog.close() // maestro-d: ends the steps that wait on it
-		d.recorder.stop()
+		stuckOn := d.stuckName()
+		stuck := stuckOn != ""
+		d.fetch.close()            // maestro-d: what is held is never sent (hold.go)
+		d.netlog.close()           // maestro-d: ends the steps that wait on it
 		d.closeCapture()           // maestro-d
 		d.discardRecording(!stuck) // maestro-d
 		// maestro-d: let go of a pointer or key a step left held, so the
@@ -844,14 +845,20 @@ func (d *Driver) Close() error {
 				log.Printf("[browser] close: %v", err)
 			}
 		}
+		// maestro-d: Browser.close ends the DevTools sessions first, and lets
+		// go of what is still paused.
+		unsafe := d.fetch.unsafeToClose(stuckOn)
+		d.recorder.stop()
 		var timedOut bool
-		if d.browser != nil {
+		if unsafe != "" {
+			log.Printf("[browser] close: the browser is killed, so that no held request goes out: %s", unsafe)
+		} else if d.browser != nil {
 			d.closeErr, timedOut = closeBounded(d.browser.Close, closeBrowserWait)
 		}
 		switch {
 		case d.ownsProfile:
 			removeProfile(d.launcher, true) // kills Chrome first
-		case (stuck || timedOut) && d.launcher != nil:
+		case (stuck || timedOut || unsafe != "") && d.launcher != nil:
 			d.launcher.Kill()
 		}
 		// maestro-d: Chrome writes to a caller's profile while it shuts

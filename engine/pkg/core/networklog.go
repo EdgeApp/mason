@@ -1,8 +1,8 @@
 package core
 
-// maestro-d: the network log of a browser session, which only the browser
-// driver keeps: the executor asks for this interface and answers
-// UNSUPPORTED for any other driver.
+// maestro-d: the network log of a browser session, and the requests held in
+// it, which only the browser driver has: the executor asks for these
+// interfaces and answers UNSUPPORTED for any other driver.
 
 import (
 	"encoding/json"
@@ -71,4 +71,41 @@ type NetworkIdleResult struct {
 // NetworkLogPosition is clearNetworkLog's data.
 type NetworkLogPosition struct {
 	NextSeq int64 `json:"nextSeq"`
+}
+
+// NetworkHolder is a driver that can hold its session's requests, for a later
+// step to settle.
+type NetworkHolder interface {
+	// HoldNetwork answers no data.
+	HoldNetwork(step *flow.HoldNetworkStep) *CommandResult
+	// WaitForHeldRequest answers a *HeldRequest, without the body that would
+	// take it over limit bytes.
+	WaitForHeldRequest(step *flow.WaitForHeldRequestStep, limit int) *CommandResult
+	// ReleaseNetwork answers a *NetworkReleaseResult.
+	ReleaseNetwork(step *flow.ReleaseNetworkStep) *CommandResult
+}
+
+// HeldRequest is waitForHeldRequest's data: the request as the page sent it.
+type HeldRequest struct {
+	URL      string            `json:"url"`
+	Method   string            `json:"method"`
+	Headers  map[string]string `json:"headers"`
+	PostData *string           `json:"postData,omitempty"`
+	// PostDataTruncated says that PostData was cut, or left out.
+	PostDataTruncated bool `json:"postDataTruncated,omitempty"`
+}
+
+// Size is the request's length in bytes of JSON.
+func (r *HeldRequest) Size() int {
+	data, err := json.Marshal(r)
+	if err != nil { // strings always encode
+		return 0
+	}
+	return len(data)
+}
+
+// NetworkReleaseResult is releaseNetwork's data.
+type NetworkReleaseResult struct {
+	// Released is how many requests the step settled.
+	Released int `json:"released"`
 }
