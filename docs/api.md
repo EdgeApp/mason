@@ -6665,8 +6665,14 @@ exists.
 **`GET /api/v2/test-machines/:id/logs?after=<seq>`** answers the init
 script's combined output after a chunk: `{state, chunks: [{seq, at,
 data}], done}`. `done` is true once no more output can come. The master
-keeps 4 MiB per machine; past that one line says so and the rest is
-dropped.
+writes output every 250 ms, so a chunk holds what came in that time, and a
+running script's output is read at most that late. All of it is there once
+the machine is `ready` or `init-failed`. The exception is a master that
+cannot write, as on a full disk: it tries again every 2 s, all output can be
+that late meanwhile, and `done` does not wait for it, so a log that is
+`done` can still lack output. A master that dies loses what it had not
+written. The master keeps 4 MiB per machine; past that
+one line says so and the rest is dropped.
 
 **`DELETE /api/v2/test-machines/:id`** answers 202 with the machine,
 `destroying`. The provider destroys it, and the row becomes `destroyed`.

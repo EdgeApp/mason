@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- fixed: The master no longer freezes while test machines' init scripts print. It wrote each line to its database with a commit of its own, which waits for the disk, so that on a disk that takes 40 ms for it 3,000 lines stopped everything else, TLS handshakes and nodes' links included, for two minutes. It now writes what came in 250 ms, of all machines, at once. `mason machine logs --follow` shows a line at most that much later. See `docs/api.md` section 20.
 - fixed: An iPhone no longer fails on another iPhone's error. All iPhones of one Apple team and iOS version wrote one WebDriverAgent start log, so a working phone could read a broken one's `Timed out waiting for all destinations` and be taken out of the pool. Each phone now has its own, `logs/runner-<udid>.log` (EdgeApp/mason#67).
 - fixed: Two iPhones of one Apple team and iOS version that both need WebDriverAgent built no longer build it at the same time in one directory, where the second could fail with an error that was not its own. The second waits for the first's build and uses it, or fails with it when the reason, such as signing, is the same for both (EdgeApp/mason#67).
 - fixed: A phone whose preparation failed or is still running is listed `"ready": false`, in every listing and answer, with the reason in `prep` as before. It used to be listed `ready` while nothing could run on it (EdgeApp/mason#67).

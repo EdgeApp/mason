@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import {
+  copyFileSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { connect, createServer, type Socket } from 'node:net'
@@ -40,6 +49,8 @@ import {
   MachineRefusal,
   OUTPUT_BYTES,
   OUTPUT_CUT,
+  OUTPUT_FLUSH_MS,
+  OUTPUT_RETRY_MS,
   TestMachines,
   undialable,
   type MachineRow,
@@ -161,22 +172,28 @@ interface Rig {
 }
 
 const rigs: Rig[] = []
+/** The directories of database files. */
+const databases: string[] = []
 afterEach(async () => {
   for (const rig of rigs.splice(0)) {
     await rig.machines.stop()
     await rig.machine.close()
+    rig.database.db.close()
   }
+  for (const dir of databases.splice(0)) rmSync(dir, { recursive: true })
 })
 
 async function rig(
   options: Partial<TestMachinesOptions> & {
     dollars?: number
     onSleep?: (clock: { now: number }) => void
+    /** The master's database; one in memory when absent. */
+    db?: DatabaseSync
   } = {},
 ): Promise<Rig> {
   const clock = { now: Date.UTC(2026, 11, 2, 12) }
   const database = new MasterDatabase(
-    new DatabaseSync(':memory:'),
+    options.db ?? new DatabaseSync(':memory:'),
     () => clock.now,
   )
   const machine = new FakeMachine()
@@ -248,6 +265,107 @@ const output = (r: Rig, id: string): string =>
     .logs(localOperator, id, 0)
     .chunks.map((chunk) => chunk.data)
     .join('')
+
+/** An init script under way: each call is one SSH packet, or the script's end. */
+class PrintingScript extends EventEmitter {
+  readonly stderr = new EventEmitter()
+  print(text: string): void {
+    this.emit('data', Buffer.from(text))
+  }
+  printError(text: string): void {
+    this.stderr.emit('data', Buffer.from(text))
+  }
+  /** Ends it; without a code, as a connection that is lost does. */
+  finish(code?: number): void {
+    if (code != null) this.emit('exit', code)
+    this.emit('close')
+  }
+  end(): void {}
+  signal(): void {}
+  close(): void {}
+}
+
+/**
+ * Connections whose init scripts print when a test says so, so that any
+ * number of packets comes in one turn of the event loop. Every other command
+ * exits 0.
+ */
+class PrintingOnward {
+  readonly scripts = new Map<string, PrintingScript>()
+  use = async <T>(
+    target: OnwardTarget,
+    body: (client: SshClient) => Promise<T>,
+  ): Promise<T> =>
+    await body({
+      exec: (
+        command: string,
+        opened: (error: undefined, stream: PrintingScript) => void,
+      ) => {
+        const script = new PrintingScript()
+        opened(undefined, script)
+        if (command.endsWith("bash -l -c '/root/.mason-init'"))
+          this.scripts.set(target.id, script)
+        else setImmediate(() => script.finish(0))
+      },
+    } as unknown as SshClient)
+  close = (id: string): void => this.scripts.get(id)?.finish()
+  closeAll = (): void => {
+    for (const script of this.scripts.values()) script.finish()
+  }
+}
+
+interface PrintingRig extends Rig {
+  file: string
+  /** Makes a machine and waits until its script runs. */
+  running(): Promise<{ id: string; script: PrintingScript }>
+  /** How many transactions the database file has taken. */
+  commits(): number
+}
+
+/** A rig on a database file, over `PrintingOnward`. */
+async function printingRig(
+  options: Parameters<typeof rig>[0] = {},
+): Promise<PrintingRig> {
+  const dir = mkdtempSync(path.join(tmpdir(), 'mason-init-output-'))
+  databases.push(dir)
+  const file = path.join(dir, 'master.sqlite')
+  const db = new DatabaseSync(file)
+  // No checkpoint: the -wal file keeps every commit's mark.
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0')
+  const onward = new PrintingOnward()
+  const r = await rig({
+    db,
+    onward: onward as unknown as OnwardConnections,
+    ...options,
+  })
+  r.provider.ids = ['p-1', 'p-2']
+  return Object.assign(r, {
+    file,
+    running: async () => {
+      const { id } = await r.machines.create(
+        lease,
+        body({ initScript: '#!/bin/bash\n' }),
+      )
+      await until(() => onward.scripts.has(id), 'the script')
+      return { id, script: onward.scripts.get(id)! }
+    },
+    commits: () => walCommits(`${file}-wal`),
+  })
+}
+
+/** The commits in a `-wal` file: its frames that carry the database's size. */
+function walCommits(file: string): number {
+  const wal = readFileSync(file)
+  const frame = 24 + wal.readUInt32BE(8)
+  let commits = 0
+  for (let at = 32; at + frame <= wal.length; at += frame)
+    if (wal.readUInt32BE(at + 4) !== 0) commits++
+  return commits
+}
+
+/** A machine's rows of output. */
+const chunksOf = (r: Rig, id: string): string[] =>
+  r.machines.logs(localOperator, id, 0).chunks.map((chunk) => chunk.data)
 
 /** A machine bootstrapped with fresh keys, and the onward target that reaches it. */
 async function onwardMachine(): Promise<{
@@ -1734,6 +1852,296 @@ describe('Test machines', function () {
       await assert.rejects(
         r.machines.connect(id, async () => await Promise.resolve(1)),
         /is not ready/,
+      )
+    })
+  })
+
+  describe('init output', () => {
+    it('takes 2,000 packets in one turn without a commit, then writes them in one', async () => {
+      const r = await printingRig()
+      const { id, script } = await r.running()
+      const before = r.commits()
+      const lines = Array.from({ length: 2000 }, (_, i) => `line ${i}\n`)
+      for (const line of lines) script.print(line)
+      assert.equal(r.commits() - before, 0)
+      await until(() => r.commits() > before, 'the write')
+      assert.equal(r.commits() - before, 1)
+      assert.deepEqual(chunksOf(r, id), [lines.join('')])
+    })
+
+    it('writes what waits for two machines in one commit', async () => {
+      const r = await printingRig()
+      const one = await r.running()
+      const two = await r.running()
+      const before = r.commits()
+      one.script.print('one\n')
+      two.script.print('two\n')
+      await until(() => r.commits() > before, 'the write')
+      assert.equal(r.commits() - before, 1)
+      assert.equal(output(r, one.id), 'one\n')
+      assert.equal(output(r, two.id), 'two\n')
+    })
+
+    it('keeps the order of stdout and stderr over several writes', async () => {
+      const r = await printingRig()
+      const { id, script } = await r.running()
+      for (const part of ['a', 'b', 'c']) {
+        const before = r.commits()
+        script.print(`${part}1\n`)
+        script.printError(`${part}2\n`)
+        script.print(`${part}3\n`)
+        await until(() => r.commits() > before, 'the write')
+      }
+      const { chunks } = r.machines.logs(lease, id, 0)
+      assert.deepEqual(
+        chunks.map(({ seq, data }) => [seq, data]),
+        [
+          [1, 'a1\na2\na3\n'],
+          [2, 'b1\nb2\nb3\n'],
+          [3, 'c1\nc2\nc3\n'],
+        ],
+      )
+    })
+
+    it('cuts at 4 MiB over many packets and writes, and says so once, in a chunk of its own', async () => {
+      const r = await printingRig()
+      const { id, script } = await r.running()
+      const packet = 'x'.repeat(1023) + '\n'
+      for (let i = 0; i < 2000; i++) script.print(packet)
+      const before = r.commits()
+      await until(() => r.commits() > before, 'the first write')
+      for (let i = 0; i < 3000; i++) script.print(packet)
+      script.finish(0)
+      await until(() => state(r, id).state === 'ready', 'ready')
+      const chunks = chunksOf(r, id)
+      assert.deepEqual(
+        chunks.map((chunk) => chunk.length),
+        [2000 * 1024, OUTPUT_BYTES - 2000 * 1024, OUTPUT_CUT.length],
+      )
+      assert.equal(chunks[2], OUTPUT_CUT)
+    })
+
+    for (const [name, code, end] of [
+      ['ready', 0, 'ready'],
+      ['init-failed', 3, 'init-failed'],
+      ['init-failed when its connection is lost', undefined, 'init-failed'],
+    ] as const)
+      it(`has all output written before a machine is ${name}`, async () => {
+        const r = await printingRig()
+        const { id, script } = await r.running()
+        script.print('the last line\n')
+        assert.equal(r.machines.logs(lease, id, 0).done, false)
+        let seen: string[] | undefined
+        // Reads at the very statement that sets the end state.
+        r.database.db.function('at_end', () => {
+          seen = chunksOf(r, id)
+          return 0
+        })
+        r.database.db.exec(
+          `CREATE TEMP TRIGGER ended BEFORE UPDATE OF state ON test_machines WHEN NEW.state='${end}' BEGIN SELECT at_end(); END`,
+        )
+        script.finish(code)
+        await until(() => state(r, id).state === end, end)
+        assert.deepEqual(seen, ['the last line\n'])
+        assert.equal(r.machines.logs(lease, id, 0).done, true)
+      })
+
+    it('is not done while the output of a machine destroyed in its script waits', async () => {
+      const r = await printingRig()
+      const { id, script } = await r.running()
+      script.print('before the end\n')
+      const destroyed = r.machines.destroy(lease, id)
+      const logs = r.machines.logs(lease, id, 0)
+      assert.equal(logs.state, 'destroying')
+      assert.equal(logs.done, false)
+      await destroyed
+      await until(() => r.machines.logs(lease, id, 0).done, 'done')
+      assert.equal(output(r, id), 'before the end\n')
+    })
+
+    it('writes what waits as the master stops', async () => {
+      const r = await printingRig()
+      const { id, script } = await r.running()
+      script.print('said before the stop\n')
+      await r.machines.stop()
+      assert.equal(output(r, id), 'said before the stop\n')
+      script.print('said after it\n')
+      assert.equal(output(r, id), 'said before the stop\n')
+    })
+
+    it('keeps each write whole when the master dies between two', async () => {
+      const r = await printingRig()
+      const { id, script } = await r.running()
+      const before = r.commits()
+      script.print('one\n')
+      script.print('two\n')
+      await until(() => r.commits() > before, 'the write')
+      script.print('three\n')
+      // What a killed master leaves: its files as they are now.
+      const dead = path.join(path.dirname(r.file), 'dead.sqlite')
+      copyFileSync(r.file, dead)
+      copyFileSync(`${r.file}-wal`, `${dead}-wal`)
+      const next = await rig({ db: new DatabaseSync(dead) })
+      next.machines.start()
+      assert.equal(state(next, id).state, 'init-failed')
+      const logs = next.machines.logs(lease, id, 0)
+      assert.deepEqual(
+        logs.chunks.map((chunk) => chunk.data),
+        ['one\ntwo\n'],
+      )
+      assert.equal(logs.done, true)
+    })
+
+    it('keeps output it cannot write for the next try, and says so once', async () => {
+      const logged: string[] = []
+      const r = await printingRig({ log: (line) => logged.push(line) })
+      const { id, script } = await r.running()
+      const write = r.database.transaction.bind(r.database)
+      const fails: number[] = []
+      r.database.transaction = (): never => {
+        fails.push(performance.now())
+        throw new Error('disk full')
+      }
+      script.print('one\n')
+      await until(() => fails.length >= 2, 'two failed writes')
+      // Less a timer's rounding.
+      assert(fails[1]! - fails[0]! >= OUTPUT_RETRY_MS - 5)
+      script.print('two\n')
+      r.database.transaction = write
+      await until(() => output(r, id) !== '', 'the write')
+      assert.equal(output(r, id), 'one\ntwo\n')
+      const said = (): string[] =>
+        logged.filter((line) => line.includes('init output'))
+      const kept =
+        'The init output of test machines could not be written, and is kept for the next try: disk full'
+      assert.deepEqual(said(), [kept])
+      // A write has worked since: the next failure is said again.
+      r.database.transaction = (): never => {
+        throw new Error('disk full')
+      }
+      script.print('three\n')
+      await until(() => said().length === 2, 'the second line')
+      assert.deepEqual(said(), [kept, kept])
+      r.database.transaction = write
+    })
+
+    it('in a full database, writes the output that fits, and `done` does not wait for the one that does not', async () => {
+      const logged: string[] = []
+      const r = await printingRig({ log: (line) => logged.push(line) })
+      const large = await r.running()
+      const small = await r.running()
+      const { page_count: pages } = r.database.db
+        .prepare('PRAGMA page_count')
+        .get() as { page_count: number }
+      r.database.db.exec(`PRAGMA max_page_count=${pages + 50}`)
+      const text = 'x'.repeat(3_000_000)
+      large.script.print(text)
+      small.script.print('fits\n')
+      await until(() => output(r, small.id) !== '', 'the small write')
+      assert.equal(output(r, small.id), 'fits\n')
+      assert.deepEqual(
+        logged.filter((line) => line.includes('init output')),
+        [
+          'The init output of test machines could not be written, and is kept for the next try: database or disk is full',
+        ],
+      )
+      large.script.finish(0)
+      await until(() => state(r, large.id).state === 'ready', 'ready')
+      const { chunks, done } = r.machines.logs(lease, large.id, 0)
+      assert.deepEqual([chunks, done], [[], true])
+      r.database.db.exec('PRAGMA max_page_count=1000000')
+      await until(() => output(r, large.id) !== '', 'the large write')
+      assert.equal(output(r, large.id), text)
+    })
+
+    it('waits with `done` for output not tried yet, while that of another machine does not fit', async () => {
+      const r = await printingRig()
+      const large = await r.running()
+      const small = await r.running()
+      const { page_count: pages } = r.database.db
+        .prepare('PRAGMA page_count')
+        .get() as { page_count: number }
+      r.database.db.exec(`PRAGMA max_page_count=${pages + 50}`)
+      large.script.print('x'.repeat(3_000_000))
+      small.script.print('one\n')
+      await until(() => output(r, small.id) !== '', 'the small write')
+      small.script.print('two\n')
+      const destroyed = r.machines.destroy(lease, small.id)
+      const logs = r.machines.logs(lease, small.id, 0)
+      assert.equal(logs.state, 'destroying')
+      assert.equal(logs.done, false)
+      await destroyed
+      await until(() => r.machines.logs(lease, small.id, 0).done, 'done')
+      assert.equal(output(r, small.id), 'one\ntwo\n')
+    })
+
+    it('stops in a full database with the output that fits written', async () => {
+      const logged: string[] = []
+      const r = await printingRig({ log: (line) => logged.push(line) })
+      const large = await r.running()
+      const small = await r.running()
+      const { page_count: pages } = r.database.db
+        .prepare('PRAGMA page_count')
+        .get() as { page_count: number }
+      r.database.db.exec(`PRAGMA max_page_count=${pages + 50}`)
+      large.script.print('x'.repeat(3_000_000))
+      small.script.print('fits\n')
+      await r.machines.stop()
+      assert.equal(output(r, small.id), 'fits\n')
+      assert.equal(output(r, large.id), '')
+      assert.deepEqual(
+        logged.filter((line) => line.includes('init output')),
+        [
+          'The last init output of test machines could not be written, and is lost: database or disk is full',
+        ],
+      )
+    })
+
+    it('tries once, not once a machine, while another connection holds the database', async () => {
+      const r = await printingRig()
+      const one = await r.running()
+      const two = await r.running()
+      const write = r.database.transaction.bind(r.database)
+      let tries = 0
+      r.database.transaction = <T>(body: () => T): T => {
+        tries++
+        return write(body)
+      }
+      const other = new DatabaseSync(r.file)
+      try {
+        other.exec('BEGIN IMMEDIATE')
+        one.script.print('one\n')
+        two.script.print('two\n')
+        await until(() => tries > 0, 'the try')
+        assert.equal(tries, 1)
+        other.exec('ROLLBACK')
+      } finally {
+        other.close()
+      }
+      await until(() => output(r, two.id) !== '', 'the write')
+      assert.equal(tries, 2)
+      assert.equal(output(r, one.id), 'one\n')
+      assert.equal(output(r, two.id), 'two\n')
+    })
+
+    it('stops when the last output cannot be written, says it is lost, and tries no more', async () => {
+      const logged: string[] = []
+      const r = await printingRig({ log: (line) => logged.push(line) })
+      const { id, script } = await r.running()
+      const write = r.database.transaction.bind(r.database)
+      r.database.transaction = (): never => {
+        throw new Error('disk full')
+      }
+      script.print('one\n')
+      await r.machines.stop()
+      r.database.transaction = write
+      await delay(2 * OUTPUT_FLUSH_MS)
+      assert.equal(output(r, id), '')
+      assert.deepEqual(
+        logged.filter((line) => line.includes('init output')),
+        [
+          'The last init output of test machines could not be written, and is lost: disk full',
+        ],
       )
     })
   })

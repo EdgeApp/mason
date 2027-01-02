@@ -420,6 +420,18 @@ func TestInitScriptRefused(t *testing.T) {
 		t.Errorf("message %q", m)
 	}
 
+	// withdrawn waits until the other tab has had n more adds, and no longer
+	// has the script: its removal may take a second call, for the number the
+	// add's answer gives.
+	adds := func() int {
+		return len(slices.DeleteFunc(g.methods("s2"), func(m string) bool { return m != "Page.addScriptToEvaluateOnNewDocument" }))
+	}
+	start := adds()
+	withdrawn := func(n int) {
+		t.Helper()
+		eventually(t, "the withdrawal", func() bool { return adds() == start+n && !strings.Contains(g.names("s2"), "c") })
+	}
+
 	// The current tab crashes: before the add, and while it waits.
 	g.refuses(func(c fakeCall) error {
 		if c.SessionID == "s1" {
@@ -428,6 +440,7 @@ func TestInitScriptRefused(t *testing.T) {
 		return nil
 	})
 	failed(t, g.d.AddInitScript(addStep(0), markerNamed("c", "c")), "open a page in it first (openLink)")
+	withdrawn(1)
 	g.refuses(nil)
 	g.hold("s1")
 	result := make(chan *core.CommandResult, 1)
@@ -436,10 +449,7 @@ func TestInitScriptRefused(t *testing.T) {
 	eventually(t, "the add", func() bool { return len(g.methods("s1")) > before })
 	g.d.netlog.targetCrashed("T1")
 	failed(t, <-result, "open a page in it first (openLink)")
-	eventually(t, "the withdrawal", func() bool {
-		calls := g.methods("s2") // the last tab it goes to
-		return calls[len(calls)-1] == "Page.removeScriptToEvaluateOnNewDocument"
-	})
+	withdrawn(2)
 	before = len(g.methods("*"))
 	failed(t, g.d.AddInitScript(addStep(0), markerNamed("c", "c")), "open a page in it first (openLink)")
 	if len(g.methods("*")) != before {
