@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- added: A phone that is listed and cannot be used carries `fault` in every listing: `untrusted`, `unreachable` or `other`. Mason's engine lists it under the name, model and OS version it had when it last worked, also after an engine restart; they are kept in `restarts.json`, beside `leases.json`. See `engine/docs/daemon/hub.md` (A phone that does not answer) (EdgeApp/mason#186).
+- fixed: An iPhone that is attached and no longer answers is listed with its real error, `connected (not answering: …)`. It used to be listed as not paired, which sent people to unlock and trust a phone that was already trusted (EdgeApp/mason#186).
 - fixed: An iPhone no longer fails on another iPhone's error. All iPhones of one Apple team and iOS version wrote one WebDriverAgent start log, so a working phone could read a broken one's `Timed out waiting for all destinations` and be taken out of the pool. Each phone now has its own, `logs/runner-<udid>.log` (EdgeApp/mason#67).
 - fixed: Two iPhones of one Apple team and iOS version that both need WebDriverAgent built no longer build it at the same time in one directory, where the second could fail with an error that was not its own. The second waits for the first's build and uses it, or fails with it when the reason, such as signing, is the same for both (EdgeApp/mason#67).
 - fixed: A phone whose preparation failed or is still running is listed `"ready": false`, in every listing and answer, with the reason in `prep` as before. It used to be listed `ready` while nothing could run on it (EdgeApp/mason#67).

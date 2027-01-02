@@ -1296,6 +1296,7 @@ func (s *Server) annotate(devs []daemon.DeviceInfo) {
 			// Booting for a selector lease, or still being released.
 			d.Available = false
 		}
+		s.restarts.fill(d)
 		// Preparing, failed or under a probe hold: not available.
 		s.annotatePrep(d)
 		s.annotateForward(d)

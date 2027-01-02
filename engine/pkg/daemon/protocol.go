@@ -20,6 +20,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/cloudprov"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/executor"
+	"github.com/devicelab-dev/maestro-runner/pkg/phonestate"
 	"github.com/devicelab-dev/maestro-runner/pkg/report"
 )
 
@@ -544,6 +545,11 @@ type DeviceInfo struct {
 	// Ready is whether a run could use the device now. A hub that prepares
 	// its devices answers false while Prep's State is not ready.
 	Ready bool `json:"ready"`
+	// Fault is why a phone that is listed and not ready cannot be used:
+	// untrusted (somebody has to unlock it and trust the computer),
+	// unreachable (it is attached and does not answer) or other. State has
+	// the words.
+	Fault phonestate.Fault `json:"fault,omitempty"`
 	// BootedBy is "daemon" for devices this daemon booted, "external" for
 	// everything else.
 	BootedBy string `json:"bootedBy,omitempty"`
