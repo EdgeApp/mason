@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- fixed: On Android, the first step of a session that looks for an element ends when its element is found. It used to wait for a read of the phone's whole log, in which Mason looks for a Flutter app, for up to 10 seconds on a phone with a large log. The read now takes a third of the time there, may end after the step, happens once, and is ended by `launchApp`, a detach and the daemon's stop. The same goes for iOS simulators (EdgeApp/mason#196).
 - fixed: An iPhone no longer fails on another iPhone's error. All iPhones of one Apple team and iOS version wrote one WebDriverAgent start log, so a working phone could read a broken one's `Timed out waiting for all destinations` and be taken out of the pool. Each phone now has its own, `logs/runner-<udid>.log` (EdgeApp/mason#67).
 - fixed: Two iPhones of one Apple team and iOS version that both need WebDriverAgent built no longer build it at the same time in one directory, where the second could fail with an error that was not its own. The second waits for the first's build and uses it, or fails with it when the reason, such as signing, is the same for both (EdgeApp/mason#67).
 - fixed: A phone whose preparation failed or is still running is listed `"ready": false`, in every listing and answer, with the reason in `prep` as before. It used to be listed `ready` while nothing could run on it (EdgeApp/mason#67).

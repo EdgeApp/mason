@@ -190,3 +190,54 @@ func TestSocketForward_Close(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// OpenPortForward is the same forward, of a path of the caller's to a port of
+// the device.
+func TestOpenPortForward(t *testing.T) {
+	fail := ""
+	calls := recordADB(t, &fail)
+	d, path := forwardDevice(t)
+	forward := "-s " + d.serial + " forward localfilesystem:" + path + " tcp:54321"
+	remove := "-s " + d.serial + " forward --remove localfilesystem:" + path
+	if err := os.WriteFile(path, nil, 0o600); err != nil { // left by a killed process
+		t.Fatal(err)
+	}
+	end, err := d.OpenPortForward(context.Background(), path, 54321)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := end(); err != nil {
+		t.Error(err)
+	}
+	if want := []string{remove, forward, remove}; !slices.Equal(*calls, want) {
+		t.Errorf("adb ran %q, want %q", *calls, want)
+	}
+	fail = "tcp:54321"
+	if _, err := d.OpenPortForward(context.Background(), path, 54321); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Errorf("got %v", err)
+	}
+}
+
+// An adb killed while it opens a forward may have made it: both it and the
+// file go at once.
+func TestOpenPortForward_CutOff(t *testing.T) {
+	prev := execCommandContext
+	t.Cleanup(func() { execCommandContext = prev })
+	d, path := forwardDevice(t)
+	removed := 0
+	execCommandContext = func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+		if slices.Contains(args, "--remove") {
+			removed++
+			return exec.CommandContext(ctx, "true")
+		}
+		return exec.CommandContext(ctx, "sh", "-c", `: >"$0"; exec sleep 30`, path)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := d.OpenPortForward(ctx, path, 54321); err == nil {
+		t.Error("opened with a killed adb")
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) || removed != 1 {
+		t.Errorf("the socket's file: %v; %d removals", err, removed)
+	}
+}
