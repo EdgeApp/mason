@@ -24,3 +24,10 @@ export function newestGraph(
       .get(project, branch)
   return row == null ? undefined : (JSON.parse(String(row.graph)) as Graph)
 }
+
+/** SQL for the key of the graph that {@link newestGraph} answers, for the branch of a row of `graphs` named `row`. */
+export const newestGraphKey = (row: string): string => {
+  const newest = (where: string): string =>
+    `(SELECT n.key FROM graphs n WHERE n.project_id=${row}.project_id AND n.branch=${row}.branch${where} ORDER BY n.created DESC LIMIT 1)`
+  return `COALESCE(${newest(' AND n.app_id IS NULL')},${newest('')})`
+}

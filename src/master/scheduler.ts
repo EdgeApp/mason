@@ -66,7 +66,7 @@ import { REPLACED, TIMED_OUT, type CommitStatuses } from './commitStatuses.js'
 import type { MasterDatabase } from './database.js'
 import { allowRole } from './permissions.js'
 import { Forbidden, type Actor } from './roles.js'
-import type { Jobs, JobView } from './jobs.js'
+import { pushedAgain, type Jobs, type JobView } from './jobs.js'
 import type { MirrorBranch, Mirrors } from './mirrors.js'
 import { IN_PROCESS, type NodeRecord, type NodeRegistry } from './nodes.js'
 import type { Project, Projects } from './projects.js'
@@ -103,7 +103,13 @@ const terminalJob = [
   'timed_out',
   'interrupted',
 ]
+const anyJob = ['queued', 'running', ...terminalJob]
 const failures = ['failed', 'timed_out', 'interrupted']
+/** Why a run ended whose workflow its trigger does not start. */
+const noTrigger = (workflow: string, trigger: string): string =>
+  `Workflow ${workflow} has no ${trigger} trigger`
+/** How the run ends that only read a push's Masonfile, where `build` has no push trigger. */
+export const SETUP_ONLY = noTrigger('build', 'push')
 /** Extra time past a stage's own timeout before the master gives up on a silent worker. */
 const GRACE_MS = 60_000
 
@@ -398,6 +404,24 @@ export interface Hold {
   until: number
 }
 
+/**
+ * Whether a run that has no graph yet will land in the concurrency group of
+ * `job`, another run of its workflow. What a custom group's name will be,
+ * or another workflow's group, is not known before.
+ */
+function sharesGroup(other: Row, job: Row, group: string): boolean {
+  return (
+    other.workflow === job.workflow &&
+    (group === 'workflow' ||
+      group === 'project' ||
+      (group === 'branch' && other.branch === job.branch))
+  )
+}
+
+/** The project's runs of these states that are newer than one, found by state and age. */
+const newerRuns = (states: string[]): string =>
+  `SELECT workflow,branch FROM jobs WHERE status IN ('${states.join("','")}') AND created>=? AND (created>? OR id>?) AND +project_id=?`
+
 /** A stage's placement priority; graphs recorded before stages had one mean 0. */
 export function stagePriority(stage: GraphStage): number {
   return stage.priority ?? 0
@@ -659,6 +683,10 @@ export class Scheduler {
   /** The current scheduling pass's view of the workers, once a stage needs it. */
   private passView: PassView | undefined
   private inPass = false
+  /** Each project's graphs that its branches' newest rows name, by key: a graph's row never changes. */
+  private readonly newest = new Map<number, Map<string, Graph>>()
+  /** The stages' priorities of the workflows that active runs have, by graph key and workflow. */
+  private priorities = new Map<string, Map<string, number>>()
   /** Writes each waiting stage's placement steps, and setup's, to its log. */
   readonly placement = new PlacementTracker((job, stage, text) => {
     this.appendLog(job, stage, text)
@@ -764,7 +792,7 @@ export class Scheduler {
     this.inPass = true
     this.passView = undefined
     try {
-      for (const job of jobs) {
+      for (const job of this.inOrder(jobs)) {
         try {
           await this.advance(job)
         } catch (error) {
@@ -779,6 +807,53 @@ export class Scheduler {
       this.inPass = false
       this.passView = undefined
     }
+  }
+
+  /**
+   * The order runs are placed in: the oldest first, but one whose every
+   * waiting stage has a priority below 0 after all the others.
+   */
+  private inOrder(jobs: Row[]): Row[] {
+    const known = this.priorities
+    this.priorities = new Map()
+    const low = new Set<Row>()
+    // The runs with stages on both sides of 0, which their waiting stages decide.
+    const mixed = new Map<Row, Map<string, number>>()
+    for (const job of jobs) {
+      if (job.graph_key == null) continue
+      const key = `${String(job.graph_key)} ${String(job.workflow)}`
+      let priorities = this.priorities.get(key) ?? known.get(key)
+      if (priorities == null)
+        priorities = new Map(
+          // An approval takes no machine.
+          this.workflowOf(job)
+            ?.workflow.stages.filter((stage) => stage.kind !== 'approval')
+            .map((stage) => [stage.name, stagePriority(stage)]),
+        )
+      this.priorities.set(key, priorities)
+      const all = [...priorities.values()]
+      if (!all.some((priority) => priority < 0)) continue
+      if (all.every((priority) => priority < 0)) low.add(job)
+      else mixed.set(job, priorities)
+    }
+    if (mixed.size > 0) {
+      const begun = new Set(
+        this.db
+          .prepare(
+            "SELECT job_id,name FROM job_stages WHERE job_id IN (SELECT value FROM json_each(?)) AND status<>'queued'",
+          )
+          .all(JSON.stringify([...mixed.keys()].map((job) => String(job.id))))
+          .map((row) => `${String(row.job_id)} ${String(row.name)}`),
+      )
+      for (const [job, priorities] of mixed) {
+        const waiting = [...priorities].filter(
+          ([name]) => !begun.has(`${String(job.id)} ${name}`),
+        )
+        if (waiting.length > 0 && waiting.every(([, priority]) => priority < 0))
+          low.add(job)
+      }
+    }
+    return [...jobs.filter((job) => !low.has(job)), ...low]
   }
 
   // ── Jobs ──────────────────────────────────────────────────────────────
@@ -977,10 +1052,16 @@ export class Scheduler {
       return
     }
     const key = this.graphKey(job, commit!)
-    if (this.graph(key) != null)
-      this.db
-        .prepare('UPDATE jobs SET graph_key=? WHERE id=?')
-        .run(key, String(job.id))
+    const stored = this.graph(key)
+    if (stored != null)
+      this.options.master.transaction(() => {
+        this.db
+          .prepare('UPDATE jobs SET graph_key=? WHERE id=?')
+          .run(key, String(job.id))
+        // No setup runs, which would start them: another commit's may have replaced their runs.
+        if (pushedAgain(job))
+          this.pushWorkflows({ ...job, commit_sha: commit! }, stored)
+      })
     // The setup, which never awaits, probes the branches listed here.
     else if (this.wantsProbe(job, project, commit!))
       try {
@@ -1421,19 +1502,34 @@ export class Scheduler {
         String(job.commit_sha),
         graph,
       )
-    if (job.trigger === 'push' && job.workflow === 'build')
-      for (const workflow of graph.workflows)
-        if (
-          workflow.name !== 'build' &&
-          workflow.triggers.some((trigger) =>
-            pushAllows(trigger, String(job.branch)),
-          )
+    this.pushWorkflows(job, graph)
+  }
+
+  /**
+   * The runs of a push's other workflows, once its `build` has its graph.
+   * They are as old as the push, so that two pushes keep their order
+   * whichever setup ends first.
+   */
+  private pushWorkflows(job: Row, graph: Graph): void {
+    if (job.trigger !== 'push' || job.workflow !== 'build') return
+    for (const workflow of graph.workflows)
+      if (
+        workflow.name !== 'build' &&
+        workflow.triggers.some((trigger) =>
+          pushAllows(trigger, String(job.branch)),
         )
-          this.options.jobs.create(project, String(job.branch), 'push', {
+      )
+        this.options.jobs.create(
+          this.project(job),
+          String(job.branch),
+          'push',
+          {
             workflow: workflow.name,
             commit: String(job.commit_sha),
+            created: Number(job.created),
             ...(job.app_id == null ? {} : { appId: String(job.app_id) }),
-          })
+          },
+        )
   }
 
   /** Starts a job whose graph is known: checks its trigger, parameters and concurrency group, then creates its stages. */
@@ -1473,23 +1569,30 @@ export class Scheduler {
         trigger === 'push' && workflow.triggers.some((entry) => 'push' in entry)
           ? `${String(job.branch)} is not in the push trigger's branches`
           : undefined
-      // A push setup did not build is decided, as one the master skipped is.
+      // A push setup did not build is decided, as one the master skipped is,
+      // unless a newer one was tried since.
+      const project = this.project(job)
       if (
         trigger === 'push' &&
         workflow.name === 'build' &&
-        job.requested_commit != null
-      )
-        this.options.pushes?.notBuilt(
-          this.project(job),
+        job.requested_commit != null &&
+        !this.options.jobs.overtaken(
+          project,
           String(job.branch),
           String(job.requested_commit),
-          reason ?? `Workflow ${workflow.name} has no push trigger`,
+        )
+      )
+        this.options.pushes?.notBuilt(
+          project,
+          String(job.branch),
+          String(job.requested_commit),
+          reason ?? SETUP_ONLY,
         )
       this.finishJob(
         id,
         'cancelled',
         reason == null
-          ? `Workflow ${workflow.name} has no ${trigger} trigger`
+          ? noTrigger(workflow.name, trigger)
           : `Not built: ${reason}`,
       )
       return
@@ -1512,8 +1615,15 @@ export class Scheduler {
             ? 'project'
             : `group:${group}`
     }`
+    const { cancelPrevious } = workflow.concurrency
+    // A newer run of the group, already over or not, has taken this one's place.
+    if (cancelPrevious && this.newerInGroup(job, workflow, concurrency)) {
+      this.finishJob(id, 'cancelled', REPLACED)
+      return
+    }
     // Runs that share the group: those already placed in it, and older ones still
-    // waiting for their graph that will land in it.
+    // waiting for their graph that will land in it. One that may land in it is
+    // waited for, never cancelled.
     const older = (other: Row): boolean =>
       Number(other.created) < Number(job.created) ||
       (Number(other.created) === Number(job.created) && String(other.id) < id)
@@ -1526,11 +1636,12 @@ export class Scheduler {
         other.concurrency != null
           ? other.concurrency === concurrency
           : older(other) &&
+            (!cancelPrevious || sharesGroup(other, job, group)) &&
             (group === 'project' ||
               (other.workflow === workflow.name &&
                 (group !== 'branch' || other.branch === job.branch))),
       )
-    if (workflow.concurrency.cancelPrevious)
+    if (cancelPrevious)
       for (const other of others.filter(older))
         this.cancel(String(other.id), REPLACED)
     else if (
@@ -1566,6 +1677,37 @@ export class Scheduler {
     })
     this.options.master.change('job', id)
     this.run(this.job(id)!)
+  }
+
+  /**
+   * Whether a run newer than `job` is, or was, in its concurrency group: one
+   * placed in it, or one still queued whose group is known beforehand. Both
+   * reads seek the newer runs alone, by `jobs_queue`.
+   */
+  private newerInGroup(
+    job: Row,
+    workflow: GraphWorkflow,
+    concurrency: string,
+  ): boolean {
+    const { group } = workflow.concurrency
+    const created = Number(job.created)
+    const newer = [
+      created,
+      created,
+      String(job.id),
+      Number(job.project_id),
+    ] as const
+    return (
+      this.db
+        .prepare(`${newerRuns(anyJob)} AND concurrency=? LIMIT 1`)
+        .get(...newer, concurrency) != null ||
+      this.db
+        .prepare(
+          `${newerRuns(['queued', 'running'])} AND concurrency IS NULL AND cancel=0`,
+        )
+        .all(...newer)
+        .some((other) => sharesGroup(other, job, group))
+    )
   }
 
   private states(job: string): Record<string, StageState> {
@@ -3223,28 +3365,41 @@ export class Scheduler {
    * other workflows and triggers, so one app ID's graph never stands for the
    * branch while an unscoped one is kept. The newest times per branch come
    * from one pass over `graphs_branch_app`, which holds every column they
-   * read; each branch's graph is then one `graphs_branch` seek.
+   * read; each branch's key is then one `graphs_branch` seek, and a graph is
+   * read and parsed the first time a newest row names it.
    */
   private branchGraphs(
     project: Project,
   ): Array<{ branch: string; commit: string; graph: Graph }> {
+    const known = this.newest.get(project.id)
+    const newest = new Map<string, Graph>()
+    this.newest.set(project.id, newest)
     return this.db
       .prepare(
-        'WITH b AS (SELECT branch, MAX(created) AS newest, MAX(CASE WHEN app_id IS NULL THEN created END) AS unscoped FROM graphs WHERE project_id=? GROUP BY branch) SELECT g.branch,g.commit_sha,g.graph FROM b JOIN graphs g ON g.project_id=? AND g.branch=b.branch AND g.created=COALESCE(b.unscoped,b.newest) AND (b.unscoped IS NULL OR g.app_id IS NULL) GROUP BY g.branch',
+        'WITH b AS (SELECT branch, MAX(created) AS newest, MAX(CASE WHEN app_id IS NULL THEN created END) AS unscoped FROM graphs WHERE project_id=? GROUP BY branch) SELECT g.branch,g.commit_sha,g.key FROM b JOIN graphs g ON g.project_id=? AND g.branch=b.branch AND g.created=COALESCE(b.unscoped,b.newest) AND (b.unscoped IS NULL OR g.app_id IS NULL) GROUP BY g.branch',
       )
       .all(project.id, project.id)
-      .map((row) => ({
-        branch: String(row.branch),
-        commit: String(row.commit_sha),
-        graph: JSON.parse(String(row.graph)) as Graph,
-      }))
+      .map((row) => {
+        const key = String(row.key)
+        const graph = known?.get(key) ?? this.graph(key)!
+        newest.set(key, graph)
+        return {
+          branch: String(row.branch),
+          commit: String(row.commit_sha),
+          graph,
+        }
+      })
   }
 
   /** `schedule` triggers: once per matching minute, on branches the rules allow. */
   schedules(at = this.now()): void {
     const minute = Math.floor(at / 60000) * 60000
     const timeZone = this.options.timeZone ?? masterTimeZone()
-    for (const project of this.options.projects.list()) {
+    const projects = this.options.projects.list()
+    for (const id of this.newest.keys())
+      if (!projects.some((project) => project.id === id && project.enabled))
+        this.newest.delete(id)
+    for (const project of projects) {
       if (!project.enabled) continue
       for (const { branch, graph } of this.branchGraphs(project)) {
         if (ruleFor(project.rules, branch) == null) continue

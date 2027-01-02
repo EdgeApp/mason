@@ -1,7 +1,8 @@
 import type { Graph } from '../pipeline/graph.js'
 import type { CommitStatuses } from './commitStatuses.js'
 import type { MasterDatabase } from './database.js'
-import type { Scheduler } from './scheduler.js'
+import { newestGraphKey } from './graphs.js'
+import { SETUP_ONLY, type Scheduler } from './scheduler.js'
 import type { Stashes } from './stash.js'
 
 const finished =
@@ -16,7 +17,9 @@ export interface CleanupResult {
 /**
  * The master's hourly cleanup: each workflow's `keep` decides how many runs
  * (`runs`), how old (`days`) and how many runs' stashes (`stashes`, default
- * 3) stay. A run some running restart still reuses keeps its stashes.
+ * 3) stay. A run some running restart still reuses keeps its stashes. A
+ * push's run of a `build` with no push trigger only read the Masonfile: it
+ * goes a day after it ended, and counts for none of these.
  */
 export class Retention {
   private timer: NodeJS.Timeout | undefined
@@ -49,6 +52,14 @@ export class Retention {
         .all()
         .map((row) => String(row.restart_of)),
     )
+    for (const row of db
+      .prepare(
+        "SELECT id FROM jobs WHERE workflow='build' AND trigger='push' AND status='cancelled' AND reason=? AND finished<?",
+      )
+      .all(SETUP_ONLY, now - 86400_000)) {
+      this.scheduler.removeRun(String(row.id))
+      out.runs++
+    }
     const groups = db
       .prepare(
         `SELECT DISTINCT project_id,workflow FROM jobs WHERE status IN ${finished}`,
@@ -57,9 +68,9 @@ export class Retention {
     for (const group of groups) {
       const runs = db
         .prepare(
-          `SELECT id,finished,graph_key FROM jobs WHERE project_id=? AND workflow=? AND status IN ${finished} ORDER BY created DESC, id DESC`,
+          `SELECT id,finished,graph_key FROM jobs WHERE project_id=? AND workflow=? AND status IN ${finished} AND NOT (workflow='build' AND trigger='push' AND reason IS ?) ORDER BY created DESC, id DESC`,
         )
-        .all(Number(group.project_id), String(group.workflow))
+        .all(Number(group.project_id), String(group.workflow), SETUP_ONLY)
       // The newest run's Masonfile decides the workflow's retention.
       const graphRow =
         runs[0]?.graph_key == null
@@ -95,9 +106,11 @@ export class Retention {
       })
     }
     // Each pruned graph's `graph_apps` rows go with it (ON DELETE CASCADE).
+    // A branch's newest stays when it starts runs by itself: on a schedule,
+    // or for a new device.
     const orphans = db
       .prepare(
-        'DELETE FROM graphs WHERE created<? AND key NOT IN (SELECT graph_key FROM jobs WHERE graph_key IS NOT NULL)',
+        `DELETE FROM graphs WHERE created<? AND key NOT IN (SELECT graph_key FROM jobs WHERE graph_key IS NOT NULL) AND NOT (key=${newestGraphKey('graphs')} AND EXISTS (SELECT 1 FROM json_each(graphs.graph,'$.workflows') w, json_each(w.value,'$.triggers') t WHERE json_type(t.value,'$.schedule') IS NOT NULL OR json_type(t.value,'$.deviceRegistered') IS NOT NULL))`,
       )
       .run(now - 30 * 86400_000)
     out.graphs = Number(orphans.changes)
