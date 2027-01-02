@@ -638,6 +638,8 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 			result = fr.driver.Execute(inputStep)
 			if result.Success {
 				result.Message = fmt.Sprintf("Pasted text: %s", text)
+			} else {
+				redactResult(inputStep, result) // maestro-d: the text is this step's, not pasteText's
 			}
 		} else {
 			// Fallback to clipboard
@@ -1320,6 +1322,20 @@ func (fr *FlowRunner) collectStepsForPrepare() []flow.Step {
 	return out
 }
 
+// parseSubFlow parses the flow file a runFlow, its else branch or a retry
+// runs, and tells the call's records which variables its steps type before any
+// of them runs (audit.Secrets.AddSteps). maestro-d
+func (fr *FlowRunner) parseSubFlow(path string) (*flow.Flow, error) {
+	f, err := flow.ParseFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if fr.stepRec != nil {
+		fr.stepRec.secrets.AddSteps(f.Steps, f.Config.Env)
+	}
+	return f, nil
+}
+
 // executeRepeat handles repeat step execution.
 func (fr *FlowRunner) executeRepeat(step *flow.RepeatStep) *core.CommandResult {
 	hasWhile := step.While.Visible != nil || step.While.NotVisible != nil || step.While.Script != ""
@@ -1400,7 +1416,7 @@ func (fr *FlowRunner) executeRetry(step *flow.RetryStep) *core.CommandResult {
 	// If file is specified, load and execute that flow
 	if step.File != "" && len(step.Steps) == 0 {
 		filePath := fr.script.ResolvePath(step.File)
-		subFlow, err := flow.ParseFile(filePath)
+		subFlow, err := fr.parseSubFlow(filePath)
 		if err != nil {
 			return &core.CommandResult{
 				Success: false,
@@ -1536,7 +1552,7 @@ func (fr *FlowRunner) executeRunFlow(step *flow.RunFlowStep) *core.CommandResult
 	}
 
 	filePath := fr.script.ResolvePath(step.File)
-	subFlow, err := flow.ParseFile(filePath)
+	subFlow, err := fr.parseSubFlow(filePath)
 	if err != nil {
 		return &core.CommandResult{
 			Success: false,
@@ -1621,7 +1637,7 @@ func (fr *FlowRunner) executeRunFlowElse(step *flow.RunFlowStep) *core.CommandRe
 	}
 
 	filePath := fr.script.ResolvePath(step.ElseFile)
-	subFlow, err := flow.ParseFile(filePath)
+	subFlow, err := fr.parseSubFlow(filePath)
 	if err != nil {
 		return &core.CommandResult{
 			Success: false,

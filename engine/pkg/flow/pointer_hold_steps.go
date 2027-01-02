@@ -80,8 +80,8 @@ type KeyDownStep struct {
 	Key      string `yaml:"key"` // The key: shift, ctrl, alt, meta, a pressKey name (enter, tab, space, escape, up, …) or one letter or digit
 }
 
-// Describe names the key.
-func (s *KeyDownStep) Describe() string { return "keyDown: " + s.Key }
+// Describe names the key, unless it types a character (IsTypedKey).
+func (s *KeyDownStep) Describe() string { return "keyDown: " + describeKey(s.Key) }
 
 // KeyUpStep releases a key keyDown holds: the browser only (CDP Input.dispatchKeyEvent keyUp). It fails when that key is not held. Other drivers answer UNSUPPORTED.
 type KeyUpStep struct {
@@ -89,8 +89,8 @@ type KeyUpStep struct {
 	Key      string `yaml:"key"` // The held key to release, named as keyDown named it
 }
 
-// Describe names the key.
-func (s *KeyUpStep) Describe() string { return "keyUp: " + s.Key }
+// Describe names the key, unless it types a character (IsTypedKey).
+func (s *KeyUpStep) Describe() string { return "keyUp: " + describeKey(s.Key) }
 
 func describeHoldPoint(point string, x, y *int, pointerType string) string {
 	d := strings.TrimSpace(point)

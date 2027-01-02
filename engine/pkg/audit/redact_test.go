@@ -140,7 +140,7 @@ func TestRedactArgs(t *testing.T) {
 			secrets: []string{"e1-vars-pass"},
 		},
 		{
-			name: "inputText keeps its text",
+			name: "a text field of no named command is kept",
 			in:   map[string]any{"text": "hunter2"},
 			want: `{"text":"hunter2"}`,
 		},
@@ -273,16 +273,16 @@ func TestRedactSizeCap(t *testing.T) {
 			t.Logf("input %d characters; recorded %d characters ending %q", len([]rune(c.in)), len([]rune(s)), tail(s, 14))
 		})
 	}
-	// RedactStep keeps the text whole; the recorder's Build cuts it once,
+	// RedactStep keeps a string whole; the recorder's Build cuts it once,
 	// with the step's own count.
-	step := RedactStep(mustParse(t, "inputText: "+strings.Repeat("a", 5000)))
-	if got := step["text"]; got != strings.Repeat("a", 5000) {
-		t.Errorf("RedactStep cut the text: ends %q", tail(fmt.Sprint(got), 14))
+	step := RedactStep(mustParse(t, "evalScript: "+strings.Repeat("a", 5000)))
+	if got := step["script"]; got != strings.Repeat("a", 5000) {
+		t.Errorf("RedactStep cut the script: ends %q", tail(fmt.Sprint(got), 14))
 	}
 	build := NewRecorder(&captureSink{}, func() string { return "n1" }, (&countingLookup{}).lookup).Build
-	rec := build(Entry{Device: "d1", Kind: KindStep, Name: "inputText", Args: step})
-	if got := rec.ArgsRedacted["text"]; got != strings.Repeat("a", 4096)+"…(+904 chars)" {
-		t.Errorf("step record text ends %q", tail(fmt.Sprint(got), 14))
+	rec := build(Entry{Device: "d1", Kind: KindStep, Name: "evalScript", Args: step})
+	if got := rec.ArgsRedacted["script"]; got != strings.Repeat("a", 4096)+"…(+904 chars)" {
+		t.Errorf("step record script ends %q", tail(fmt.Sprint(got), 14))
 	}
 	// Text a caller sends that looks cut is cut like any other: a false
 	// note, and one whose count runs past the cap, by command and by step.
@@ -297,8 +297,8 @@ func TestRedactSizeCap(t *testing.T) {
 			t.Errorf("RedactArgs of text that looks cut: %d characters ending %q", len([]rune(fmt.Sprint(got))), tail(fmt.Sprint(got), 16))
 		}
 		text := strings.ReplaceAll(c.in, `"`, `\"`)
-		rec := build(Entry{Device: "d1", Kind: KindStep, Name: "inputText", Args: RedactStep(mustParse(t, `inputText: "`+text+`"`))})
-		if got := rec.ArgsRedacted["text"]; got != c.want {
+		rec := build(Entry{Device: "d1", Kind: KindStep, Name: "evalScript", Args: RedactStep(mustParse(t, `evalScript: "`+text+`"`))})
+		if got := rec.ArgsRedacted["script"]; got != c.want {
 			t.Errorf("step record of text that looks cut: %d characters ending %q", len([]rune(fmt.Sprint(got))), tail(fmt.Sprint(got), 16))
 		}
 	}
@@ -610,9 +610,9 @@ func TestRedactStepShapes(t *testing.T) {
 		step string
 		want string
 	}{
-		{"inputText keeps its text", "inputText: hunter2", `{"text":"hunter2"}`},
-		{"inputText keeps a PASSWORD reference as written", "inputText: ${PASSWORD}", `{"text":"${PASSWORD}"}`},
-		{"inputText keeps an API_TOKEN reference as written", "inputText: ${API_TOKEN}", `{"text":"${API_TOKEN}"}`},
+		{"inputText keeps its text's length", "inputText: hunter2", `{"text":{"redacted":7}}`},
+		{"inputText counts a PASSWORD reference as written", "inputText: ${PASSWORD}", `{"text":{"redacted":11}}`},
+		{"inputText counts an API_TOKEN reference as written", "inputText: ${API_TOKEN}", `{"text":{"redacted":12}}`},
 		{"tapOn a text", "tapOn: Login", `{"text":"Login"}`},
 		{"tapOn an id keeps a written false", "tapOn: {id: x, optional: true, waitUntilVisible: false}", `{"id":"x","optional":true,"waitUntilVisible":false}`},
 		{"assertVisible an id", "assertVisible: {id: y}", `{"id":"y"}`},

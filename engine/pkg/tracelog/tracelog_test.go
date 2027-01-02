@@ -99,3 +99,41 @@ func TestRedactTextAndRedactIn(t *testing.T) {
 		t.Errorf("RedactIn = %q, want %q", got, want)
 	}
 }
+
+func TestReplaceAlone(t *testing.T) {
+	for _, c := range []struct {
+		name, in, want string
+		texts          []string
+	}{
+		{"long text everywhere", "user=username", "user=<redacted, 8 chars>", []string{"username"}},
+		{"short text in quotes", `Type '12', "12", “12”`, `Type '<redacted, 2 chars>', "<redacted, 2 chars>", “<redacted, 2 chars>”`, []string{"12"}},
+		{"short text after a colon and at the end", "unknown key: x", "unknown key: <redacted, 1 chars>", []string{"x"}},
+		{"short text in brackets and before punctuation", "12: (12) [12]; 12, 12.", "<redacted, 2 chars>: (<redacted, 2 chars>) [<redacted, 2 chars>]; <redacted, 2 chars>, <redacted, 2 chars>.", []string{"12"}},
+		{"short text inside a word", "id=username at 112 and 120", "id=username at 112 and 120", []string{"er", "12"}},
+		{"the whole message", "a", "<redacted, 1 chars>", []string{"a"}},
+		{"an article", "a field took a", "<redacted, 1 chars> field took <redacted, 1 chars>", []string{"a"}},
+		{"a full stop", "Type '.' failed.", "Type '<redacted, 1 chars>' failed.", []string{"."}},
+		{"a space", "a ' ' b ", "a '<redacted, 1 chars>' b ", []string{" "}},
+		{"a space at the ends", " ", " ", []string{" "}},
+		{"text as Go quotes it", `"\n" and "\"1"`, `"<redacted, 1 chars>" and "<redacted, 2 chars>"`, []string{"\n", `"1`}},
+		{"the longest first", "shift+a, a", "<redacted, 7 chars>, <redacted, 1 chars>", []string{"a", "shift+a"}},
+		{"a placeholder is left whole", "<redacted, 1 chars> 1 chars", "<redacted, 1 chars> <redacted, 1 chars> chars", []string{"1"}},
+		{"long text like a placeholder's", "redacted <redacted, 9 chars>", "<redacted, 8 chars> <redacted, 9 chars>", []string{"redacted"}},
+		{"an emoji", "key 😀", "key <redacted, 1 chars>", []string{"😀"}},
+		{"bytes that are no text", "\xff 12 \xff", "\xff <redacted, 2 chars> \xff", []string{"12"}},
+		{"no text", "a message", "a message", []string{""}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := ReplaceAlone(c.in, c.texts...)
+			if got != c.want {
+				t.Errorf("ReplaceAlone(%q, %q) = %q, want %q", c.in, c.texts, got, c.want)
+			}
+			if again := ReplaceAlone(got, c.texts...); again != got {
+				t.Errorf("the second time: %q", again)
+			}
+		})
+	}
+	if got, want := RedactIn("<redacted, 4 chars> redacted", "redacted"), "<redacted, 4 chars> <redacted, 8 chars>"; got != want {
+		t.Errorf("RedactIn = %q, want %q", got, want)
+	}
+}
