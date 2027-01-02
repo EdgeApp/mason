@@ -278,8 +278,20 @@ func TestE2E_MasonSessionPerMasterAndKey(t *testing.T) {
 	}
 	a.mason("session end" + at[3].args)
 	mu.Lock()
-	defer mu.Unlock()
 	if !slices.Equal(ended, []string{ids["2 second-key"]}) {
 		t.Errorf("ended %v, want the second key's alone of %v", ended, ids)
+	}
+	mu.Unlock()
+	// The other sessions end while their masters still listen: a later test's
+	// server may get the same port, and would be asked instead.
+	a.kill()
+	left := len(ids)
+	for end := time.Now().Add(10 * time.Second); left != 0 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		mu.Lock()
+		left = len(ids) - len(ended)
+		mu.Unlock()
+	}
+	if left != 0 {
+		t.Errorf("%d sessions outlived the agent", left)
 	}
 }
