@@ -13,11 +13,9 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -33,7 +31,15 @@ import {
   clientParameters,
   DEFAULT_PASSWORD_COSTS,
 } from '../auth/passwordProtocol.js'
-import { cluster, type Cluster } from '../test/cluster.js'
+import { pinnedFetch } from '../node/pinnedFetch.js'
+import { cluster, type Cluster, type WorkerSpec } from '../test/cluster.js'
+import {
+  eventually,
+  phoneRow,
+  signIn,
+  type Browser,
+  type PhoneRow,
+} from '../test/phonePage.test.js'
 import { localOperator } from './roles.js'
 
 // Replies are read field by field.
@@ -80,6 +86,7 @@ describe('Restart a phone, full stack', function () {
   /** What the stub phone answers from, and what the adb before it reads. */
   let phone: string
   let artifacts: string
+  let worker: WorkerSpec
   let c: Cluster
 
   before(async function () {
@@ -114,11 +121,23 @@ exec '${path.join(STUB, 'bin', 'adb')}' "$@"
 `,
       { mode: 0o755 },
     )
+    // A node hands its engine no variable that shortens its waits either: this
+    // one starts it with that of the file "scale", once there is one.
+    const engine = path.join(root, 'mason-engine')
+    writeFileSync(
+      engine,
+      `#!/bin/sh
+if [ -e '${root}/scale' ]; then export MAESTRO_D_TEST_RECOVERY_SCALE="$(cat '${root}/scale')"; fi
+exec '${path.join(bin, 'mason-engine')}' "$@"
+`,
+      { mode: 0o755 },
+    )
+    worker = { name: 'bench', meshPort: await freePort() }
     c = await cluster(path.join(root, 'cluster'), {
-      workers: [{ name: 'bench', meshPort: await freePort() }],
+      workers: [worker],
       master: { meshPort: await freePort() },
       engine: {
-        binary: path.join(bin, 'mason-engine'),
+        binary: engine,
         env: {
           ...process.env,
           PATH: `${stubBin}:${process.env.PATH}`,
@@ -159,127 +178,19 @@ exec '${path.join(STUB, 'bin', 'adb')}' "$@"
     await c?.close()
   })
 
-  /** Waits until `check` holds. */
-  const eventually = async (
-    limitSec: number,
-    label: string,
-    check: () => Promise<boolean>,
-  ): Promise<void> => {
-    const from = Date.now()
-    while (!(await check())) {
-      if (Date.now() - from > limitSec * 1000)
-        throw new Error(`Not within ${limitSec} s: ${label}`)
-      await delay(250)
-    }
-  }
-
-  interface Browser {
-    /** Runs one of the browser's commands, as `mason device <id> <command>`. */
-    command: (...args: string[]) => Promise<string>
-    /** Waits until an expression of the page is true. */
-    until: (condition: string, label: string) => Promise<void>
-    /** The whole window, once nothing on it moves. */
-    shot: (file: string) => Promise<void>
-    close: () => Promise<void>
-  }
-
-  /** A fresh Chrome of 1280×860 on the master, signed in, as its administrator when nobody is named. */
+  /** A fresh Chrome on the master, signed in, as its administrator when nobody is named. */
   const signedIn = async (
     name: string,
     username = 'paul',
   ): Promise<Browser> => {
-    const origin = c.master.web!.url.replace(/\/\/[^:]+:/, '//127.0.0.1:')
-    const pin = c.master.web!.certificate!.pin.replace(/^sha256\/\//, '')
     const chrome = process.env.MASON_BROWSER_BIN
     assert(chrome, 'MASON_BROWSER_BIN names no browser')
-    const wrapper = path.join(root, `${name}-chrome`)
-    writeFileSync(
-      wrapper,
-      `#!/bin/sh\nexec '${chrome}' --ignore-certificate-errors-spki-list='${pin}' "$@"\n`,
-      { mode: 0o700 },
-    )
-    const home = path.join(root, `${name}-home`)
-    mkdirSync(home, { recursive: true })
-    const env = {
-      ...Object.fromEntries(
-        Object.entries(process.env).filter(
-          ([key]) => !/^(MASON|MAESTRO)_/.test(key),
-        ),
-      ),
-      HOME: home,
-      MAESTRO_D_CODE_SIGN_CLONE_ROOT: path.join(root, 'clones'),
-    }
-    const mason = async (...args: string[]): Promise<string> =>
-      (
-        await promisify(execFile)(path.join(bin, 'mason'), args, {
-          env,
-          // A recording is written to the reports of the directory it runs in.
-          cwd: home,
-          timeout: 120_000,
-        })
-      ).stdout
-    const command = async (...args: string[]): Promise<string> =>
-      await mason('device', name, ...args, '-n', name)
-    const until: Browser['until'] = async (condition, label) => {
-      let answer = ''
-      try {
-        await eventually(30, label, async () => {
-          try {
-            answer = await command(
-              'evalBrowserScript',
-              `return (${condition}) ? 'page-yes' : 'page-no: ' + location.href + ' ' + document.fonts.status + ' ' + document.getAnimations().map((a) => (a.animationName ?? a.transitionProperty) + ' ' + a.playState)`,
-              '--json',
-            )
-          } catch (error) {
-            // A navigation can land mid-command; the page is asked again.
-            answer = String(error)
-            if (!/navigat|execution context|find context/i.test(answer))
-              throw error
-          }
-          return answer.includes('page-yes')
-        })
-      } catch (error) {
-        const shown = path.join(artifacts, 'page-capture-failed.png')
-        await command('get', 'screenshot', '-o', shown).catch(() => '')
-        throw new Error(`${(error as Error).message}; the page: ${answer}`)
-      }
-    }
-    await mason(
-      ...['daemon', 'attach', '-n', name, '--device', name],
-      ...['--platform', 'web', '--browser', wrapper],
-      ...['--window-size', '1280x860', '--artifacts', 'none'],
-      ...['--url', origin],
-    )
-    await command('openBrowser', `${origin}/sign-in`)
-    await until("document.querySelector('#sign-in-username')", 'the form')
-    for (const [field, text] of [
-      ['username', username],
-      ['password', PASSWORD],
-    ] as const) {
-      await command('tapOn', '--css', `#sign-in-${field}`)
-      await command('inputText', text)
-    }
-    await command(
-      ...['tapOn', '--css', 'form[name="sign-in"] button[type="submit"]'],
-    )
-    await until("location.pathname !== '/sign-in'", 'signed in')
-    return {
-      command,
-      until,
-      shot: async (file): Promise<void> => {
-        await until(
-          // A scroll-driven animation always runs, and so does an endless one.
-          `document.fonts.status === 'loaded' && !document.getAnimations().some((a) => a.playState === 'running' && a.timeline === document.timeline && a.effect?.getComputedTiming().endTime !== Infinity)`,
-          'the page is still',
-        )
-        const taken = path.join(root, file)
-        await command('get', 'screenshot', '-o', taken)
-        copyFileSync(taken, path.join(artifacts, file))
-      },
-      close: async (): Promise<void> => {
-        await mason('daemon', 'stop', '-n', name)
-      },
-    }
+    return await signIn({
+      name,
+      ...{ bin, chrome, root, artifacts, username, password: PASSWORD },
+      url: c.master.web!.url,
+      pin: c.master.web!.certificate!.pin,
+    })
   }
 
   /** The address of a page of the master. */
@@ -287,13 +198,65 @@ exec '${path.join(STUB, 'bin', 'adb')}' "$@"
     c.master.web!.url.replace(/\/\/[^:]+:/, '//127.0.0.1:').replace(/\/$/, '') +
     suffix
 
+  /** Makes or removes one of the files the stub phone answers from. */
+  const has = (file: string, there: boolean): void => {
+    if (there) writeFileSync(path.join(phone, file), '')
+    else rmSync(path.join(phone, file), { force: true })
+  }
+  const reboots = (): number =>
+    existsSync(path.join(phone, 'reboots'))
+      ? readFileSync(path.join(phone, 'reboots'), 'utf8').trim().split('\n')
+          .length
+      : 0
+  const listed = async (): Promise<Json> =>
+    (await c.api('GET', '/api/v2/test-devices/devices')).json.devices.find(
+      (device: Json) => device.id.startsWith(`${SERIAL}@`),
+    )
+
+  /** The phone's entry in the configuration of the worker's engine. */
+  const entry = (): Json =>
+    JSON.parse(
+      readFileSync(path.join(c.root, 'bench-daemon', 'config.json'), 'utf8'),
+    ).hubDevices.find((device: Json) => device.id === SERIAL)
+  /** A device's fields in the editor of its node, and the checkbox of Mason's own restarts. */
+  const panel = (id: string): string =>
+    `document.querySelector('.m-testdevices__panel[data-device="${id}"]')`
+  const box = (id: string): string =>
+    `${panel(id)}?.querySelector('input[type="checkbox"]')`
+  /** Opens a device in the editor, and saves it there. */
+  const editor = (
+    b: Browser,
+    press: PhoneRow['press'],
+  ): { edits: (id: string) => Promise<void>; saves: () => Promise<void> } => {
+    const save =
+      "[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.endsWith('Save'))"
+    return {
+      edits: async (id): Promise<void> => {
+        await b.command('openBrowser', page('/test-devices?tab=nodes'))
+        await press(
+          b,
+          'document.querySelector(\'button[aria-label="Edit bench"]\')',
+          'the node’s line',
+        )
+        await press(
+          b,
+          `document.querySelector('li[role="option"][data-device="${id}"]')`,
+          id,
+        )
+        await b.until(panel(id), 'its fields')
+      },
+      saves: async (): Promise<void> => {
+        await press(b, save, 'Save')
+        await b.until(
+          `${save}?.disabled && ${save}.getAttribute('aria-busy') == null`,
+          'saved',
+        )
+      },
+    }
+  }
+
   it('autoRestart turned off reaches the worker’s config.json, and turned on again leaves it', async function () {
     const bench = c.fingerprint('bench')
-    const config = path.join(c.root, 'bench-daemon', 'config.json')
-    const entry = (): Json =>
-      JSON.parse(readFileSync(config, 'utf8')).hubDevices.find(
-        (device: Json) => device.id === SERIAL,
-      )
     const device = `/api/v2/nodes/${encodeURIComponent(bench)}/devices/${SERIAL}`
     const seen: Json[] = []
     for (const autoRestart of [false, true]) {
@@ -355,94 +318,12 @@ exec '${path.join(STUB, 'bin', 'adb')}' "$@"
   it('E8 restarts a phone from the page, as a manager and as its lease’s holder, and turns Mason’s own restarts off and on', async () => {
     const lines: string[] = []
     const note = (line: string): number => lines.push(line)
-    const row = `document.querySelector('[data-device^="${SERIAL}@"]')`
-    const alert = 'document.querySelector(\'dialog[open][role="alertdialog"]\')'
-    const has = (file: string, there: boolean): void => {
-      if (there) writeFileSync(path.join(phone, file), '')
-      else rmSync(path.join(phone, file), { force: true })
-    }
-    const reboots = (): number =>
-      existsSync(path.join(phone, 'reboots'))
-        ? readFileSync(path.join(phone, 'reboots'), 'utf8').trim().split('\n')
-            .length
-        : 0
-    const listed = async (): Promise<Json> =>
-      (await c.api('GET', '/api/v2/test-devices/devices')).json.devices.find(
-        (device: Json) => device.id.startsWith(`${SERIAL}@`),
-      )
-    let pressed = 0
-    /** Taps the element an expression of the page names, once it is there. */
-    const press = async (
-      b: Browser,
-      element: string,
-      label: string,
-    ): Promise<void> => {
-      await b.until(element, label)
-      const mark = `e8-${++pressed}`
-      await b.command(
-        'evalBrowserScript',
-        `(${element}).setAttribute('data-e8', '${mark}'); return 'marked'`,
-      )
-      // The command line reads a selector that begins with "[" as a list.
-      await b.command('tapOn', '--css', `html [data-e8="${mark}"]`)
-    }
-    const action = (name: string): string =>
-      `${row}?.querySelector('[data-action="${name}"]')`
-    const confirm = `${alert}?.querySelector('.m-alert__actions .m-btn:last-child')`
-    /** Opens the confirmation of a restart and checks what it says. */
-    const asks = async (b: Browser, message: string): Promise<void> => {
-      await press(b, action('restart'), 'Restart')
-      await b.until(
-        `${alert}?.querySelector('h2').textContent === ${JSON.stringify(`Restart ${NAME}?`)} && ${alert}.querySelector('p').textContent === ${JSON.stringify(message)}`,
-        `the confirmation: ${message}`,
-      )
-      note(`asked: ${message}`)
-    }
-    const confirms = async (b: Browser): Promise<void> => {
-      await press(b, confirm, 'the confirmation’s Restart')
-      await b.until(
-        `${alert} == null && document.body.textContent.includes('Restarting ${NAME}')`,
-        'the toast, the confirmation closed',
-      )
-    }
-    const says = async (b: Browser, text: string): Promise<void> => {
-      await b.until(
-        `${row}?.textContent.includes(${JSON.stringify(text)})`,
-        text,
-      )
-      note(`the row: ${text}`)
-    }
-    /** Reads a number of the page in each of its frames until `read` is called, which fails unless it moved through values between its first and last. */
-    const moving = async (
-      b: Browser,
-      what: string,
-      value: string,
-    ): Promise<() => Promise<void>> => {
-      await b.command(
-        'evalBrowserScript',
-        `const seen = (window.e8seen = []); const step = () => { if (window.e8seen !== seen) return; const v = Math.round((${value}) * 100) / 100; if (seen.at(-1) !== v) seen.push(v); requestAnimationFrame(step) }; step(); return 'sampling'`,
-      )
-      return async () => {
-        // The last frames of the motion.
-        await delay(700)
-        const answer = await b.command(
-          'evalBrowserScript',
-          "const seen = window.e8seen; window.e8seen = null; return 'seen:' + seen.join(' ') + ';'",
-          '--json',
-        )
-        const seen = /seen:([^;]*);/.exec(answer)![1]!.split(' ').map(Number)
-        note(`${what}: ${seen.join(' ')}`)
-        const [first, last] = [seen[0]!, seen.at(-1)!]
-        const between = seen.filter(
-          (v) => v > Math.min(first, last) && v < Math.max(first, last),
-        )
-        assert(first !== last, `${what} did not change: ${seen.join(' ')}`)
-        assert(between.length > 0, `${what} snapped: ${seen.join(' ')}`)
-      }
-    }
-    const height = (element: string): string =>
-      `${element}?.closest('.m-grow').getBoundingClientRect().height ?? 0`
-    const LINE = `${row}?.querySelector('[data-recovery]')`
+    const { row, action, LINE, alert, confirm, press, ...ui } = phoneRow(
+      SERIAL,
+      NAME,
+      note,
+    )
+    const { asks, confirms, says, moving, height } = ui
     /** The phone goes away and comes back. */
     const comesBack = async (b: Browser, before: number): Promise<void> => {
       await says(b, 'Preparing — restarting the phone')
@@ -498,7 +379,10 @@ exec '${path.join(STUB, 'bin', 'adb')}' "$@"
       await confirms(manager)
       await says(manager, 'Restarted by hand just now, did not help')
       await moved()
-      await says(manager, 'Not ready: ')
+      await says(
+        manager,
+        'Needs a hand: no restart command reaches it; force-restart it by hand',
+      )
       assert.equal(reboots(), 0)
 
       // One that works: the line collapses as it begins.
@@ -581,38 +465,7 @@ exec '${path.join(STUB, 'bin', 'adb')}' "$@"
       )
 
       // The editor's checkbox, off and on, saved and loaded again.
-      const config = path.join(c.root, 'bench-daemon', 'config.json')
-      const entry = (): Json =>
-        JSON.parse(readFileSync(config, 'utf8')).hubDevices.find(
-          (device: Json) => device.id === SERIAL,
-        )
-      const panel = (id: string): string =>
-        `document.querySelector('.m-testdevices__panel[data-device="${id}"]')`
-      const box = (id: string): string =>
-        `${panel(id)}?.querySelector('input[type="checkbox"]')`
-      const save =
-        "[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.endsWith('Save'))"
-      const saves = async (): Promise<void> => {
-        await press(manager, save, 'Save')
-        await manager.until(
-          `${save}?.disabled && ${save}.getAttribute('aria-busy') == null`,
-          'saved',
-        )
-      }
-      const edits = async (id: string): Promise<void> => {
-        await manager.command('openBrowser', page('/test-devices?tab=nodes'))
-        await press(
-          manager,
-          'document.querySelector(\'button[aria-label="Edit bench"]\')',
-          'the node’s line',
-        )
-        await press(
-          manager,
-          `document.querySelector('li[role="option"][data-device="${id}"]')`,
-          id,
-        )
-        await manager.until(panel(id), 'its fields')
-      }
+      const { edits, saves } = editor(manager, press)
       for (const on of [false, true]) {
         await edits(SERIAL)
         await manager.until(
@@ -678,19 +531,331 @@ exec '${path.join(STUB, 'bin', 'adb')}' "$@"
         )
         await field()
       }
-      await manager.command('stopRecording')
-      const recording = readdirSync(root, { recursive: true })
-        .map(String)
-        .find((file) => path.basename(file) === 'page-restart.mp4')
-      assert(recording != null, `no recording under ${root}`)
-      copyFileSync(
-        path.join(root, recording),
-        path.join(artifacts, 'page-restart.mp4'),
-      )
+      await manager.stopRecording('page-restart', 'page-restart.mp4')
     } finally {
       writeFileSync(path.join(artifacts, 'page-restart.log'), lines.join('\n'))
       await manager.close()
       await holder.close()
     }
+  })
+
+  it('E11 restarts a phone for its holder and from the command line, and Mason restarts one itself unless the page’s checkbox is off', async () => {
+    const lines: string[] = []
+    const note = (line: string): number => lines.push(line)
+    const { LINE, press, says, moving, height, action } = phoneRow(
+      SERIAL,
+      NAME,
+      note,
+    )
+    const since = new Date().toISOString()
+    const id = (await listed()).id as string
+    const devices = '/api/v2/test-devices'
+    const restartPath = `${devices}/devices/${encodeURIComponent(id)}/restart`
+    interface Key {
+      name: string
+      token: string
+      lease?: string
+    }
+    const keyFor = async (role: string): Promise<Key> => {
+      const made = await c.api('POST', '/api/v2/keys', { name: role, role })
+      assert.equal(made.status, 201, made.text)
+      return { name: role, token: made.json.token }
+    }
+    /** One request with a key and its lease, noted with its answer. */
+    const send = async (
+      key: Key,
+      method: string,
+      route: string,
+      body?: Json,
+    ): Promise<{ status: number; json: Json }> => {
+      const response = await pinnedFetch(
+        page(route),
+        {
+          method,
+          headers: {
+            Authorization: `Bearer ${key.token}`,
+            'Content-Type': 'application/json',
+            ...(key.lease == null ? {} : { 'X-Maestro-Lease': key.lease }),
+          },
+          ...(body == null ? {} : { body: JSON.stringify(body) }),
+        },
+        c.master.identity.pin,
+      )
+      const json = JSON.parse(await response.text()) as Json
+      note(
+        `$ ${key.name}: ${method} ${route}${body == null ? '' : ` ${JSON.stringify(body)}`}\n${response.status} ${JSON.stringify(json.error ?? json.restart ?? {})}`,
+      )
+      return { status: response.status, json }
+    }
+    /** Waits for the end of the phone's restart. */
+    const ended = async (): Promise<Json> => {
+      let restart: Json
+      await eventually(90, 'the restart’s end', async () => {
+        restart = (await c.api('GET', restartPath)).json?.restart
+        return restart?.running === false
+      })
+      note(`ended: ${JSON.stringify(restart)}`)
+      return restart
+    }
+    /** The phone goes at its next reboot and is back 3 s later. */
+    const returns = async (before: number): Promise<void> => {
+      await eventually(60, 'the phone reboots', () =>
+        Promise.resolve(
+          reboots() === before + 1 && existsSync(path.join(phone, 'state')),
+        ),
+      )
+      await delay(3_000)
+      has('state', false)
+      has('booting', false)
+    }
+    /** A lease has the engine read the passcode again. */
+    const readsPasscode = async (key: Key, want: string): Promise<void> => {
+      const leased = await send(key, 'POST', `${devices}/leases`, {
+        device: id,
+        ttlSec: 600,
+      })
+      assert.equal(leased.status, 200)
+      const lease = leased.json.lease.id as string
+      const released = await send(
+        { ...key, lease },
+        'DELETE',
+        `${devices}/leases/${encodeURIComponent(lease)}`,
+      )
+      assert.equal(released.status, 200)
+      await eventually(120, `the passcode is read as ${want}`, async () => {
+        const device = await listed()
+        return device?.available === true && device.passcode === want
+      })
+    }
+
+    for (const file of ['credential', 'locked', 'booting', 'state', 'refuse'])
+      has(file, false)
+    const [developer, manager, tester] = [
+      await keyFor('developer'),
+      await keyFor('manager'),
+      await keyFor('tester'),
+    ]
+    if ((await listed()).available !== true)
+      await c.api(
+        'POST',
+        `${devices}/devices/${encodeURIComponent(id)}/prepare`,
+        {},
+      )
+    await eventually(
+      120,
+      'the phone is free',
+      async () => (await listed())?.available === true,
+    )
+    await readsPasscode(developer, 'none')
+
+    // The holder's restart, and who may not.
+    const leased = await send(developer, 'POST', `${devices}/leases`, {
+      device: id,
+      ttlSec: 1200,
+    })
+    assert.equal(leased.status, 200)
+    const lease = (await listed()).lease
+    let before = reboots()
+    assert.equal((await send(tester, 'POST', restartPath, {})).status, 403)
+    const other = await send(manager, 'POST', restartPath, {})
+    assert.deepEqual(
+      [other.status, other.json.error.code, other.json.error.details.heldBy],
+      [409, 'DEVICE_IN_USE', 'lease'],
+    )
+    assert.equal(reboots(), before)
+    developer.lease = leased.json.lease.id
+    const started = await send(developer, 'POST', restartPath, {})
+    assert.equal(started.status, 200)
+    assert.equal(started.json.device.state, 'restarting')
+    const during = await send(manager, 'POST', restartPath, {})
+    assert.equal(during.status, 409)
+    await returns(before)
+    let end = await ended()
+    assert.deepEqual(
+      [end.outcome, end.by, end.seen],
+      ['ok', 'person', ['sent', 'left', 'returned', 'prepared']],
+    )
+    assert.deepEqual((await listed()).lease, lease)
+    const released = await send(
+      developer,
+      'DELETE',
+      `${devices}/leases/${encodeURIComponent(developer.lease!)}`,
+    )
+    assert.equal(released.status, 200)
+    delete developer.lease
+
+    // The command line: refused for a PIN, and to ready without one.
+    const cli = path.join(root, 'cli.json')
+    writeFileSync(
+      cli,
+      JSON.stringify({
+        version: 1,
+        defaults: {},
+        targets: {
+          lab: {
+            url: page(''),
+            pin: c.master.web!.certificate!.pin,
+            key: manager.token,
+            node: 'master',
+          },
+        },
+      }),
+      { mode: 0o600 },
+    )
+    const mason = async (
+      ...args: string[]
+    ): Promise<{ code: number; out: string }> => {
+      const home = path.join(root, 'cli-home')
+      mkdirSync(home, { recursive: true })
+      const ran = await promisify(execFile)(path.join(bin, 'mason'), args, {
+        env: { PATH: process.env.PATH, HOME: home, MASON_CONFIG: cli },
+        timeout: 240_000,
+      }).then(
+        ({ stdout, stderr }) => ({ code: 0, out: stdout + stderr }),
+        (error) => ({
+          code: error.code as number,
+          out: `${error.stdout}${error.stderr}`,
+        }),
+      )
+      note(`$ mason ${args.join(' ')}\n${ran.out.trimEnd()}\nexit ${ran.code}`)
+      return ran
+    }
+    const restart = ['devices', 'restart', id, '--target', 'lab']
+    writeFileSync(path.join(phone, 'credential'), 'PIN\n')
+    await readsPasscode(developer, 'set')
+    before = reboots()
+    const refused = await mason(...restart)
+    assert.equal(refused.code, 2, refused.out)
+    assert.match(refused.out, /has a passcode; after a restart somebody must/)
+    assert.equal(reboots(), before)
+    has('credential', false)
+    await readsPasscode(developer, 'none')
+    const [ran] = await Promise.all([mason(...restart), returns(before)])
+    assert.equal(ran.code, 0, ran.out)
+    assert.match(ran.out, /prepared\n.* is ready again\n/)
+
+    // From here the engine's waits for a phone that does not answer are short.
+    writeFileSync(path.join(root, 'scale'), '300')
+    await c.stopWorker('bench')
+    await c.startWorker(worker)
+    await eventually(60, 'the phone is listed again', async () => {
+      const device = await listed()
+      return device?.available === true && device.passcode === 'none'
+    })
+    const watcher = await signedIn('watcher')
+    const editing = await signedIn('editing')
+    try {
+      const { edits, saves } = editor(editing, press)
+      const turns = async (on: boolean): Promise<void> => {
+        await edits(SERIAL)
+        await editing.until(`${box(SERIAL)}?.checked === ${!on}`, 'it loads')
+        await press(editing, box(SERIAL), 'the checkbox')
+        await saves()
+        await eventually(30, 'the worker has it', () =>
+          Promise.resolve('autoRestart' in entry() === !on),
+        )
+        note(`config.json: ${JSON.stringify(entry())}`)
+      }
+      const needsHand = async (message: string): Promise<void> => {
+        await eventually(
+          90,
+          `it needs a hand: ${message}`,
+          async () => (await listed())?.prep?.needsHand?.message === message,
+        )
+        await says(watcher, `Needs a hand: ${message}`)
+      }
+      const ready = async (): Promise<void> => {
+        await eventually(
+          90,
+          'the phone is ready',
+          async () => (await listed())?.available === true,
+        )
+        await watcher.until(
+          `${LINE} == null && ${action('lease')}`,
+          'the line gone, the phone free',
+        )
+      }
+      await watcher.command('openBrowser', page('/test-devices'))
+      await watcher.until(action('lease'), 'the phone is free')
+
+      // Its shell hangs and no command restarts it: Mason tries, and says so.
+      before = reboots()
+      let moved = await moving(watcher, 'the line’s height', height(LINE))
+      has('refuses', true)
+      has('hangs', true)
+      await needsHand('no restart command reaches it; force-restart it by hand')
+      await says(watcher, 'Restarted by Mason just now, did not help')
+      await moved()
+      assert.equal(reboots(), before)
+      await watcher.shot('needs-a-hand.png')
+
+      // It answers again: the line collapses.
+      moved = await moving(watcher, 'the line’s height', height(LINE))
+      has('hangs', false)
+      await ready()
+      await moved()
+
+      // Once its tries are forgotten nothing but the checkbox keeps Mason
+      // from restarting it.
+      await eventually(
+        60,
+        'the tries are forgotten',
+        async () =>
+          ((await listed())?.prep?.recovery?.restart?.count ?? 0) === 0,
+      )
+      has('refuses', false)
+      await turns(false)
+      has('hangs', true)
+      await needsHand(
+        'it does not answer, and Mason does not restart it by itself (automatic restarts are off for it)',
+      )
+      await delay(10_000)
+      assert.equal(reboots(), before)
+      await turns(true)
+      await eventually(90, 'Mason restarts it', () =>
+        Promise.resolve(reboots() === before + 1),
+      )
+      await says(watcher, 'Preparing — restarting the phone')
+      await returns(before)
+      end = await ended()
+      assert.deepEqual(
+        [end.outcome, end.by, end.seen],
+        ['ok', 'mason', ['sent', 'left', 'returned', 'prepared']],
+      )
+      await ready()
+      assert.equal(reboots(), before + 1)
+    } finally {
+      await watcher.close()
+      await editing.close()
+      writeFileSync(
+        path.join(artifacts, 'restart-cluster.log'),
+        lines.join('\n') + '\n',
+      )
+    }
+
+    // Every restart, refusal and try of Mason's is in the command log.
+    const want = ['mason failed', 'mason ok', 'ok', 'ok']
+    want.push('refused', 'refused', 'refused')
+    let records: string[] = []
+    await eventually(30, 'the command log', async () => {
+      const { json } = await c.api(
+        'GET',
+        `/api/v2/logs/device-commands?device=${encodeURIComponent(id)}&kind=command&since=${encodeURIComponent(since)}&limit=100`,
+      )
+      records = (json.records as Json[])
+        .filter((record) => record.name === 'restartDevice')
+        .map((record) =>
+          record.principal === 'mason'
+            ? `mason ${record.result}`
+            : record.result,
+        )
+        .sort()
+      return records.length >= want.length
+    })
+    writeFileSync(
+      path.join(artifacts, 'restart-cluster.log'),
+      `${lines.join('\n')}\nthe command log: ${records.join(', ')}\n`,
+    )
+    assert.deepEqual(records, want)
   })
 })
