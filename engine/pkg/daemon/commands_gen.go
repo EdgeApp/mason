@@ -468,6 +468,14 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 	}},
+	"getMemory": {Name: "getMemory", Scalar: "appId", BareField: "appId", ValueLess: false, Compound: false, FreeForm: false, Doc: "Reads the memory of an app's or a named process's processes once, without restarting or stopping them, and answers {platform, measure, at, readMs, running, bytes, processes: [{pid, name, appId, bytes, foreground, breakdown}]}: the footprint on iOS and tvOS and their simulators, PSS with its breakdown on Android. appId alone is every process of the app, process alone every process with that name, both the app's processes with that name; with neither, the session's app. A target that is not running answers running false.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "appId", Type: "string", Doc: "Bundle id or package (default, when process is not given either: the session's app)"},
+		{Key: "process", Type: "string", Doc: "Exact process name, e.g. com.apple.WebKit.WebContent"},
+	}},
 	"getNetworkLog": {Name: "getNetworkLog", Scalar: "output", BareField: "output", ValueLess: false, Compound: false, FreeForm: false, Doc: "Answers the browser session's network log as data {entries, nextSeq, dropped, more?}: every request, response, failure and WebSocket event of its tabs, frames and workers, oldest first. nextSeq is the since that reads on from here; dropped counts entries the log no longer holds. One read answers at most 8 MB, then more is true. entries: false answers a mark: nextSeq one past the newest entry, and no entries. The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},

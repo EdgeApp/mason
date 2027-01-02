@@ -136,6 +136,7 @@ const (
 	StepSetStatusBar    StepType = "setStatusBar"
 	StepKeyboardVisible StepType = "keyboardVisible"
 	StepStartSampler    StepType = "startSampler"
+	StepGetMemory       StepType = "getMemory"
 	StepStopSampler     StepType = "stopSampler"
 
 	// maestro-d: the Android display density (device_steps.go)

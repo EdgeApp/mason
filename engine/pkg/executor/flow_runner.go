@@ -614,6 +614,8 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		result = fr.executeSetViewportStep(s)
 	case *flow.SetDarkModeStep, *flow.ToggleDarkModeStep: // maestro-d: part of the same emulation
 		result = fr.executeDarkModeStep(step)
+	case *flow.GetMemoryStep: // maestro-d: the driver's memory source (memory.go)
+		result = fr.executeGetMemory(s)
 	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
 		result = fr.executeSamplerStep(step)
 	case *flow.HoverOnStep, *flow.HoldOnStep, *flow.DragPathStep: // maestro-d: pointer gestures (pointer.go)
@@ -1804,6 +1806,8 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		result = fr.executeSetViewportStep(s)
 	case *flow.SetDarkModeStep, *flow.ToggleDarkModeStep: // maestro-d: part of the same emulation
 		result = fr.executeDarkModeStep(step)
+	case *flow.GetMemoryStep: // maestro-d: the driver's memory source (memory.go)
+		result = fr.executeGetMemory(s)
 	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
 		result = fr.executeSamplerStep(step)
 	case *flow.HoverOnStep, *flow.HoldOnStep, *flow.DragPathStep: // maestro-d: pointer gestures (pointer.go)

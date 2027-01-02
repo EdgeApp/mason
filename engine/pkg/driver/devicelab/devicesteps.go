@@ -3,7 +3,10 @@ package devicelab
 // maestro-d: setStatusBar, keyboardVisible and the samplers' probe, through
 // the device's adb shell.
 
-import "github.com/devicelab-dev/maestro-runner/pkg/core"
+import (
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
+	"github.com/devicelab-dev/maestro-runner/pkg/procmem"
+)
 
 // shellFunc is the device's adb shell, nil when the driver has none.
 func (d *Driver) shellFunc() func(string) (string, error) {
@@ -30,4 +33,13 @@ func (d *Driver) keyboardVisibleResult() *core.CommandResult {
 // SampleProbe measures an app for startSampler (core.SampleProber).
 func (d *Driver) SampleProbe(kind, appID string) (core.SampleFunc, error) {
 	return core.AndroidSampleProbe(d.shellFunc(), kind, appID)
+}
+
+// MemorySource reads processes' PSS through adb (procmem.MemorySourcer).
+func (d *Driver) MemorySource() (procmem.Source, error) {
+	sh, ok := d.device.(procmem.Shell)
+	if !ok {
+		return nil, &core.UnsupportedError{Msg: "reading memory needs an adb shell to the device, which this driver has not got"}
+	}
+	return procmem.NewAndroid(sh), nil
 }

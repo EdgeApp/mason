@@ -1306,6 +1306,35 @@ the session ends, a simulator gets its starting size back and a physical
 iPhone's app is terminated, never relaunched. Android, the browser, the
 computer device and tvOS answer `UNSUPPORTED`.
 
+**Memory.** `getMemory` (`{"appId", "process"}`) reads the memory of an app's
+or a named process's processes once, with the platform's own measure. It
+restarts and stops nothing:
+
+```json
+{ "platform": "android", "measure": "pss", "at": "2027-01-02T09:30:00.123Z", "readMs": 640,
+  "running": true, "bytes": 217174016,
+  "processes": [ { "pid": 4073, "name": "com.example.app", "appId": "com.example.app", "bytes": 217174016,
+    "breakdown": { "javaHeap": 37085184, "nativeHeap": 56147968, "code": 52727808, "stack": 2457600,
+                   "graphics": 21512192, "privateOther": 13221888, "system": 34021376, "swapPss": 4828160 } } ] }
+```
+
+- `appId` alone is every process of the app, `process` alone every process
+  with exactly that name, both the app's processes with that name; with
+  neither, the session's app (`USAGE` without one).
+- `bytes` is the sum over `processes`, which come foreground first, then the
+  largest. A target that is not running is no error: `running` is false and
+  `bytes` 0. One reading measures at most 32 processes, on Android
+  for at most 20 s, and counts the rest in `more`.
+- Android (`pss`) reads `dumpsys meminfo` of each process, about 0.6 s each.
+  An app's processes are those under its uid, whatever `android:process`
+  names them, and its isolated ones. When packages share a uid
+  (`sharedUid: true`), only those named after the package count.
+- A simulator (`footprint`) is read from the Mac's own process table. It does
+  not tell which app a process belongs to, so `appId` with `process` is
+  `UNSUPPORTED` there.
+- The browser, the computer device, cloud devices and Android 7 and older
+  answer `UNSUPPORTED`.
+
 **Samplers.** `startSampler` (`{"kind": "cpu"|"memory"|"frames", "appId",
 "intervalMs"}`) answers `{kind, appId, intervalMs}` and samples in the
 background; `stopSampler` (`{"kind"}`) stops it and answers the same fields
