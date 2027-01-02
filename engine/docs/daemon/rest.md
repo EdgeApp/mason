@@ -1772,6 +1772,19 @@ Its limits:
   the page loads with, is held does not return before the request goes on or the
   step [stalls](#browser-stalls), and a release sent meanwhile waits behind it.
   Start such a navigation with a tap or a script instead.
+- While the page's own navigation is held (a form's POST, a link,
+  `location.href`), Chrome answers nothing about the page, just as when a server
+  is slow to answer a navigation. A step that reads or touches the page
+  (`assertVisible`, `tapOn`, `evalBrowserScript`, `takeScreenshot`) then waits
+  until `holdTimeoutMs` lets the request go, and the release after it fails.
+  Before the release, use only steps that leave the page alone, such as
+  `waitForHeldRequest` and `getNetworkLog`. To check what the page showed
+  meanwhile, release with `action: fulfill` and `response: {status: 204}`: the
+  page then stays as it is, and the request never reaches its server.
+- A held synchronous `XMLHttpRequest` stops the page's thread. The `tapOn` whose
+  handler sends it returns only when `holdTimeoutMs` lets the request go. Where
+  the page sends it from a timer (`setTimeout`), the tap returns and the release
+  works, but a step between them that reads the page waits in the same way.
 - While a hold of `count: 1` has its request, each further request that matches
   waits up to 500 ms, in case the page gave the first one up, and then goes on.
 - The script of a worker that the page terminates stays `held` until a release or
