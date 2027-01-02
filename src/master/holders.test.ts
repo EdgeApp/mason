@@ -186,13 +186,18 @@ function rig(nodeNames: string[] = [], options: { waitMs?: number } = {}) {
       }),
     )
   }
-  const owe = (node: string, ids: string[], since = clock.now): void =>
+  /** Records that a node is owed these sessions, in one transaction. */
+  const owe = (
+    node: string,
+    ids: string[],
+    since: number | ((index: number) => number) = clock.now,
+  ): void =>
     database.transaction(() => {
-      for (const id of ids)
+      for (const [index, id] of ids.entries())
         db.prepare('INSERT INTO holder_unreached VALUES(?,?,?)').run(
           node,
           id,
-          since,
+          typeof since === 'function' ? since(index) : since,
         )
     })
   const owed = (node?: string): string[] =>
@@ -687,7 +692,7 @@ describe('Holder sessions', () => {
     // The ids are in no order of time, as real ones are not.
     const at = (n: number): number => START + ((n * 7) % 500)
     const ids = r.insert(1, 500, (n) => ({ endedAt: at(n), reapedAt: at(n) }))
-    ids.forEach((id, index) => r.owe('away', [id], at(index + 1)))
+    r.owe('away', ids, (index) => at(index + 1))
     const newest = ids
       .map((id, index) => ({ id, at: at(index + 1) }))
       .sort((a, b) => b.at - a.at)
