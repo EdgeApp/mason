@@ -28,16 +28,35 @@
 // H6 holds a POST of a cross-site iframe and one of a worker, and checks that
 // the mock device has none of the steps.
 //
+// With --leased, L1 to L4 run instead, on a browser leased through a Mason
+// master whose node is another computer. They need a node that offers two
+// generic browsers, and this computer's address as the node reaches it, where
+// the page is served. The client records its leases through MASON_CLI_BIN:
+//
+//   cd engine && MASON_CLI_BIN=$PWD/../dist/engine/bin/mason \
+//     MASON_E2E_MASTER=https://<master>:9300 MASON_E2E_TOKEN=<API key> \
+//     MASON_E2E_PIN=<the pin of masond status> MASON_E2E_HOST=<this computer> \
+//     node e2e/holdNetwork.e2e.ts --leased [--only L1,L2,…]
+//
+// L1 does H1 and H2 through the client and REST, and holds a POST of a
+// sandboxed cross-origin iframe, which has a session of its own there.
+// L2 releases one lease and lets another run out, each with a POST held for 10
+// minutes: the server never gets it, and the next lease has no hold.
+// L3 kills a process that holds a POST for 5 s: the server gets it on time.
+// L4 kills one that holds a POST for 10 minutes: the master ends its session
+// within 3 minutes, and the server never gets the POST.
+//
 // Every action is printed as a `$ ` line followed by what it returned, so
-// the output is the scenario's log; the addresses are printed as <page> and
-// <frame>. The script exits 1 at the end when any scenario failed.
+// the output is the scenario's log; the addresses are printed as <page>,
+// <frame> and <master>. The script exits 1 at the end when any scenario failed.
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdir, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer, type RequestListener, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -55,8 +74,17 @@ function arg(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`)
   return i > 0 ? process.argv[i + 1] : undefined
 }
-const masonBin = process.env.MASON_CLI_BIN ?? ''
-if (masonBin === '') throw new Error('MASON_CLI_BIN is required')
+const leased = process.argv.includes('--leased')
+/** Reads a variable that this way of running the script needs. */
+function env(name: string, needed: boolean): string {
+  const value = process.env[name] ?? ''
+  if (needed && value === '') throw new Error(`${name} is required`)
+  return value
+}
+const masonBin = env('MASON_CLI_BIN', true)
+const pin = env('MASON_E2E_PIN', leased)
+/** The address the page is served at. */
+const host = leased ? env('MASON_E2E_HOST', true) : '127.0.0.1'
 const scratch =
   process.env.MASON_E2E_SCRATCH ?? path.join(tmpdir(), 'mason-hold-network-e2e')
 const restAddress = `127.0.0.1:${process.env.MASON_E2E_HTTP_PORT ?? '7525'}`
@@ -65,8 +93,10 @@ const only = arg('only')
   .map((s) => s.trim())
 
 const started = Date.now()
-const token = randomBytes(24).toString('hex')
-const sites = { page: '', frame: '' }
+const token = leased
+  ? env('MASON_E2E_TOKEN', true)
+  : randomBytes(24).toString('hex')
+const sites = { page: '', frame: '', master: env('MASON_E2E_MASTER', leased) }
 function redact(line: string): string {
   let out = line.split(token).join('<token>').split(scratch).join('<scratch>')
   for (const [name, origin] of Object.entries(sites))
@@ -166,17 +196,18 @@ worker.onmessage = (event) => put('work-state', event.data)
     })
     res.end(file?.[1])
   }
-  const listen = async (host: string): Promise<string> => {
+  const listen = async (name: string): Promise<string> => {
     const server = createServer(serve)
     servers.push(server)
     await new Promise<void>((resolve) => {
-      server.listen(0, '127.0.0.1', resolve)
+      server.listen(0, host, resolve)
     })
     const addr = server.address()
-    return `http://${host}:${typeof addr === 'object' && addr ? addr.port : 0}`
+    return `http://${name}:${typeof addr === 'object' && addr ? addr.port : 0}`
   }
-  sites.frame = await listen('localhost') // another site than the page's
-  sites.page = await listen('127.0.0.1')
+  // Another site than the page's, and for a leased browser another origin.
+  sites.frame = await listen(leased ? host : 'localhost')
+  sites.page = await listen(host)
 }
 
 /** Checks which POSTs reached the server, after time for a stray one. */
@@ -211,6 +242,56 @@ async function detach(): Promise<void> {
   dev = undefined
 }
 
+/** Leases a browser through the master, attached, and answers its id. */
+async function lease(
+  what: Record<string, unknown> = { select: { platform: 'web' } },
+  ttlSec = 1800,
+): Promise<string> {
+  const options = { ...what, ttlSec }
+  show(`mason.lease(${JSON.stringify(options)})`)
+  dev = await mason.lease(options)
+  console.log(`  got ${dev.id}`)
+  return dev.id
+}
+
+async function release(): Promise<void> {
+  show('dev.release()')
+  await dev.release()
+  dev = undefined
+}
+
+/** Leases the browser id once it is free again, within a minute. */
+async function leaseAgain(id: string): Promise<void> {
+  for (const end = Date.now() + 60_000; ; await sleep(2000))
+    try {
+      await lease({ device: id })
+      return
+    } catch (error) {
+      console.log(`  ${(error as StepError).code}`)
+      if (Date.now() > end) throw error
+    }
+}
+
+/** Whether the master lists the lease. */
+async function listed(leaseId: string): Promise<boolean> {
+  const leases: { id: string }[] = await mason.leases()
+  return leases.some((l) => l.id === leaseId)
+}
+
+/** Waits until the master no longer lists the lease, and answers the ms. */
+async function ended(leaseId: string, withinMs: number): Promise<number> {
+  const t0 = Date.now()
+  assert.ok(await listed(leaseId), 'the lease is listed before it ends')
+  while (await listed(leaseId)) {
+    if (Date.now() - t0 > withinMs)
+      throw new Error(`the lease still stood after ${withinMs} ms`)
+    await sleep(1000)
+  }
+  const took = Date.now() - t0
+  console.log(`# the lease ended ${took} ms later`)
+  return took
+}
+
 const js: Run = async (name, params) => {
   show(`dev.${name}(${JSON.stringify(params)})`)
   const { data } = await dev[name](params)
@@ -235,6 +316,15 @@ async function curl(
   )
   const config = [
     `header = "Authorization: Bearer ${token}"`,
+    // The pin takes the place of the certificate's chain.
+    ...(leased
+      ? [
+          'insecure',
+          `pinnedpubkey = "${pin}"`,
+          `header = "X-Maestro-Lease: ${dev.lease.id}"`,
+          `header = "X-Mason-Holder: ${mason.holderSession}"`,
+        ]
+      : []),
     'header = "Content-Type: application/json"',
     `data-binary = ${JSON.stringify(body)}`,
   ].join('\n')
@@ -253,7 +343,10 @@ async function curl(
 }
 
 const rest: Run = async (name, params) => {
-  const url = `http://${restAddress}/v1/devices/${device}/commands/${name}`
+  const base = leased
+    ? `${sites.master}/api/v2/test-devices/devices/${encodeURIComponent(dev.id)}`
+    : `http://${restAddress}/v1/devices/${device}`
+  const url = `${base}/commands/${name}`
   const { status, answer } = await curl('POST', url, params)
   const { data, error } = answer
   if (data !== undefined) print(data)
@@ -492,6 +585,55 @@ ${steps}`
   return file
 }
 
+// --- a caller that is lost ----------------------------------------------------
+
+interface Lost {
+  device: string
+  lease: string
+  tapped: number
+  held: number
+}
+
+/** The lost caller: leases a browser, holds a POST and stays. */
+async function holdAndStay(holdTimeoutMs: number): Promise<never> {
+  sites.page = env('MASON_E2E_PAGE', true)
+  await lease()
+  const { tapped } = await holdFor(js, holdTimeoutMs)
+  const lost: Lost = {
+    device: dev.id,
+    lease: dev.lease.id,
+    tapped,
+    held: Date.now(),
+  }
+  console.log(`HELD ${JSON.stringify(lost)}`)
+  for (;;) await sleep(60_000)
+}
+
+/** Runs this script as a caller that holds a POST, and kills it then. */
+async function loseCaller(holdTimeoutMs: number): Promise<Lost> {
+  posts = []
+  const argv = ['--leased', '--hold', String(holdTimeoutMs)]
+  show(`node e2e/holdNetwork.e2e.ts ${argv.join(' ')} &`)
+  const child = spawn(
+    process.execPath,
+    [fileURLToPath(import.meta.url), ...argv],
+    {
+      env: { ...process.env, MASON_E2E_PAGE: sites.page },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    },
+  )
+  try {
+    for await (const line of createInterface({ input: child.stdout })) {
+      console.log(redact(`  | ${line}`))
+      if (line.startsWith('HELD ')) return JSON.parse(line.slice(5)) as Lost
+    }
+    throw new Error('the caller ended before it held a POST')
+  } finally {
+    show('kill -9 <the caller>')
+    child.kill('SIGKILL')
+  }
+}
+
 // --- the scenarios -----------------------------------------------------------
 
 const scenarios: Record<string, () => Promise<void>> = {
@@ -641,31 +783,96 @@ const scenarios: Record<string, () => Promise<void>> = {
     ] as const)
       await fails(js, name, params, 'UNSUPPORTED', /browser/)
   },
+
+  L1: async () => {
+    await lease()
+    for (const run of [js, rest]) {
+      await continueHeld(run)
+      await failHeld(run)
+      await fulfillHeld(run)
+    }
+    await continueFrame(js)
+    await release()
+  },
+
+  L2: async () => {
+    const id = await lease()
+    await holdFor(js, 600_000)
+    await release()
+    await sleep(1000)
+    await arrived()
+    await leaseAgain(id)
+    await saveFreely(js)
+    await release()
+
+    await lease({ device: id }, 60)
+    await holdFor(js, 600_000)
+    await ended(dev.lease.id, 90_000)
+    dev = undefined
+    await arrived()
+    await leaseAgain(id)
+    await arrived()
+    await saveFreely(js)
+    await release()
+  },
+
+  L3: async () => {
+    const { tapped, held } = await loseCaller(5000)
+    const killed = Date.now()
+    while (posts.length === 0 && Date.now() < held + 15_000) await sleep(100)
+    await arrived('/api/items')
+    const at = posts[0]?.at ?? 0
+    console.log(`# the POST arrived ${at - tapped} ms after the tap began`)
+    assert.ok(at > killed, 'the POST arrived before the caller was killed')
+    // The browser paused it between the two times.
+    assert.ok(at >= tapped + 5000, 'the POST arrived before its timeout')
+    assert.ok(at <= held + 7000, 'the POST arrived late')
+  },
+
+  L4: async () => {
+    const lost = await loseCaller(600_000)
+    await ended(lost.lease, 180_000)
+    await arrived()
+    await leaseAgain(lost.device)
+    await arrived()
+    await saveFreely(js)
+    await release()
+  },
 }
 
 async function main(): Promise<void> {
+  const ids = Object.keys(scenarios).filter(
+    (id) => id.startsWith('L') === leased,
+  )
   for (const id of only ?? [])
-    if (scenarios[id] === undefined) throw new Error(`no scenario ${id}`)
+    if (!ids.includes(id))
+      throw new Error(
+        `no scenario ${id} ${leased ? 'with' : 'without'} --leased`,
+      )
   await mkdir(scratch, { recursive: true, mode: 0o700 })
   const client = await import(
     pathToFileURL(
       path.join(repoRoot, 'npm', 'mason', 'dist', 'esm', 'index.js'),
     ).href
   )
+  const where = leased
+    ? { url: `${sites.master}/api/v2/test-devices`, token, pin }
+    : { hub: false, name: DAEMON, http: restAddress, token }
+  const holdMs = arg('hold')
+  if (holdMs !== undefined) {
+    mason = await client.Mason.connect(where)
+    await holdAndStay(Number(holdMs))
+  }
   await servePage()
   let failures = 0
   try {
-    show(`Mason.connect({ name: '${DAEMON}', http: '${restAddress}', token })`)
-    mason = await client.Mason.connect({
-      hub: false,
-      name: DAEMON,
-      http: restAddress,
-      token,
-    })
-    if (!mason.started)
+    show(`Mason.connect(${JSON.stringify(where)})`)
+    mason = await client.Mason.connect(where)
+    if (!leased && !mason.started)
       throw new Error(`a daemon named ${DAEMON} is already running; stop it`)
-    for (const [id, body] of Object.entries(scenarios)) {
-      if (only !== undefined && !only.includes(id)) continue
+    for (const id of ids) {
+      const body = scenarios[id]
+      if (body === undefined || only?.includes(id) === false) continue
       console.log(`\n=== ${id}`)
       const t0 = Date.now()
       try {
@@ -677,14 +884,16 @@ async function main(): Promise<void> {
           `FAIL ${id}: ${error instanceof Error ? error.message : String(error)}`,
         )
       }
-      await dev?.detach().catch(() => undefined)
+      await (leased ? dev?.release() : dev?.detach())?.catch(() => undefined)
       dev = undefined
     }
   } catch (error) {
     failures++
     say(`FAIL setup: ${error instanceof Error ? error.message : String(error)}`)
   } finally {
-    if (mason?.started === true) await mason.shutdown().catch(() => undefined)
+    if (leased) await mason?.close().catch(() => undefined)
+    else if (mason?.started === true)
+      await mason.shutdown().catch(() => undefined)
     for (const server of servers) server.close()
   }
   say(
