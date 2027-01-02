@@ -6,12 +6,15 @@
 // address with its age. It follows the engine's events (live.ts). A viewer
 // with testDevices.lease leases a free device, releases and views their
 // own; testDevices.manage ends another's lease and retries a phone's
-// preparation. "Open node" opens a worker's own page through a device
-// ticket. The page's address filters the list (filter.ts); the funnel's
-// sheet and the chips change it (DeviceFilter.tsx). A device's lease state
-// (device.ts) decides its Current lease cell, its Lease button and its lease
-// filter alike. What changes on a showing row moves: rows grow in and
-// collapse, and a cell's old content cross-fades with the new.
+// preparation. A physical phone is restarted, after a confirmation that says
+// what its passcode means for it, by its lease's holder or, while nobody
+// holds it, by a manager; a line under the chip of a phone that is not ready
+// says how its last restart ended. "Open node" opens a worker's own page
+// through a device ticket. The page's address filters the list (filter.ts);
+// the funnel's sheet and the chips change it (DeviceFilter.tsx). A device's
+// lease state (device.ts) decides its Current lease cell, its Lease button
+// and its lease filter alike. What changes on a showing row moves: rows grow
+// in and collapse, and a cell's old content cross-fades with the new.
 import {
   memo,
   useCallback,
@@ -27,6 +30,7 @@ import { asUnknown } from 'cleaners'
 import { Link, useSearchParams } from 'react-router'
 import {
   asDevicePrepareAnswer,
+  asDeviceRestartAnswer,
   asDeviceWorkers,
   asEngineDevices,
   asEngineLeaseAnswer,
@@ -66,6 +70,9 @@ import { StatusPill } from '../../ui/StatusPill.js'
 import { useToast } from '../../ui/Toast.js'
 import {
   hasAddress,
+  isConnected,
+  isPhone,
+  isRestarting,
   leaseState,
   nodeOf,
   typeOf,
@@ -149,6 +156,7 @@ export function prepPollMs(
 const STEPS: Record<string, string> = {
   webdriveragent: 'WebDriverAgent',
   address: 'address',
+  restart: 'restarting the phone',
 }
 
 /** How long ago a time was: `just now`, `4 m ago`, `1 h 5 m ago`. */
@@ -159,12 +167,13 @@ export function age(at: string, now: Date): string {
 }
 
 /**
- * A prepared phone's chip: the step under way, why it is not ready, why it
- * has no address, or its address with its age. None for a device the
- * engine does not prepare.
+ * A prepared phone's chip: the step under way, what only a person can do, why
+ * it is not ready, why it has no address, or its address with its age. None
+ * for a device the engine does not prepare. A phone that is not connected offers
+ * no Retry, since the engine prepares only one that is.
  */
 export function prepChip(
-  device: Pick<EngineDevice, 'prep' | 'address'>,
+  device: Pick<EngineDevice, 'prep' | 'address' | 'ready' | 'state'>,
   now: Date,
 ):
   | { status: string; label: string; retry: boolean; address?: boolean }
@@ -177,11 +186,17 @@ export function prepChip(
       label: `Preparing — ${STEPS[prep.step ?? ''] ?? prep.step ?? 'starting'}`,
       retry: false,
     }
+  if (prep.needsHand != null)
+    return {
+      status: 'attention',
+      label: `Needs a hand: ${prep.needsHand.message}`,
+      retry: isConnected(device),
+    }
   if (prep.state === 'failed')
     return {
       status: 'attention',
       label: `Not ready: ${prep.reason ?? 'preparation failed'}`,
-      retry: true,
+      retry: isConnected(device),
     }
   if (!hasAddress(device))
     return {
@@ -197,6 +212,50 @@ export function prepChip(
     retry: false,
     address: true,
   }
+}
+
+/** How a restart ended, as the recovery line says it of a phone that is not ready. */
+const ENDED = {
+  ok: 'worked, then failed again',
+  failed: 'did not help',
+  unsure: 'result unknown',
+}
+
+/**
+ * What a phone that is not ready says of its last restart: who made it, when,
+ * how it ended, and when Mason may make the next. None for a phone that is
+ * ready, and while a restart runs.
+ */
+export function recoveryLine(
+  device: Pick<EngineDevice, 'prep' | 'ready' | 'state'>,
+  now: Date,
+): string | undefined {
+  const restart = device.prep?.recovery?.restart
+  if (restart?.outcome == null || isRestarting(device)) return undefined
+  if (isConnected(device) && device.prep?.state !== 'failed')
+    return undefined
+  const ago = age(restart.lastAt, now)
+  const next = Date.parse(restart.nextAt ?? '') - now.getTime()
+  return [
+    `Restarted ${restart.by === 'mason' ? 'by Mason' : 'by hand'}${ago === '' ? '' : ` ${ago}`}`,
+    `, ${ENDED[restart.outcome]}`,
+    next > 0 ? `; next try in ${duration(next)}` : '',
+  ].join('')
+}
+
+/** What the confirmation of a phone's restart says, as far as its passcode is known. */
+export function restartMessage(
+  device: Pick<EngineDevice, 'id' | 'name' | 'passcode'>,
+  holder: boolean,
+): string {
+  const name = device.name ?? device.id
+  const text =
+    device.passcode === 'none'
+      ? `${name} restarts and is back in a few minutes.`
+      : device.passcode === 'set'
+        ? `${name} has a passcode. After the restart somebody must enter it on the phone.`
+        : `${name} may have a passcode. After the restart somebody may have to enter it on the phone.`
+  return holder ? `${text} Your lease stays; open sessions close.` : text
 }
 
 /** Every principal the table names. */
@@ -224,7 +283,8 @@ interface Row {
 /**
  * The preparation chip, and Retry for a manager on an idle phone that is not
  * ready or has no address: one line, which grows in and collapses, and
- * cross-fades as one when its chip or its Retry changes.
+ * cross-fades as one when its chip or its Retry changes. Under it, in the same
+ * way, what the last restart of a phone that is not ready did.
  */
 function Prep({
   device,
@@ -237,41 +297,53 @@ function Prep({
 }): JSX.Element {
   const chip = prepChip(device, now)
   const retry = chip?.retry === true && acts.manage && device.lease == null
+  const recovery = recoveryLine(device, now)
   return (
-    <Reveal open={chip != null} reach>
-      {chip != null && (
-        <div
-          className="m-testdevices__prepspace"
-          data-prep={device.prep?.state}
-        >
-          <KeyedGroup
-            id={JSON.stringify([chip.status, chip.label, retry])}
-            className="m-testdevices__prep"
+    <>
+      <Reveal open={chip != null} reach>
+        {chip != null && (
+          <div
+            className="m-testdevices__prepspace"
+            data-prep={device.prep?.state}
           >
-            {chip.address === true ? (
-              <span className="m-t-caption m-secondary m-testdevices__address">
-                <Icon name="lan" size="sm" />
-                {chip.label}
-              </span>
-            ) : (
-              <StatusPill status={chip.status} label={chip.label} quiet />
-            )}
-            {retry && (
-              <Button
-                size="sm"
-                variant="plain"
-                icon="refresh"
-                data-action="retry"
-                aria-label={`Retry preparing ${device.name ?? device.id}`}
-                onClick={() => acts.onPrepare(device)}
-              >
-                Retry
-              </Button>
-            )}
-          </KeyedGroup>
-        </div>
-      )}
-    </Reveal>
+            <KeyedGroup
+              id={JSON.stringify([chip.status, chip.label, retry])}
+              className="m-testdevices__prep"
+            >
+              {chip.address === true ? (
+                <span className="m-t-caption m-secondary m-testdevices__address">
+                  <Icon name="lan" size="sm" />
+                  {chip.label}
+                </span>
+              ) : (
+                <StatusPill status={chip.status} label={chip.label} quiet />
+              )}
+              {retry && (
+                <Button
+                  size="sm"
+                  variant="plain"
+                  icon="refresh"
+                  data-action="retry"
+                  aria-label={`Retry preparing ${device.name ?? device.id}`}
+                  onClick={() => acts.onPrepare(device)}
+                >
+                  Retry
+                </Button>
+              )}
+            </KeyedGroup>
+          </div>
+        )}
+      </Reveal>
+      <Reveal open={recovery != null}>
+        {recovery != null && (
+          <div className="m-testdevices__prepspace" data-recovery="">
+            <KeyedGroup id={recovery} className="m-testdevices__prep">
+              <span className="m-t-caption m-secondary">{recovery}</span>
+            </KeyedGroup>
+          </div>
+        )}
+      </Reveal>
+    </>
   )
 }
 
@@ -419,12 +491,21 @@ interface Acts {
   onRelease: (row: Row) => void
   onEnd: (row: Row) => void
   onView: (row: Row) => void
+  /** Asks before it restarts the row's phone. */
+  onRestart: (row: Row) => void
   /** Retries a phone's preparation (testDevices.manage). */
   onPrepare: (device: EngineDevice) => void
 }
 
 /** What a row can offer, in the order it is drawn. */
-type Action = 'lease' | 'view' | 'release' | 'end' | 'commands' | 'node'
+type Action =
+  | 'lease'
+  | 'view'
+  | 'release'
+  | 'end'
+  | 'restart'
+  | 'commands'
+  | 'node'
 
 /** What a row offers its viewer now. */
 function offeredBy(row: Row, acts: Acts): Action[] {
@@ -435,6 +516,10 @@ function offeredBy(row: Row, acts: Acts): Action[] {
     held && row.own && ('view' as const),
     held && row.own && ('release' as const),
     held && !row.own && acts.manage && ('end' as const),
+    isPhone(row.device) &&
+      !isRestarting(row.device) &&
+      (state === 'taken' ? held && row.own : acts.manage) &&
+      ('restart' as const),
     acts.commands && ('commands' as const),
     row.worker != null && ('node' as const),
   ].filter((action) => action !== false)
@@ -494,6 +579,19 @@ function Actions({ row, acts }: { row: Row; acts: Acts }): JSX.Element {
         End lease
       </Button>
     ),
+    restart: () => (
+      <Button
+        key="restart"
+        size="sm"
+        variant="secondary"
+        icon="replay"
+        data-action="restart"
+        aria-label={`Restart ${label}`}
+        onClick={() => acts.onRestart(row)}
+      >
+        Restart
+      </Button>
+    ),
     commands: () => (
       <Link
         key="commands"
@@ -549,12 +647,13 @@ const holdsOf = (row: Row): EngineHold[] =>
 
 /**
  * The times a row shows that depend on now, as it shows them: its lease's
- * time left, its reservations' start days and its address's age. A row
- * with none of them shows none.
+ * time left, its reservations' start days, its address's age and how long
+ * ago it was restarted. A row with none of them shows none.
  */
 const shownTimes = (row: Row, now: Date): string =>
   JSON.stringify([
     prepChip(row.device, now)?.label ?? null,
+    recoveryLine(row.device, now) ?? null,
     row.device.lease == null
       ? null
       : duration(Date.parse(row.device.lease.expiresAt) - now.getTime()),
@@ -1001,6 +1100,7 @@ export function DevicesTab(): JSX.Element {
   const [leasing, setLeasing] = useState<EngineDevice | undefined>()
   const [ending, setEnding] = useState<Row | undefined>()
   const [viewing, setViewing] = useState<Row | undefined>()
+  const [restarting, setRestarting] = useState<Row | undefined>()
   const [busy, setBusy] = useState(false)
   const own = `account:${session.accountId}`
   const nameOf = (holder: string | undefined): string =>
@@ -1085,6 +1185,32 @@ export function DevicesTab(): JSX.Element {
     },
     [client, toast, refresh],
   )
+  const restart = async (row: Row): Promise<void> => {
+    const { device, lease } = row
+    setBusy(true)
+    try {
+      await client.post(
+        `${TEST_DEVICES_API}/devices/${encodeURIComponent(device.id)}/restart`,
+        asDeviceRestartAnswer,
+        {
+          body: { allowPasscode: device.passcode !== 'none' },
+          ...(row.own && lease != null
+            ? { headers: { 'X-Maestro-Lease': lease.id } }
+            : {}),
+        },
+      )
+      toast({
+        text: `Restarting ${device.name ?? device.id}`,
+        icon: 'check_circle',
+      })
+      setRestarting(undefined)
+      refresh()
+    } catch (failure) {
+      toast({ text: (failure as Error).message, icon: 'error' })
+    } finally {
+      setBusy(false)
+    }
+  }
   // Stable across renders, so a refresh re-renders only the rows whose
   // content changed (sameRow).
   const mayLease = may('testDevices.lease')
@@ -1099,6 +1225,7 @@ export function DevicesTab(): JSX.Element {
       onRelease: (row) => void end(row, 'Released'),
       onEnd: setEnding,
       onView: setViewing,
+      onRestart: setRestarting,
       onPrepare: (device) => void prepare(device),
     }),
     [mayLease, mayManage, mayRead, end, prepare],
@@ -1207,6 +1334,22 @@ export function DevicesTab(): JSX.Element {
           if (ending != null) void end(ending, 'Ended the lease on')
         }}
         onCancel={() => setEnding(undefined)}
+      />
+      <Alert
+        open={restarting != null}
+        title={`Restart ${restarting?.device.name ?? restarting?.device.id ?? ''}?`}
+        message={
+          restarting == null
+            ? ''
+            : restartMessage(restarting.device, restarting.own)
+        }
+        confirm="Restart"
+        tone={restarting?.device.passcode === 'none' ? 'default' : 'danger'}
+        busy={busy}
+        onConfirm={() => {
+          if (restarting != null) void restart(restarting)
+        }}
+        onCancel={() => setRestarting(undefined)}
       />
       {viewing?.lease != null && (
         <Viewer
