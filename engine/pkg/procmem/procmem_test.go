@@ -196,7 +196,7 @@ func TestPick_Limit(t *testing.T) {
 	for i := range MaxProcesses + 10 {
 		procs = append(procs, i)
 	}
-	p := pick(make([]Target, 2), procs, func(i int) int { return i }, func(Target, int) bool { return true })
+	p := pick(MaxProcesses, make([]Target, 2), procs, func(i int) int { return i }, func(Target, int) bool { return true })
 	if len(p.pids) != MaxProcesses || p.more[0] != 10 || p.more[1] != 10 || len(p.targets[1]) != MaxProcesses {
 		t.Errorf("%d pids, more %v", len(p.pids), p.more)
 	}
@@ -287,5 +287,41 @@ func TestSimulator_PsEndsWithTheReading(t *testing.T) {
 	cancel()
 	if _, err := hostProcesses(ctx); !errors.Is(err, context.Canceled) {
 		t.Errorf("%v", err)
+	}
+}
+
+// An app that is installed anew has another uid.
+func TestAndroid_InstalledAnew(t *testing.T) {
+	at := time.Now()
+	now = func() time.Time { return at }
+	defer func() { now = time.Now }()
+	sh := newFakeShell()
+	s := NewAndroid(sh)
+	app := Target{AppID: "com.example.app"}
+	read(t, s, app)
+	sh.answers["ps"] = "  PID   UID NAME\n 4210 10400 com.example.app\n 4212 10400 org.example.global\n"
+	sh.answers["pm"] = "package:com.example.app uid:10400\n"
+	sh.answers["for"] = report("4210", "com.example.app", "100") + report("4212", "org.example.global", "7")
+	at = at.Add(packagesEvery)
+	for range 2 {
+		if u := read(t, s, app); u[0].Bytes != 107*1024 {
+			t.Errorf("%+v", u)
+		}
+	}
+	if got := strings.Count(strings.Join(sh.cmds, "\n"), "pm list"); got != 2 {
+		t.Errorf("%d package lists", got)
+	}
+}
+
+// ps prints the user's uid, and pm the uids of every user that has the app.
+func TestAndroid_WorkProfile(t *testing.T) {
+	for _, pm := range []string{"uid:10200", "uid:10200,1010200", "uid:1010200"} {
+		sh := newFakeShell()
+		sh.answers["ps"] = "  PID   UID NAME\n 3210 1010200 com.example.app\n 3212 1010200 org.example.global\n"
+		sh.answers["pm"] = "package:com.example.app " + pm + "\n"
+		sh.answers["for"] = report("3210", "com.example.app", "100") + report("3212", "org.example.global", "7")
+		if u := read(t, NewAndroid(sh), Target{AppID: "com.example.app"}); u[0].Bytes != 107*1024 {
+			t.Errorf("%s: %+v", pm, u)
+		}
 	}
 }

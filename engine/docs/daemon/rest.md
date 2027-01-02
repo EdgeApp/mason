@@ -1324,8 +1324,8 @@ restarts and stops nothing:
   (`USAGE` without one).
 - `bytes` is the sum over `processes`, which come foreground first, then the
   largest. A target that is not running is no error: `running` is false and
-  `bytes` 0. One reading measures at most 32 processes, on Android
-  for at most 20 s, and counts the rest in `more`.
+  `bytes` 0. On Android one reading measures at most 32 processes, for
+  at most 20 s, and counts the rest in `more`.
 - Android (`pss`) reads `dumpsys meminfo` of each process, native ones
   included, and counts one that gives no total in `more`.
   An app's processes are those under its uid, whatever `android:process`
@@ -1378,8 +1378,8 @@ starts ends with that flow. One runs per device; a second start is `USAGE`.
 - `stopMemorySampler` answers the summary: `readings`, `failed`, `dropped`,
   `longestGapMs` (between two good readings), and for each label `count`
   (readings that measured all its processes), `partial` (those that left some
-  out, as `more` says, which is every reading of a target with more than 32
-  processes), `absent` (not running), and of the readings in
+  out, as `more` says, on Android every reading of a target with more
+  than 32 processes), `absent` (not running), and of the readings in
   `count` alone `restarts`, `min`, `max`, `mean`, `first` and `last`.
   Stopping again answers the same. The readings stay until the next start or the
   lease's end; another lease never sees them.

@@ -65,7 +65,7 @@ func (s *simulator) Read(ctx context.Context, targets []Target) (Reading, error)
 		return Reading{}, fmt.Errorf("ps: %w", err)
 	}
 	procs := parseSimProcesses(string(jobs), string(table))
-	picked := pick(targets, procs, func(p simProc) int { return p.pid }, func(t Target, p simProc) bool {
+	picked := pick(0, targets, procs, func(p simProc) int { return p.pid }, func(t Target, p simProc) bool {
 		if t.AppID != "" {
 			return p.app == t.AppID
 		}

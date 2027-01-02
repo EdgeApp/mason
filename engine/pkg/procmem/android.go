@@ -18,8 +18,9 @@ type Shell interface {
 	ShellContext(ctx context.Context, command string) (string, error)
 }
 
-// packagesEvery is how often an app that is not installed makes the
-// package list be read again.
+// packagesEvery is how often an app that is not installed, or that runs
+// under another uid than the one known, makes the package list be read
+// again.
 const packagesEvery = 10 * time.Second
 
 // android reads processes with ps and dumpsys meminfo: two shell commands
@@ -31,13 +32,34 @@ type android struct {
 	listed   time.Time
 }
 
+// firstAPILevel is Android 8, whose ps has the options a reading needs.
+const firstAPILevel = 26
+
+// ForAndroid is the source of the Android device info describes, with the
+// API level as its OSVersion.
+func ForAndroid(info *core.PlatformInfo, sh Shell) (Source, error) {
+	if info != nil {
+		if level, err := strconv.Atoi(info.OSVersion); err == nil && level < firstAPILevel {
+			return nil, errOldAndroid
+		}
+	}
+	return NewAndroid(sh), nil
+}
+
+var errOldAndroid = &core.UnsupportedError{Msg: "reading memory needs Android 8 or later"}
+
 // NewAndroid is the source of an Android device. Nothing runs until Read.
 func NewAndroid(sh Shell) Source { return &android{shell: sh} }
 
 func (a *android) Measure() string { return MeasurePSS }
 func (a *android) Close() error    { return nil }
 
-// androidProc is a row of ps.
+// usersUIDs is how many uids each Android user has: a uid is the user's
+// number times that, plus the app's id.
+const usersUIDs = 100000
+
+// androidProc is a row of ps; uid is without the user, so that an app in a
+// work profile is the same app.
 type androidProc struct {
 	pid, uid int
 	name     string
@@ -50,16 +72,16 @@ func (a *android) Read(ctx context.Context, targets []Target) (Reading, error) {
 		return Reading{}, fmt.Errorf("ps: %w", err)
 	}
 	if strings.HasPrefix(out, "USER") { // the ps of Android 7 and older, which knows neither option
-		return Reading{}, &core.UnsupportedError{Msg: "reading memory needs Android 8 or later"}
-	}
-	if err := a.readPackages(ctx, targets); err != nil {
-		return Reading{}, err
+		return Reading{}, errOldAndroid
 	}
 	procs := parseAndroidPS(out)
 	if len(procs) == 0 {
 		return Reading{}, fmt.Errorf("ps listed no process: %s", firstLine(out))
 	}
-	picked := pick(targets, procs, func(p androidProc) int { return p.pid }, a.matches)
+	if err := a.readPackages(ctx, targets, procs); err != nil {
+		return Reading{}, err
+	}
+	picked := pick(MaxProcesses, targets, procs, func(p androidProc) int { return p.pid }, a.matches)
 	r := Reading{At: now()}
 	measured := map[int]Process{}
 	if len(picked.pids) > 0 {
@@ -106,13 +128,16 @@ func (a *android) matches(t Target, p androidProc) bool {
 }
 
 // readPackages reads which uid each package has, when a target names an
-// app it does not know.
-func (a *android) readPackages(ctx context.Context, targets []Target) error {
+// app it does not know, or one that was installed anew since: its main
+// process, which has the package's name, then runs under another uid.
+func (a *android) readPackages(ctx context.Context, targets []Target, procs []androidProc) error {
 	missing := false
 	for _, t := range targets {
-		if _, ok := a.packages[t.AppID]; t.AppID != "" && !ok {
-			missing = true
+		if t.AppID == "" {
+			continue
 		}
+		uid, ok := a.packages[t.AppID]
+		missing = missing || !ok || slices.ContainsFunc(procs, func(p androidProc) bool { return p.name == t.AppID && p.uid != uid })
 	}
 	if !missing || (a.packages != nil && now().Sub(a.listed) < packagesEvery) {
 		return nil
@@ -124,8 +149,8 @@ func (a *android) readPackages(ctx context.Context, targets []Target) error {
 	a.packages, a.sharing, a.listed = map[string]int{}, map[int]int{}, now()
 	for _, m := range packageRow.FindAllStringSubmatch(out, -1) {
 		if uid, err := strconv.Atoi(m[2]); err == nil {
-			a.packages[m[1]] = uid
-			a.sharing[uid]++
+			a.packages[m[1]] = uid % usersUIDs
+			a.sharing[uid%usersUIDs]++
 		}
 	}
 	return nil
@@ -183,7 +208,7 @@ func parseAndroidPS(out string) []androidProc {
 		pid, err1 := strconv.Atoi(f[0])
 		uid, err2 := strconv.Atoi(f[1])
 		if err1 == nil && err2 == nil {
-			ps = append(ps, androidProc{pid, uid, strings.Join(f[2:], " ")})
+			ps = append(ps, androidProc{pid, uid % usersUIDs, strings.Join(f[2:], " ")})
 		}
 	}
 	return ps

@@ -41,5 +41,5 @@ func (d *Driver) MemorySource() (procmem.Source, error) {
 	if !ok {
 		return nil, &core.UnsupportedError{Msg: "reading memory needs an adb shell to the device, which this driver has not got"}
 	}
-	return procmem.NewAndroid(sh), nil
+	return procmem.ForAndroid(d.info, sh) // d.info.OSVersion is the API level
 }

@@ -18,8 +18,8 @@ const (
 	MeasurePSS       = "pss"
 )
 
-// MaxProcesses is the most processes one reading measures. Usage.More
-// counts a target's processes beyond it.
+// MaxProcesses is the most processes one reading of an Android device
+// measures, each of which costs it time. Usage.More counts the others.
 const MaxProcesses = 32
 
 // ReadTimeout bounds one reading.
@@ -51,9 +51,9 @@ type Process struct {
 type Usage struct {
 	Bytes     int64     `json:"bytes"`
 	Processes []Process `json:"processes"`
-	// More counts the processes found and not measured: those beyond
-	// MaxProcesses, and on Android those beyond the time one reading takes
-	// or without a total in their report.
+	// More counts the processes found and not measured, on Android only:
+	// those beyond MaxProcesses or the time one reading takes, and those
+	// without a total in their report.
 	More int `json:"more,omitempty"`
 	// SharedUID says that other packages share the app's Android uid, so
 	// only processes named after the package are counted.
@@ -119,13 +119,14 @@ func isTrue(b *bool) bool { return b != nil && *b }
 
 // picks is which processes each target matched, each pid measured once.
 type picks struct {
-	pids    []int // distinct, in the order found, at most MaxProcesses
+	pids    []int // distinct, in the order found, at most the limit
 	targets [][]int
 	more    []int
 }
 
-// pick matches every process against every target.
-func pick[P any](targets []Target, procs []P, pid func(P) int, match func(Target, P) bool) picks {
+// pick matches every process against every target and takes at most limit
+// of them, or all with limit 0.
+func pick[P any](limit int, targets []Target, procs []P, pid func(P) int, match func(Target, P) bool) picks {
 	r := picks{targets: make([][]int, len(targets)), more: make([]int, len(targets))}
 	taken := map[int]bool{}
 	for i, t := range targets {
@@ -135,7 +136,7 @@ func pick[P any](targets []Target, procs []P, pid func(P) int, match func(Target
 			}
 			id := pid(p)
 			if !taken[id] {
-				if len(r.pids) == MaxProcesses {
+				if limit > 0 && len(r.pids) == limit {
 					r.more[i]++
 					continue
 				}

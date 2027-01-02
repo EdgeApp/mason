@@ -22,4 +22,10 @@ func TestMemorySource(t *testing.T) {
 	if _, err := (&Driver{}).MemorySource(); !errors.As(err, &unsupported) {
 		t.Errorf("no adb: %v", err)
 	}
+	if _, err := (&Driver{device: memoryShell{}, info: &core.PlatformInfo{OSVersion: "25"}}).MemorySource(); !errors.As(err, &unsupported) {
+		t.Errorf("Android 7: %v", err)
+	}
+	if _, err := (&Driver{device: memoryShell{}, info: &core.PlatformInfo{OSVersion: "26"}}).MemorySource(); err != nil {
+		t.Errorf("Android 8: %v", err)
+	}
 }
