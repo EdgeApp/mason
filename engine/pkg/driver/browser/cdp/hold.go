@@ -357,8 +357,10 @@ func (i *interceptor) onward(r *heldRequest) func(func(error)) {
 	return func(then func(error)) { i.pass(r.s, r.p, then) }
 }
 
-// abort fails r as the browser closes. mu is held.
+// abort fails r as the browser closes, in place of an answer that waits for its
+// turn. mu is held.
 func (i *interceptor) abort(r *heldRequest) {
+	i.dropQueued(r.p)
 	i.letGo(r, holdFailed, func(then func(error)) { i.fail(r.s, r.p, proto.NetworkErrorReasonAborted, then) })
 }
 
@@ -802,14 +804,16 @@ func (i *interceptor) close() {
 	}
 }
 
-// unsafeToClose waits for Chrome to have failed what close failed. It says why a
-// held request could still go out at Browser.close, "" when none can. stuck is
-// the step that is stuck, if any.
+// unsafeToClose waits for Chrome to have failed what close failed, and fails the
+// mocked requests whose answers still wait. It says why a held request could still
+// go out at Browser.close, "" when none can. stuck is the step that is stuck, if
+// any.
 func (i *interceptor) unsafeToClose(stuck string) string {
 	if i == nil {
 		return ""
 	}
 	i.mu.Lock()
+	i.failQueued()
 	inForce := len(i.holds) > 0
 	var held []*heldRequest
 	var calls []*pendingCall

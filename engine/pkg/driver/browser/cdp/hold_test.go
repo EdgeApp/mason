@@ -444,15 +444,13 @@ func TestHoldFulfillBurst(t *testing.T) {
 		done <- g.release(flow.ReleaseNetworkStep{Name: "h", Action: flow.ReleaseFulfill, Response: &flow.NetworkResponseSpec{Body: strings.Repeat("b", size)}})
 	}()
 	each := int64(base64.StdEncoding.EncodedLen(size))
-	eventually(t, "the calls to be posted", func() bool { _, bytes := g.socket.held(); return bytes == requests*each })
-	g.socket.mu.Lock()
+	eventually(t, "the answers to wait", func() bool { _, bytes := g.socket.held(); return bytes == requests*each })
 	bodies := map[*byte]int{}
-	for _, m := range g.socket.queue {
-		if p, ok := m.posted.Params.(*fulfillRequest); ok {
-			bodies[&p.Body[0]]++
-		}
+	g.i.mu.Lock()
+	for _, q := range g.i.queued {
+		bodies[&q.params.Body[0]]++
 	}
-	g.socket.mu.Unlock()
+	g.i.mu.Unlock()
 	if len(bodies) != 1 {
 		t.Errorf("the calls have %d copies of the body", len(bodies))
 	}
@@ -593,6 +591,39 @@ func TestHoldNames(t *testing.T) {
 	}
 	if got := g.has("other"); got != "no hold" {
 		t.Errorf("the hold that failed: %q", got)
+	}
+}
+
+// Chrome gets a release's answer before what lets go of the request later, and
+// not at all once the session ends.
+func TestHoldReleaseWaitsForItsTurn(t *testing.T) {
+	shorten(t, &recordCallWait, 20*time.Millisecond)
+	for _, end := range []string{"timeout", "close"} {
+		t.Run(end, func(t *testing.T) {
+			g := newHeldRig(t)
+			g.mock("s2", bodyMock())
+			g.chrome.hold("s2")
+			g.pause("s2", "0", "a") // has the connection's room
+			g.wantFulfilled("0")
+			g.hold("h", "b", flow.HoldOne)
+			g.pause("s1", "1", "b")
+			g.wantHas("h", "1")
+			r := g.release(flow.ReleaseNetworkStep{Name: "h", Action: flow.ReleaseFulfill, Response: &flow.NetworkResponseSpec{Body: largeBody()}})
+			wantError(t, r, "not answered for 1")
+			g.wantQueued(1)
+			want := []string{"fulfill", "continue"}
+			if end == "timeout" {
+				g.i.mu.Lock()
+				g.i.find("h").held[0].timer.Reset(0)
+				g.i.mu.Unlock()
+			} else {
+				want = []string{"fail"}
+				g.i.close()
+			}
+			g.wantAnswered("s1", "1", want...)
+			g.chrome.release("s2")
+			g.wantAnswers("s1", "1", want...)
+		})
 	}
 }
 

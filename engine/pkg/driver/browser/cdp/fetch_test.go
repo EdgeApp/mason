@@ -58,16 +58,24 @@ func (g *fetchRig) pause(session, id, path string) {
 		session, id, "n"+id, "http://x/"+path)
 }
 
+// pausedID is the paused request a call answers, "" for none. The params start
+// with it, and a large body after it is not looked at.
+func (c fakeCall) pausedID() string {
+	rest, ok := strings.CutPrefix(string(c.Params[:min(len(c.Params), 100)]), `{"requestId":"`)
+	if !ok || !strings.HasPrefix(c.Method, "Fetch.") {
+		return ""
+	}
+	id, _, _ := strings.Cut(rest, `"`)
+	return id
+}
+
 // answers are the calls session got for the paused request id.
 func (g *fetchRig) answers(session, id string) []string {
 	g.chrome.mu.Lock()
 	defer g.chrome.mu.Unlock()
 	var out []string
 	for _, c := range g.chrome.calls {
-		var p struct {
-			ID string `json:"requestId"`
-		}
-		if c.SessionID == session && strings.HasPrefix(c.Method, "Fetch.") && json.Unmarshal(c.Params, &p) == nil && p.ID == id {
+		if c.SessionID == session && c.pausedID() == id {
 			out = append(out, strings.TrimSuffix(strings.TrimPrefix(c.Method, "Fetch."), "Request"))
 		}
 	}
@@ -322,14 +330,15 @@ func TestFetchMockRefused(t *testing.T) {
 }
 
 // Mocked requests that wait to be answered share one copy of the body and weigh
-// what it takes on the connection, so a new tab's set-up waits behind them.
+// what it takes on the connection, so a new tab's set-up waits behind them. Few
+// of them are on the connection at a time.
 func TestFetchBurst(t *testing.T) {
 	shorten(t, &recordCallWait, 50*time.Millisecond)
 	out := captureLog(t)
 	g := newFetchRig(t)
 	rec := startRecorder(g.client, g.l, nil, func(context.Context) {})
 	t.Cleanup(rec.stop)
-	const requests, size = 8, 1 << 20
+	const requests, size = 12, maxAnswerBytes / 4
 	g.mock("s1", &flow.MockNetworkStep{URL: "*/a", Response: flow.MockResponseSpec{Body: strings.Repeat("b", size)}})
 	wantNothingHeld(t, g.socket)
 
@@ -356,8 +365,8 @@ func TestFetchBurst(t *testing.T) {
 	g.i.mu.Lock()
 	body := &g.i.mocks[0].answer.body[0]
 	g.i.mu.Unlock()
-	g.socket.mu.Lock()
 	shared := 0
+	g.socket.mu.Lock()
 	for _, m := range g.socket.queue {
 		if m.posted == nil {
 			continue
@@ -367,8 +376,19 @@ func TestFetchBurst(t *testing.T) {
 		}
 	}
 	g.socket.mu.Unlock()
+	g.i.mu.Lock()
+	for _, q := range g.i.queued {
+		if &q.params.Body[0] == body {
+			shared++
+		}
+	}
+	posted := requests - len(g.i.queued)
+	g.i.mu.Unlock()
 	if shared < requests-1 { // one is being written
 		t.Errorf("%d of %d waiting answers share the mock's body", shared, requests)
+	}
+	if want := int(maxAnswerBytes / each); posted != want {
+		t.Errorf("%d answers of %d bytes are on the connection, want %d", posted, each, want)
 	}
 	// Past its own time, the set-up still waits for the bodies ahead of it.
 	time.Sleep(3 * recordCallWait)
@@ -377,9 +397,137 @@ func TestFetchBurst(t *testing.T) {
 	}
 	unlock()
 	wantNothingHeld(t, g.socket)
-	for n := range requests {
-		g.wantAnswers("s1", fmt.Sprint(n), "fulfill")
+	if got := g.count("s1", "Fetch.fulfillRequest"); got != requests {
+		t.Errorf("%d answers reached Chrome", got)
 	}
+}
+
+// bodyMock answers */a with a body of over half the bound, so one is alone on the
+// connection.
+func bodyMock() *flow.MockNetworkStep {
+	return &flow.MockNetworkStep{URL: "*/a", Response: flow.MockResponseSpec{Body: largeBody()}}
+}
+
+func largeBody() string { return strings.Repeat("b", maxAnswerBytes*2/5) }
+
+// fulfilled are the requests whose answer has a body, in the order Chrome got
+// the answers, and wantFulfilled waits for them.
+func (g *fetchRig) fulfilled() string {
+	g.chrome.mu.Lock()
+	defer g.chrome.mu.Unlock()
+	var ids []string
+	for _, c := range g.chrome.calls {
+		if c.Method == "Fetch.fulfillRequest" {
+			ids = append(ids, c.pausedID())
+		}
+	}
+	return strings.Join(ids, " ")
+}
+
+func (g *fetchRig) wantFulfilled(want string) {
+	g.t.Helper()
+	for start := time.Now(); g.fulfilled() != want; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			g.t.Fatalf("Chrome got the answers of %q, want %q", g.fulfilled(), want)
+		}
+	}
+}
+
+// wantQueued waits until n answers wait for their turn.
+func (g *fetchRig) wantQueued(n int) {
+	g.t.Helper()
+	eventually(g.t, fmt.Sprint(n, " answers to wait"), func() bool {
+		g.i.mu.Lock()
+		defer g.i.mu.Unlock()
+		return len(g.i.queued) == n
+	})
+}
+
+// An answer that waits has its turn however the one before it ends, and nothing
+// else waits for it.
+func TestFetchAnswersTakeTurns(t *testing.T) {
+	// burst has the answer to 1 on the connection, with no answer of Chrome's,
+	// and those to 2 and 3 waiting, of which 3 is on another session.
+	burst := func(t *testing.T) *fetchRig {
+		g := newFetchRig(t)
+		g.mock("s1", bodyMock())
+		g.mock("s2", bodyMock())
+		g.chrome.hold("s1")
+		g.pause("s1", "1", "a")
+		g.pause("s1", "2", "a")
+		g.pause("s2", "3", "a")
+		g.wantQueued(2)
+		g.wantFulfilled("1")
+		return g
+	}
+	t.Run("answered", func(t *testing.T) {
+		g := burst(t)
+		// What has no body does not wait.
+		g.pause("s2", "4", "other")
+		g.wantAnswered("s2", "4", "continue")
+		g.mock("s2", mockStep("*/empty"))
+		g.pause("s2", "5", "empty")
+		g.wantAnswered("s2", "5", "fulfill")
+		g.wantFulfilled("1 5")
+		g.chrome.release("s1")
+		g.wantFulfilled("1 5 2 3")
+		wantNothingHeld(t, g.socket)
+	})
+	t.Run("refused", func(t *testing.T) {
+		g := burst(t)
+		g.chrome.refuses(func(c fakeCall) error {
+			if c.Method == "Fetch.fulfillRequest" {
+				return errors.New("no")
+			}
+			return nil
+		})
+		g.chrome.release("s1")
+		g.wantFulfilled("1 2 3")
+		eventually(t, "the three to go on", func() bool { return g.count("*", "Fetch.continueRequest") == 3 })
+		wantNothingHeld(t, g.socket)
+	})
+	t.Run("session ends", func(t *testing.T) {
+		g := burst(t)
+		g.chrome.end("", "s1")
+		g.wantFulfilled("1 3") // 2 is gone with its session
+		wantNothingHeld(t, g.socket)
+	})
+	t.Run("connection ends", func(t *testing.T) {
+		g := burst(t)
+		g.chrome.hangUp()
+		g.wantQueued(0)
+		wantNothingHeld(t, g.socket)
+	})
+	t.Run("clear", func(t *testing.T) {
+		g := burst(t)
+		done := make(chan struct{})
+		go func() { g.i.clear(context.Background()); close(done) }()
+		// Turned off first, interception would let them go to their server.
+		g.wantFulfilled("1 2 3")
+		g.chrome.release("s1")
+		<-done
+		for _, s := range []string{"s1", "s2"} {
+			if got := g.chrome.methods(s); got[len(got)-1] != "Fetch.disable" {
+				t.Errorf("the last call of %s is %s", s, got[len(got)-1])
+			}
+		}
+	})
+	t.Run("close", func(t *testing.T) {
+		g := burst(t)
+		if why := g.i.unsafeToClose(""); why != "" {
+			t.Error(why)
+		}
+		g.wantAnswered("s1", "2", "fail")
+		g.wantAnswered("s2", "3", "fail")
+		g.pause("s2", "4", "a") // none may wait now
+		g.wantAnswered("s2", "4", "fail")
+	})
+}
+
+// wantAnswered is wantAnswers while other calls wait.
+func (g *fetchRig) wantAnswered(session, id string, want ...string) {
+	g.t.Helper()
+	eventually(g.t, fmt.Sprintf("%v for %s", want, id), func() bool { return slices.Equal(g.answers(session, id), want) })
 }
 
 // The interceptor's calls outlast the recorder, and end once the browser has.

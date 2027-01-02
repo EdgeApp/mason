@@ -333,8 +333,8 @@ const (
 	maxLoadWait = 30 * time.Second
 )
 
-// callLoad is the size of the scripts in the calls that wait to be written or
-// answered. They all pass the one connection, so a wait for any call grows
+// callLoad is the size of the scripts and bodies in the calls that wait to be
+// written or answered, and of the bodies that wait to be posted (fetch.go). They all pass the one connection, so a wait for any call grows
 // with the load.
 type callLoad struct {
 	mu    sync.Mutex

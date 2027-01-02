@@ -11,6 +11,9 @@ package cdp
 // arrival order, and go-rod does not see it. That goroutine must not wait for
 // the browser, so the interceptor only posts calls. A hold comes first, then a
 // block, then a mock, and then the network.
+//
+// All calls share one connection, first in, first out, so the answers that carry
+// a body take turns (answerQueue): a step's own calls wait behind few of them.
 
 import (
 	"container/list"
@@ -34,6 +37,12 @@ import (
 // errInterceptionGone is Chrome's answer about a request that is no longer
 // paused: the page canceled it, or another call answered it.
 var errInterceptionGone = &rodcdp.Error{Code: -32602, Message: "Invalid InterceptionId."}
+
+// maxAnswerBytes is what the answers with a body weigh at most that are posted
+// and that Chrome has not answered. One that weighs more goes alone. Chrome takes
+// some 40 MB a second, and a step makes dozens of calls, each behind what is
+// posted. With less, answers of 1 MB take no less time in all than one by one.
+const maxAnswerBytes = 2 << 20
 
 // networkMock answers the requests that match it.
 type networkMock struct {
@@ -107,6 +116,24 @@ type pausedRequest struct {
 // heard of. The newest stay.
 const maxSettledMarks = 1000
 
+// queuedAnswer is an answer with a body that waits for its turn.
+type queuedAnswer struct {
+	s      *fetchSession
+	p      *pausedRequest
+	params *fulfillRequest
+	then   func(error)
+}
+
+func (q *queuedAnswer) size() int64 { return int64(q.params.size()) }
+
+// answerQueue bounds the bodies on the connection. It is under the interceptor's
+// mutex.
+type answerQueue struct {
+	queued []*queuedAnswer // oldest first
+	posted int64           // what the posted ones weigh that have not ended
+	last   bool            // the browser closes next, so none may wait
+}
+
 // heldMark is what the network log is to show of a request that a hold has or
 // had. The interceptor keeps it until the log has heard of the request, and the
 // log from then on. Only the fields above shown never change.
@@ -173,6 +200,7 @@ type interceptor struct {
 	unheard map[string][]*heldMark
 	settled *list.List // of *heldMark
 
+	answerQueue
 	holdBook // hold.go
 }
 
@@ -306,26 +334,114 @@ func goneRequest(err error) bool {
 	return errors.Is(err, errInterceptionGone) || errors.Is(err, rodcdp.ErrSessionNotFound)
 }
 
-// The three ways to answer a paused request. then is told Chrome's answer.
+// The three ways to answer a paused request. then is told Chrome's answer. Chrome
+// gets the answers to one request in the order they were given.
 
 func (i *interceptor) resume(s *fetchSession, p *pausedRequest, then func(error)) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.postQueued(p)
 	i.answer(s, "Fetch.continueRequest", proto.FetchContinueRequest{RequestID: p.ID}, then)
 }
 
-func (i *interceptor) fulfill(s *fetchSession, p *pausedRequest, a *cannedAnswer, then func(error)) {
-	i.answer(s, "Fetch.fulfillRequest", a.to(p.ID), then)
-}
-
 func (i *interceptor) fail(s *fetchSession, p *pausedRequest, reason proto.NetworkErrorReason, then func(error)) {
-	i.answer(s, "Fetch.failRequest", proto.FetchFailRequest{RequestID: p.ID, ErrorReason: reason}, then)
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.postQueued(p)
+	i.postFail(s, p, reason, then)
 }
 
-func (i *interceptor) answer(s *fetchSession, method string, params any, then func(error)) {
+func (i *interceptor) fulfill(s *fetchSession, p *pausedRequest, a *cannedAnswer, then func(error)) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	q := &queuedAnswer{s: s, p: p, params: a.to(p.ID), then: then}
+	switch {
+	case q.size() == 0:
+		i.postQueued(p)
+		i.postAnswer(q)
+	case len(i.queued) == 0 && i.hasRoom(q):
+		i.postAnswer(q)
+	case i.last:
+		i.postFail(s, p, proto.NetworkErrorReasonAborted, then)
+	default:
+		i.queued = append(i.queued, q)
+		i.client.load().add(q.size()) // the waits for it count what is ahead of it
+	}
+}
+
+// answer posts an answer, and returns its call. mu is held.
+func (i *interceptor) answer(s *fetchSession, method string, params any, then func(error)) *pendingCall {
 	var told func([]byte, error)
 	if then != nil {
 		told = func(_ []byte, err error) { then(err) }
 	}
-	i.client.post(s.ctx, s.id, method, params, told)
+	return i.client.post(s.ctx, s.id, method, params, told)
+}
+
+func (i *interceptor) postFail(s *fetchSession, p *pausedRequest, reason proto.NetworkErrorReason, then func(error)) {
+	i.answer(s, "Fetch.failRequest", proto.FetchFailRequest{RequestID: p.ID, ErrorReason: reason}, then)
+}
+
+// hasRoom reports whether q can be posted now. mu is held.
+func (i *interceptor) hasRoom(q *queuedAnswer) bool {
+	return i.posted == 0 || i.posted+q.size() <= maxAnswerBytes
+}
+
+// postAnswer posts q. However its call ends, by Chrome's answer, with its session
+// or with the connection, the next in the queue then has its turn. mu is held.
+func (i *interceptor) postAnswer(q *queuedAnswer) {
+	size := q.size()
+	i.posted += size
+	c := i.answer(q.s, "Fetch.fulfillRequest", q.params, q.then)
+	if size == 0 {
+		return
+	}
+	go func() {
+		<-c.done
+		i.mu.Lock()
+		defer i.mu.Unlock()
+		i.posted -= size
+		for len(i.queued) > 0 && i.hasRoom(i.queued[0]) {
+			i.postAnswer(i.unqueue(0))
+		}
+	}()
+}
+
+// unqueue takes the nth answer out of the queue. mu is held.
+func (i *interceptor) unqueue(n int) *queuedAnswer {
+	q := i.queued[n]
+	i.queued = slices.Delete(i.queued, n, n+1)
+	i.client.load().add(-q.size())
+	return q
+}
+
+// postQueued posts the answers to p that wait, before their turn. mu is held.
+func (i *interceptor) postQueued(p *pausedRequest) {
+	for _, q := range i.dropQueued(p) {
+		i.postAnswer(q)
+	}
+}
+
+// dropQueued takes the answers to p out of the queue. mu is held.
+func (i *interceptor) dropQueued(p *pausedRequest) (dropped []*queuedAnswer) {
+	for n := 0; n < len(i.queued); {
+		if i.queued[n].p == p {
+			dropped = append(dropped, i.unqueue(n))
+		} else {
+			n++
+		}
+	}
+	return dropped
+}
+
+// failQueued fails what still waits for its answer, and lets none wait from then
+// on: Browser.close would send such a request to its server. mu is held.
+func (i *interceptor) failQueued() {
+	i.last = true
+	for len(i.queued) > 0 {
+		q := i.unqueue(0)
+		i.postFail(q.s, q.p, proto.NetworkErrorReasonAborted, q.then)
+	}
 }
 
 func (i *interceptor) mark(p *pausedRequest, mocked, blocked bool) {
@@ -528,6 +644,10 @@ func (i *interceptor) clear(ctx context.Context) {
 	calls := i.clearHolds()
 	i.unlock()
 	i.mu.Lock()
+	// Once interception is off, Chrome sends what is still paused to its server.
+	for len(i.queued) > 0 {
+		i.postAnswer(i.unqueue(0))
+	}
 	var sessions []*fetchSession
 	for _, s := range i.sessions {
 		s.rules = false
