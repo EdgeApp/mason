@@ -153,6 +153,18 @@ func (s *StartSamplerStep) EffectiveIntervalMs() int {
 	return DefaultSamplerIntervalMs
 }
 
+// GetMemoryStep reads the memory of an app's or a named process's processes once, without restarting or stopping them, and answers {platform, measure, at, readMs, running, bytes, processes: [{pid, name, appId, bytes, foreground, breakdown}]}: the footprint on iOS and tvOS and their simulators, PSS with its breakdown on Android. appId alone is every process of the app, process alone every process with that name, both the app's processes with that name; with neither, the flow file's own app, else the session's. On Android the renderer of a WebView in the app is not among its processes: read it by its own process name. On a simulator appId is the app's main process alone: read its WebContent processes by name. A target that is not running answers running false.
+type GetMemoryStep struct {
+	BaseStep `yaml:",inline"`
+	AppID    string `yaml:"appId"`   // Bundle id or package (default, when process is not given either: the flow file's own app, else the session's)
+	Process  string `yaml:"process"` // Exact process name, e.g. com.apple.WebKit.WebContent
+}
+
+// Describe names what is read.
+func (s *GetMemoryStep) Describe() string {
+	return strings.TrimSuffix("getMemory: "+strings.TrimSpace(s.AppID+" "+s.Process), ": ")
+}
+
 // SetDisplayDensityStep sets an Android device's display density (wm density), in dots per inch, until resetDisplayDensity or the end of the session, which resets it. Both Android drivers (uiautomator2 and devicelab) run it over adb; iOS, the browser, the computer device and Appium answer UNSUPPORTED.
 type SetDisplayDensityStep struct {
 	BaseStep `yaml:",inline"`

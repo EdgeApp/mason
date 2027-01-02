@@ -1306,6 +1306,52 @@ the session ends, a simulator gets its starting size back and a physical
 iPhone's app is terminated, never relaunched. Android, the browser, the
 computer device and tvOS answer `UNSUPPORTED`.
 
+**Memory.** `getMemory` (`{"appId", "process"}`) reads the memory of an app's
+or a named process's processes once, with the platform's own measure. It
+restarts and stops nothing:
+
+```json
+{ "platform": "android", "measure": "pss", "at": "2027-01-02T09:30:00.123Z", "readMs": 640,
+  "running": true, "bytes": 217174016,
+  "processes": [ { "pid": 4073, "name": "com.example.app", "appId": "com.example.app", "bytes": 217174016,
+    "breakdown": { "javaHeap": 37085184, "nativeHeap": 56147968, "code": 52727808, "stack": 2457600,
+                   "graphics": 21512192, "privateOther": 13221888, "system": 34021376, "swapPss": 4828160 } } ] }
+```
+
+- `appId` alone is every process of the app, `process` alone every process
+  with exactly that name, both the app's processes with that name; with
+  neither, the app of the flow file the step stands in, else the session's
+  (`USAGE` without one).
+- `bytes` is the sum over `processes`, which come foreground first, then the
+  largest. A target that is not running is no error: `running` is false and
+  `bytes` 0. On Android one reading measures at most 32 processes, for
+  at most 20 s, and counts the rest in `more`.
+- Android (`pss`) reads `dumpsys meminfo --local` of each process, native
+  ones and a browser's page processes included, which does not call into the
+  process, and counts one that gives no total in `more`.
+  An app's processes are those under its uid, whatever `android:process`
+  names them, and the isolated ones named after its package. When packages
+  share a uid (`sharedUid: true`), only those named after the package count.
+  The renderer of a WebView in the app is not among them: it runs under a uid
+  of its own and is named after the WebView's package, such as
+  `com.google.android.webview:sandboxed_process0:…`. Give its full name, as
+  `ps -A -o NAME` prints it, as `process` to read it.
+- iOS and tvOS 17 or later (`footprint`) are read from the device's own
+  process table, which Xcode's Activity Monitor shows too, over the
+  CoreDevice tunnel: about 1.5 s. An app's processes are its own and those
+  that work for it, such as its WebContent processes. `foreground` is true
+  for those that run at the priority of what is on screen, so for
+  `{"appId": "com.apple.mobilesafari", "process":
+  "com.apple.WebKit.WebContent"}` the first process is the one that holds
+  the page in front. It needs Developer Mode and the developer disk image.
+- A simulator (`footprint`) is read from the Mac's own process table. It does
+  not tell which app a process belongs to, so there `appId` is the app's main
+  process alone, without its WebContent processes and extensions, and `appId`
+  with `process` is `UNSUPPORTED`. Read `com.apple.WebKit.WebContent` as
+  `process`: it is every such process of the simulator.
+- The browser, the computer device, cloud devices, Android 7 and older
+  and iOS and tvOS 16 and older answer `UNSUPPORTED`.
+
 **Samplers.** `startSampler` (`{"kind": "cpu"|"memory"|"frames", "appId",
 "intervalMs"}`) answers `{kind, appId, intervalMs}` and samples in the
 background; `stopSampler` (`{"kind"}`) stops it and answers the same fields

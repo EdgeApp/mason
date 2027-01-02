@@ -213,6 +213,20 @@ describe('device step data', () => {
     md.close()
   })
 
+  test('getMemory sends its fields and returns its data', async () => {
+    const md = await connect()
+    const dev = await md.attach({ device: 'mock-1' })
+    const sent = (name) => requests.filter((r) => r.url.endsWith(`/commands/${name}`)).at(-1).body
+    const reading = {
+      platform: 'ios', measure: 'footprint', at: '2027-01-02T09:30:01.010Z', readMs: 12, running: true, bytes: 5,
+      processes: [{ pid: 360, name: 'web', bytes: 5, foreground: true }],
+    }
+    answers.getMemory = { data: reading }
+    assert.deepEqual((await dev.getMemory({ appId: 'app.x', process: 'web' })).data, reading)
+    assert.deepEqual(sent('getMemory'), { appId: 'app.x', process: 'web' })
+    md.close()
+  })
+
   test('keyboardVisible, the samplers and the AI checks return their data', async () => {
     const md = await connect()
     const dev = await md.attach({ device: 'mock-1' })

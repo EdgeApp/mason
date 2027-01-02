@@ -34,6 +34,8 @@ maestro-d addInitScript --name marker --script 'window.__marker = 1'
 maestro-d removeInitScript mic
 maestro-d switchFrame 'https://pay.example/card*'    # the browser: later steps work in that iframe; --top goes back to the page
 maestro-d keyboardVisible --json | jq .data.visible
+maestro-d getMemory com.example.app --json | jq .data.bytes
+maestro-d getMemory --process com.apple.WebKit.WebContent --appId com.apple.mobilesafari --json   # the page in front comes first
 maestro-d startSampler memory --appId com.example.app --intervalMs 500
 maestro-d stopSampler memory --json | jq .data.mean
 maestro-d assertWithAI "A sign-in form with an email field is on screen" --json | jq .data.verdict
