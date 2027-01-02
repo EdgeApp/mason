@@ -123,7 +123,7 @@ func TestServiceOpensDeviceInfo(t *testing.T) {
 	}
 	defer svc.Close()
 	// The recorded directory lists the device-info service.
-	port := svc.services[deviceInfoService]
+	port := svc.dir.services[deviceInfoService]
 	if port == 0 {
 		t.Fatal("no device-info service in the directory")
 	}

@@ -11,10 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
-
-	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
 // displayService is the device service that streams its displays.
@@ -45,8 +42,9 @@ type dialer interface {
 var errNoTunnel = errors.New("no CoreDevice tunnel")
 
 // endpointFinder returns the addresses where a device's service
-// directory may listen, best first. Each connected device has its own.
-type endpointFinder func(ctx context.Context) []netip.AddrPort
+// directory may listen, best first. Each connected device has its own. An
+// error means that it could not look, which is not the same as none.
+type endpointFinder func(ctx context.Context) ([]netip.AddrPort, error)
 
 // directory is what the service directory's handshake says.
 type directory struct {
@@ -61,25 +59,19 @@ type service struct {
 	// Local is the Mac's tunnel-side address; Remote the device's.
 	Local, Remote net.IP
 
-	d        dialer
-	host     string         // the device's tunnel address
-	services map[string]int // the directory's services and ports
+	d   dialer
+	dir knownDirectory
 }
 
 // open connects to another of the device's services by name.
 func (s *service) open(ctx context.Context, name string) (*xpcConn, error) {
-	port, ok := s.services[name]
-	if !ok {
-		return nil, fmt.Errorf("the device does not offer %s", name)
-	}
-	addr := net.JoinHostPort(s.host, strconv.Itoa(port))
-	conn, err := dialConn(ctx, s.d, addr)
+	conn, err := tunnelsOf(s.d).dial(ctx, s.dir, name)
 	if err != nil {
 		return nil, err
 	}
 	c, err := newXPCConn(conn)
 	if err != nil {
-		return nil, fmt.Errorf("%s at %s: %w", name, addr, err)
+		return nil, fmt.Errorf("%s at %s: %w", name, conn.RemoteAddr(), err)
 	}
 	return c, nil
 }
@@ -91,81 +83,23 @@ func (s *service) Close() {
 	}
 }
 
-// directories holds each device's service directory, as its handshake gave
-// it, for the connections a process makes through one dialer. A process
-// does the handshake once per device and tunnel: a handshake while one of
-// its service connections to the device is open makes CoreDeviceService
-// lose the device until it restarts (every devicectl call then takes 20 s
-// and fails with "Failed to allocate RSD device"). Opening more service
-// connections through a known directory is harmless.
-var directories = struct {
-	sync.Mutex
-	m map[directoryKey]knownDirectory
-}{m: map[directoryKey]knownDirectory{}}
-
-type directoryKey struct {
-	d    dialer
-	udid string
-}
-
-type knownDirectory struct {
-	at       netip.AddrPort // where the directory answered: the tunnel
-	services map[string]int
-}
-
-// dialService connects to udid's display service. It reuses the directory
-// it knows while the tunnel it came through is still among the endpoints
-// find returns; otherwise it reads the directories there, skipping the
-// other devices', and closes the directory's connection once it has read
-// it. Dials are serialized, so no handshake overlaps another dial.
+// dialService connects to udid's display service. When a directory it
+// already knew leads nowhere, it reads the directory again.
 func dialService(ctx context.Context, d dialer, find endpointFinder, udid string) (*service, error) {
-	directories.Lock()
-	defer directories.Unlock()
-	key := directoryKey{d, strings.ToUpper(udid)}
-	eps := find(ctx)
-	if known, ok := directories.m[key]; ok {
-		if slices.Contains(eps, known.at) {
-			svc, err := connectDisplay(ctx, d, known)
-			if err == nil {
-				return svc, nil
-			}
-			logger.Info("capture %s: the known service directory failed (%v); reading it again", udid, err)
-		}
-		delete(directories.m, key)
+	var svc *service
+	err := tunnelsOf(d).through(ctx, find, udid, displayService, true, func(dir knownDirectory) (err error) {
+		svc, err = connectDisplay(ctx, d, dir)
+		return err
+	})
+	if errors.As(err, new(notOffered)) {
+		return nil, fmt.Errorf("%s does not offer %s (it needs iOS 27 or later and its developer disk image)", udid, displayService)
 	}
-	var errs []error
-	for _, ep := range eps {
-		addr := ep.String()
-		rsd, dir, err := readDirectory(ctx, d, addr)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		_ = rsd.Close()
-		if !strings.EqualFold(dir.UDID, udid) {
-			errs = append(errs, fmt.Errorf("the service directory at %s is device %s, not %s", addr, dir.UDID, udid))
-			continue // another device's tunnel
-		}
-		if _, ok := dir.Services[displayService]; !ok {
-			return nil, fmt.Errorf("%s does not offer %s (it needs iOS 27 or later and its developer disk image)", udid, displayService)
-		}
-		known := knownDirectory{at: ep, services: dir.Services}
-		svc, err := connectDisplay(ctx, d, known)
-		if err != nil {
-			return nil, err
-		}
-		directories.m[key] = known
-		return svc, nil
-	}
-	if len(errs) == 0 {
-		return nil, fmt.Errorf("%w to %s: remoted holds no tunnel connection", errNoTunnel, udid)
-	}
-	return nil, fmt.Errorf("%w to %s: %w", errNoTunnel, udid, errors.Join(errs...))
+	return svc, err
 }
 
 // connectDisplay opens the display service through a known directory.
 func connectDisplay(ctx context.Context, d dialer, known knownDirectory) (*service, error) {
-	svc := &service{Remote: net.IP(known.at.Addr().AsSlice()), d: d, host: known.at.Addr().String(), services: known.services}
+	svc := &service{Remote: net.IP(known.at.Addr().AsSlice()), d: d, dir: known}
 	ctrl, err := svc.open(ctx, displayService)
 	if err != nil {
 		return nil, err
@@ -254,11 +188,14 @@ func addrIP(a net.Addr) net.IP {
 // macOS's CoreDevice tunnel gives each device a private address, and
 // remoted keeps a connection to that device's service directory, on a
 // port that changes with every tunnel.
-func remotedEndpoints(ctx context.Context) []netip.AddrPort {
+func remotedEndpoints(ctx context.Context) ([]netip.AddrPort, error) {
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	out, _ := exec.CommandContext(cctx, "nettop", "-L", "1", "-m", "tcp", "-n", "-x", "-p", "remoted", "-J", "state").Output()
-	return parseNettop(string(out))
+	out, err := exec.CommandContext(cctx, "nettop", "-L", "1", "-m", "tcp", "-n", "-x", "-p", "remoted", "-J", "state").Output()
+	if err != nil {
+		return nil, fmt.Errorf("nettop: %w", err)
+	}
+	return parseNettop(string(out)), nil
 }
 
 var nettopRow = regexp.MustCompile(`<->([0-9A-Fa-f:]+)\.(\d+),Established`)
