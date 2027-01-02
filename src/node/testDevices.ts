@@ -235,11 +235,12 @@ const STRIPPED = new Set([
   'x-mason-csrf',
 ])
 
-/** What `testDevices.read` allows with `GET` and `HEAD`: listing devices and leases, one of each, and events. */
+/** What `testDevices.read` allows with `GET` and `HEAD`: listing devices and leases, one of each, a phone's last restart, and events. */
 const READS = [
   /^devices$/,
   /^devices\/[^/]+$/,
   /^devices\/[^/]+\/info$/,
+  /^devices\/[^/]+\/restart$/,
   /^leases$/,
   /^leases\/[^/]+$/,
   /^events$/,
@@ -253,11 +254,14 @@ const END_LEASE = /^leases\/[^/]+$/
 /** Preparing a phone again (the Devices tab's Retry, `mason devices prepare`): `testDevices.manage`. */
 const PREPARE = /^devices\/[^/]+\/prepare$/
 
+/** Restarting a phone: `testDevices.lease` for its lease's holder, or `testDevices.manage` while nobody holds it. */
+const RESTART = /^devices\/[^/]+\/restart$/
+
 /**
  * Why the actor may not make this request, or none when it may:
  * `testDevices.read` for a read, `testDevices.lease` (or
  * `testDevices.manage`, whose holder rule the engine applies) to end a
- * lease, `testDevices.manage` to prepare a phone again, and
+ * lease or restart a phone, `testDevices.manage` to prepare a phone again, and
  * `testDevices.lease` for everything else. A key's project and branch
  * scopes play no part.
  */
@@ -277,8 +281,8 @@ function refusal(
   else {
     needed = 'testDevices.lease'
     if (
-      method === 'DELETE' &&
-      END_LEASE.test(target) &&
+      ((method === 'DELETE' && END_LEASE.test(target)) ||
+        (method === 'POST' && RESTART.test(target))) &&
       can(actor, 'testDevices.manage')
     )
       return undefined

@@ -273,6 +273,7 @@ const asConfig = asObject({
       capabilities: asOptional(asUnknown),
       shaping: asOptional(asUnknown),
       leaseMaxSeconds: asOptional(asNumber),
+      autoRestart: asOptional(asBoolean),
       offered: asOptional(asBoolean, true),
     }),
   ),
@@ -644,6 +645,8 @@ export class TestDevicesNode {
           ...(device.leaseMaxSeconds == null
             ? {}
             : { leaseMax: seconds(device.leaseMaxSeconds) }),
+          // On is left out, so an engine from before the field takes the file.
+          ...(device.autoRestart === false ? { autoRestart: false } : {}),
         })),
       engine: {
         leaseMax: seconds(state.engine.leaseMaxSeconds),
@@ -1884,13 +1887,23 @@ function definedOnly<T extends object>(value: T | undefined): T | undefined {
 /** An engine's `prep`, cleaned, its fields left out when undefined at every depth. */
 function cleanPrep(raw: unknown): DevicePrep | undefined {
   const prep = definedOnly(asDevicePrep(raw))
-  const recovery = definedOnly(prep?.recovery)
-  if (prep == null || recovery == null) return prep
-  const reset = definedOnly(recovery.coreDeviceReset)
+  if (prep == null) return undefined
+  const needsHand = definedOnly(prep.needsHand)
+  const recovery = definedOnly(prep.recovery)
+  const coreDeviceReset = definedOnly(recovery?.coreDeviceReset)
+  const restart = definedOnly(recovery?.restart)
   return {
     ...prep,
-    recovery:
-      reset == null ? recovery : { ...recovery, coreDeviceReset: reset },
+    ...(needsHand == null ? {} : { needsHand }),
+    ...(recovery == null
+      ? {}
+      : {
+          recovery: {
+            ...recovery,
+            ...(coreDeviceReset == null ? {} : { coreDeviceReset }),
+            ...(restart == null ? {} : { restart }),
+          },
+        }),
   }
 }
 

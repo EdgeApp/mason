@@ -273,6 +273,8 @@ describe('Node device configuration on the master', function () {
         ['w-1', { shaping: 'conditioner' }, /a paired conditioner's id/],
         ['mac', { capabilities: {} }, /only a name and a description/],
         ['mac', { leaseMaxSeconds: 60 }, /only a name and a description/],
+        ['mac', { autoRestart: false }, /only a name and a description/],
+        ['w-1', { autoRestart: 'no' }, /autoRestart is true or false/],
       ]
       for (const [id, body, error] of refused)
         assert.throws(
@@ -434,6 +436,35 @@ describe('Node device configuration on the master', function () {
       await sleep(PUSH_DEBOUNCE_MS + 100)
       assert.equal(u.pushes(link).length, 3)
       assert.equal(u.devices.view('mldsa65:w').pending, true)
+      u.devices.stop()
+    })
+
+    it('keeps whether Mason may restart a phone: on unless it is turned off, which alone is shown and pushed', async () => {
+      const u = unit()
+      await u.connect('mldsa65:w')
+      const fp = 'mldsa65:w'
+      const shown = (): unknown => [
+        u.devices.view(fp).shared[0]!.autoRestart,
+        u.devices.configFor(fp, 1).devices[0],
+      ]
+      const on = [undefined, { id: 'w-1', offered: true }]
+      const off = [false, { id: 'w-1', autoRestart: false, offered: true }]
+      u.devices.put(manager, fp, 'w-1', {})
+      assert.deepEqual(shown(), on)
+      u.devices.put(manager, fp, 'w-1', { autoRestart: false })
+      assert.deepEqual(shown(), off)
+      assert.equal(
+        asNodeDevicesView(JSON.parse(JSON.stringify(u.devices.view(fp))))
+          .shared[0]!.autoRestart,
+        false,
+      )
+      // A save of the whole node carries it, as any field.
+      u.devices.replace(manager, fp, {
+        devices: [{ id: 'w-1', autoRestart: false }],
+      })
+      assert.deepEqual(shown(), off)
+      u.devices.put(manager, fp, 'w-1', { autoRestart: true })
+      assert.deepEqual(shown(), on)
       u.devices.stop()
     })
 
