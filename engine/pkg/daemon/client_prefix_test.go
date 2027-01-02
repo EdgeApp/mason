@@ -555,3 +555,40 @@ func TestClientWith_PrepareDevice(t *testing.T) {
 		t.Fatalf("requests: %+v", seen)
 	}
 }
+
+func TestClientWith_RestartDevice(t *testing.T) {
+	rec := &recorder{}
+	hs := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.add(r)
+		switch {
+		case strings.Contains(r.URL.Path, "/busy/"):
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"ok":false,"error":{"code":"DEVICE_IN_USE","message":"device busy is in use"}}`)
+		case r.Method == http.MethodPost:
+			fmt.Fprint(w, `{"ok":true,"device":{"id":"R5CT","state":"restarting"},"restart":{"reattach":true}}`)
+		default:
+			fmt.Fprint(w, `{"ok":true,"restart":{"running":true,"seen":["sent"]}}`)
+		}
+	}))
+	defer hs.Close()
+	c := prefixedClient(hs)
+	c.SetLease("R5CT", "lease-1")
+	started, err := c.RestartDevice(context.Background(), "R5CT", RestartRequest{AllowPasscode: true})
+	if err != nil || started.Device.State != StateRestarting || started.Restart == nil || !started.Restart.Reattach {
+		t.Fatalf("restart: %+v %v", started, err)
+	}
+	p, err := c.DeviceRestart(context.Background(), "R5CT")
+	if err != nil || !p.Running || len(p.Seen) != 1 {
+		t.Fatalf("progress: %+v %v", p, err)
+	}
+	if _, err := c.RestartDevice(context.Background(), "busy", RestartRequest{}); err == nil {
+		t.Error("a refused restart is no error")
+	}
+	if _, err := c.DeviceRestart(context.Background(), "busy"); err == nil {
+		t.Error("a refused look is no error")
+	}
+	seen := rec.all()
+	if len(seen) != 4 || seen[0].method != http.MethodPost || seen[0].path != testPrefix+"/devices/R5CT/restart" || seen[1].method != http.MethodGet {
+		t.Fatalf("requests: %+v", seen)
+	}
+}

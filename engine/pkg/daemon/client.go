@@ -820,6 +820,26 @@ func (c *Client) PrepareDevice(ctx context.Context, id string) (*DeviceResult, e
 	return &out, nil
 }
 
+// RestartDevice begins a restart of a phone on Mason's engine (POST
+// /v1/devices/{id}/restart), under the lease set for it if any.
+func (c *Client) RestartDevice(ctx context.Context, id string, req RestartRequest) (*RestartStarted, error) {
+	var out RestartStarted
+	if e := c.call(ctx, http.MethodPost, devPath(id, "/restart"), req, &out); e != nil {
+		return nil, e
+	}
+	return &out, nil
+}
+
+// DeviceRestart is the restart that runs on a phone, or its last one (GET
+// /v1/devices/{id}/restart).
+func (c *Client) DeviceRestart(ctx context.Context, id string) (*RestartProgress, error) {
+	var out RestartResult
+	if e := c.call(ctx, http.MethodGet, devPath(id, "/restart"), nil, &out); e != nil {
+		return nil, e
+	}
+	return &out.Restart, nil
+}
+
 // providerPath is /v1/providers/{provider}/{what}, with ?hub= when hub is
 // set.
 func providerPath(provider, what, hub string) string {

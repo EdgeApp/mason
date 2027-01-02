@@ -46,7 +46,7 @@ var deviceWords = []string{"run", "get", "set", "eval", "commands", "hierarchy",
 
 // deviceVerbs are the engine's device management commands, which mason
 // spells `devices <verb>`.
-var deviceVerbs = []string{"list", "ls", "catalog", "create", "delete", "start", "stop", "prepare"}
+var deviceVerbs = []string{"list", "ls", "catalog", "create", "delete", "start", "stop", "prepare", "restart"}
 
 // daemonWords are the engine's daemon commands, which mason spells
 // `daemon <word>`.
