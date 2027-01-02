@@ -1,4 +1,5 @@
 import type { Graph } from '../pipeline/graph.js'
+import type { CommitStatuses } from './commitStatuses.js'
 import type { MasterDatabase } from './database.js'
 import type { Scheduler } from './scheduler.js'
 import type { Stashes } from './stash.js'
@@ -23,6 +24,7 @@ export class Retention {
     private readonly master: MasterDatabase,
     private readonly scheduler: Scheduler,
     private readonly stashes: Stashes,
+    private readonly statuses?: Pick<CommitStatuses, 'cleanup'>,
   ) {}
 
   start(intervalMs = 3600_000): void {
@@ -100,6 +102,7 @@ export class Retention {
       .run(now - 30 * 86400_000)
     out.graphs = Number(orphans.changes)
     db.prepare('DELETE FROM schedule_fires WHERE at<?').run(now - 7 * 86400_000)
+    this.statuses?.cleanup(now)
     return out
   }
 }

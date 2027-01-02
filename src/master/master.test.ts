@@ -328,6 +328,35 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('migration 66 adds what runs say of their commits and what GitHub is to show, and replays over a database that has them', () => {
+    const db = new DatabaseSync(path.join(root, 'statuses.sqlite'))
+    migrateMaster(db)
+    db.exec(`DROP TABLE commit_results; DROP TABLE commit_statuses;
+      UPDATE meta SET value='65' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 66)
+    db.exec(`INSERT INTO projects(id,slug,name,repository,format,timeout_seconds,created_at)
+        VALUES(1,'app','App','https://github.com/example/app','pipeline',60,0);
+      INSERT INTO commit_results VALUES(1,'c','mason/lint','r',0,'pending','d',0);
+      INSERT INTO commit_statuses(project_id,commit_sha,context,run,state,description,changed_at)
+        VALUES(1,'c','mason/lint','r','pending','d',0);`)
+    assert.throws(
+      () => db.exec("UPDATE commit_statuses SET state='passed'"),
+      /CHECK constraint/,
+    )
+    // Replaying from 65 keeps the tables and their rows, which go with their project.
+    db.exec("UPDATE meta SET value='65' WHERE key='master_schema'")
+    migrateMaster(db)
+    const rows = (): unknown[] =>
+      ['commit_results', 'commit_statuses'].map(
+        (table) => db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n,
+      )
+    assert.deepEqual(rows(), [1, 1])
+    db.exec('PRAGMA foreign_keys=ON; DELETE FROM projects')
+    assert.deepEqual(rows(), [0, 0])
+    db.close()
+  })
+
   it('migration 59 adds the browser pools’ probe records, one per pool, and replays over a database that has them', () => {
     const db = new DatabaseSync(path.join(root, 'probes.sqlite'))
     migrateMaster(db)

@@ -68,7 +68,10 @@ export interface GraphStage {
   /** Seconds. */
   timeout: number
   activityTimeout?: number
-  retry: { attempts: number; on: Array<'failed' | 'interrupted' | 'timed_out'> }
+  retry: {
+    attempts: number
+    on: Array<'failed' | 'interrupted' | 'timed_out'>
+  }
   lock: string[]
   apple?: AppleOptions
   publishes: string[]
@@ -107,8 +110,15 @@ export interface GraphWorkflow {
   env: Record<string, string>
   timeout: number
   concurrency: { group: string; cancelPrevious: boolean }
-  keep: { runs?: number; days?: number; artifactDays?: number; stashes: number }
+  keep: {
+    runs?: number
+    days?: number
+    artifactDays?: number
+    stashes: number
+  }
   failFast: boolean
+  /** Each stage's result is shown on the run's commit on GitHub; absent when not. */
+  commitStatus?: true
   stages: GraphStage[]
   post: GraphStage[]
 }
@@ -135,7 +145,12 @@ export interface SetupContext {
 export class GraphError extends Error {}
 export class ParamsError extends Error {}
 
-const durationUnits: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 }
+const durationUnits: Record<string, number> = {
+  s: 1,
+  m: 60,
+  h: 3600,
+  d: 86400,
+}
 
 /** A duration such as `'90s'` or `'4h'` in seconds. */
 export function seconds(value: unknown, what = 'duration'): number {
@@ -647,6 +662,7 @@ export class Recorder {
         (value as number) < 0
       )
         throw new GraphError(`Workflow ${name}: invalid keep.${key}`)
+    checkCommitStatus(options.commitStatus, name)
     const workflow: GraphWorkflow = {
       name,
       triggers,
@@ -662,6 +678,7 @@ export class Recorder {
       },
       keep: { ...keep, stashes: keep.stashes ?? 3 },
       failFast: options.failFast !== false,
+      ...(options.commitStatus === true ? { commitStatus: true } : {}),
       stages: [],
       post: [],
     }
@@ -1128,6 +1145,12 @@ function checkPriority(value: unknown, what: string): number {
   return priority
 }
 
+/** `commitStatus` is a boolean, or absent as in a graph of an older release. */
+function checkCommitStatus(value: unknown, workflow: string): void {
+  if (value != null && typeof value !== 'boolean')
+    throw new GraphError(`Workflow ${workflow}: commitStatus is true or false`)
+}
+
 /** Rejects cycles and oversize graphs; run on recorded and received graphs alike. */
 function checkStructure(graph: Graph): void {
   if (Buffer.byteLength(JSON.stringify(graph)) > limits.graphBytes)
@@ -1189,6 +1212,7 @@ export function validateGraph(value: unknown, project: ProjectFacts): Graph {
     if (names.has(workflow.name))
       throw new GraphError(`Workflow ${workflow.name} is declared twice`)
     names.add(workflow.name)
+    checkCommitStatus(workflow.commitStatus, workflow.name)
     const stageNames = new Set<string>()
     for (const stage of [...workflow.stages, ...workflow.post]) {
       if (stageNames.has(stage.name))

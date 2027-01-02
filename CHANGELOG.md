@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- added: The workflow option `commitStatus: true` shows each stage's result on the run's commit, and its pull request, on GitHub, as the status `mason/<stage>` with a link to the run. A run that ends before it has stages is `mason/setup`. The master sends them with its own GitHub connection, a token or app that may write commit statuses; a notice says when it cannot.
+- added: `@edge.app/mason-types`: `WorkflowOptions.commitStatus`.
 - fixed: An iPhone no longer fails on another iPhone's error. All iPhones of one Apple team and iOS version wrote one WebDriverAgent start log, so a working phone could read a broken one's `Timed out waiting for all destinations` and be taken out of the pool. Each phone now has its own, `logs/runner-<udid>.log` (EdgeApp/mason#67).
 - fixed: Two iPhones of one Apple team and iOS version that both need WebDriverAgent built no longer build it at the same time in one directory, where the second could fail with an error that was not its own. The second waits for the first's build and uses it, or fails with it when the reason, such as signing, is the same for both (EdgeApp/mason#67).
 - fixed: A phone whose preparation failed or is still running is listed `"ready": false`, in every listing and answer, with the reason in `prep` as before. It used to be listed `ready` while nothing could run on it (EdgeApp/mason#67).
