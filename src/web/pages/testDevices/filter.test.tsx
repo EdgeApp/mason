@@ -1024,13 +1024,16 @@ describe('A row that changes in place', () => {
     control('p@a', 'commands').focus()
     lease(engine)
     engine.tell()
-    await until(() => offered('p@a') === 'view release commands', 'leased')
+    await until(
+      () => offered('p@a') === 'view release restart commands',
+      'leased',
+    )
     assert.equal(group('p@a').parentElement === box, true)
     assert.equal(cell.querySelector('.m-swap') === words, false)
     assert.match(cell.textContent!, /nightly/)
     focused(control('p@a', 'commands'))
-    // View and Release are items of the line of their own.
-    assert.equal(group('p@a').children.length, 3)
+    // View and Release are items of the line of their own, as Restart is.
+    assert.equal(group('p@a').children.length, 4)
     // A refresh that changes nothing keeps the very same controls.
     const kept = control('p@a', 'view')
     engine.tell()
@@ -1041,7 +1044,7 @@ describe('A row that changes in place', () => {
     assert.equal(control('q@a', 'commands') === quiet, true)
     end(engine)
     engine.tell()
-    await until(() => offered('p@a') === 'lease commands', 'free again')
+    await until(() => offered('p@a') === 'lease restart commands', 'free again')
     control('p@a', 'lease').focus()
     lease(engine)
     engine.tell()
@@ -1055,14 +1058,17 @@ describe('A row that changes in place', () => {
       ['leases', 'devices'],
     ] as const)
       it(`U5 changes a ${role}’s row once when the ${first} answer before the ${second}`, async () => {
-        const commands = role === 'manager' ? ' commands' : ''
+        const [idle, own] =
+          role === 'manager'
+            ? ['lease restart commands', 'view release restart commands']
+            : ['lease', 'view release restart']
         const engine = free()
         await open(engine, { role })
         for (const [change, before, after, from, to] of [
-          [lease, 'lease', 'view release', 'lease', 'view'],
-          [end, 'view release', 'lease', 'release', 'lease'],
+          [lease, idle, own, 'lease', 'view'],
+          [end, own, idle, 'release', 'lease'],
         ] as const) {
-          assert.equal(offered('p@a'), before + commands)
+          assert.equal(offered('p@a'), before)
           const old = group('p@a')
           control('p@a', from).focus()
           engine.hold('devices', 'leases')
@@ -1075,7 +1081,7 @@ describe('A row that changes in place', () => {
           await engine.let(first)
           assert.equal(group('p@a') === old, true, 'nothing changes yet')
           await engine.let(second)
-          assert.equal(offered('p@a'), after + commands)
+          assert.equal(offered('p@a'), after)
           focused(control('p@a', to))
         }
       })
@@ -1089,7 +1095,7 @@ describe('A row that changes in place', () => {
     engine.tell()
     await until(() => engine.waiting('leases'), 'both reads')
     await engine.let('devices')
-    assert.equal(offered('p@a'), 'lease commands')
+    assert.equal(offered('p@a'), 'lease restart commands')
     await engine.let('leases')
     // Leased, by a lease the page could not read: nothing to act on yet.
     assert.equal(offered('p@a'), 'commands')
@@ -1119,7 +1125,7 @@ describe('A row that changes in place', () => {
     )
     await until(() => row('w@a').textContent!.includes('two'), 'a poll')
     await engine.let('leases')
-    assert.equal(offered('p@a'), 'view release commands')
+    assert.equal(offered('p@a'), 'view release restart commands')
     // With both done, a poll of the devices alone waits for nothing.
     togetherTiming.waitMs = 60_000
     engine.devices = engine.devices.map((each) =>
@@ -1135,8 +1141,8 @@ describe('A row that changes in place', () => {
     const engine = free()
     engine.leases = [leaseOf('p@a', 'account:1'), leaseOf('q@a', 'key:9')]
     await open(engine)
-    assert.equal(offered('p@a'), 'lease commands')
-    assert.equal(offered('q@a'), 'lease commands')
+    assert.equal(offered('p@a'), 'lease restart commands')
+    assert.equal(offered('q@a'), 'lease restart commands')
     // And alone, after the wait.
     togetherTiming.waitMs = 20
     lease(engine)
@@ -1145,9 +1151,12 @@ describe('A row that changes in place', () => {
     engine.hold('leases')
     end(engine)
     engine.tell()
-    await until(() => offered('p@a') === 'lease commands', 'free by devices')
+    await until(
+      () => offered('p@a') === 'lease restart commands',
+      'free by devices',
+    )
     await engine.let('leases')
-    assert.equal(offered('p@a'), 'lease commands')
+    assert.equal(offered('p@a'), 'lease restart commands')
   })
 
   it('U5 matches a lease by its holder, never a reservation', async () => {
@@ -1237,19 +1246,22 @@ describe('A row that changes in place', () => {
     await until(() => group('p@a', 'prep') == null, 'no line')
   })
 
-  it('U5 draws a card’s preparation line as a Reveal, closed when there is none', async () => {
+  it('U5 draws a card’s preparation and recovery lines as Reveals, closed when there is none', async () => {
     const restore = matchMedia(narrow)
     try {
       await open(free())
       const card = row('p@a').querySelector('.m-testdevices__card')!
-      const [name, prep, details, actions] = card.children
+      const [name, prep, recovery, details, actions] = card.children
       assert.equal(name!.className, 'm-testdevices__identity')
       assert.equal(prep!.className, 'm-grow m-grow--reach')
-      assert.equal(prep!.hasAttribute('data-open'), false)
-      assert.equal(prep!.textContent, '')
+      assert.equal(recovery!.className, 'm-grow')
+      for (const line of [prep!, recovery!]) {
+        assert.equal(line.hasAttribute('data-open'), false)
+        assert.equal(line.textContent, '')
+      }
       assert.equal(details!.tagName, 'DL')
       assert.equal(actions!.className, 'm-resize m-resize--group')
-      assert.equal(card.children.length, 4)
+      assert.equal(card.children.length, 5)
     } finally {
       restore()
     }
@@ -1290,7 +1302,7 @@ describe('Ending a lease', () => {
     let before = [reads('devices'), reads('leases')]
     fireEvent.click(control('p@a', 'release'))
     await screen.findByText('Released Pixel')
-    await until(() => offered('p@a') === 'lease commands', 'free')
+    await until(() => offered('p@a') === 'lease restart commands', 'free')
     assert.deepEqual(
       [reads('devices'), reads('leases')],
       before.map((n) => n + 1),
@@ -1300,7 +1312,7 @@ describe('Ending a lease', () => {
     const alert = await screen.findByRole('alertdialog')
     fireEvent.click(within(alert).getByRole('button', { name: 'End lease' }))
     await screen.findByText('Ended the lease on Quartz')
-    await until(() => offered('q@a') === 'lease commands', 'free')
+    await until(() => offered('q@a') === 'lease restart commands', 'free')
     assert.equal(screen.queryByRole('alertdialog') == null, true)
     assert.deepEqual(
       [reads('devices'), reads('leases')],
