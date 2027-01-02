@@ -1707,11 +1707,14 @@ a step does not take is `USAGE`.
   taking requests. So does one that has nothing when it is released: the release
   fails, and `clearNetworkMocks` drops the hold. When the browser does not
   confirm some of the requests in time, or refuses to settle them, the step fails
-  and says how many it settled. Those others stay held.
+  and says how many it settled. Those others stay held. While a release of all is
+  under way the hold takes nothing: a request that matches meanwhile goes on, and
+  should the release fail, its error and the hold's next ones say how many did.
 - **Names** belong to the session, not to a tab, so a release works from any
   tab. `holdNetwork` fails when a hold of that name holds a request; any other
   hold of that name it replaces. A `holdNetwork` that fails lets go of what it had
-  already taken.
+  already taken, and the hold it was to replace stays in force. That one takes
+  nothing while the step runs, and its next error says how many requests it missed.
 - **Mocks and blocks.** A hold comes before both. A request that `continue` or
   the timeout lets go then meets the mocks and blocks in force at that moment.
 - **Errors** are `COMMAND_FAILED`. An unknown name fails at once. A release with
@@ -1724,11 +1727,27 @@ a step does not take is `USAGE`.
 - **The data holds credentials** as sent, and goes to the caller only, as the
   network log's does. `postData` is cut at the log's `maxPayloadBytes`.
 
-**No hold lasts for ever.** Each request goes on by itself `holdTimeoutMs` after
-it was held. A hold of `count: 1` is then over; one of `count: all` takes the next.
+**No request is held for ever.** Each goes on by itself `holdTimeoutMs` after it
+was held. A hold of `count: 1` is then over; one of `count: all` takes the next.
 `clearNetworkMocks` lets all held requests go on and drops every hold, mock and
 block. When the session ends (a detach, the end of a lease, or a caller that is
-gone), a held request is failed and never reaches its server.
+gone), a held request is failed at once and never reaches its server, and so is
+each one that a hold matches from then on.
+
+**A hold outlives its flow.** `holdTimeoutMs` counts from a request's pause, so a
+hold that has taken nothing stays in force until the session ends, and so does one
+of `count: all`. The flows of one local run share a browser: a flow that fails
+before its `releaseNetwork` would leave a hold that takes a request of the next
+flow. End each flow that holds requests with `clearNetworkMocks`, in the hook that
+runs after a failure too:
+
+```yaml
+url: http://localhost:8080/
+onFlowComplete:
+  - clearNetworkMocks
+---
+- holdNetwork: {name: save, url: '*/api/items', method: POST}
+```
 
 **When the page gives a request up**, by canceling it, leaving or reloading, the
 request is no longer held, and a hold of `count: 1` takes the next that matches:
@@ -1754,7 +1773,9 @@ server. When Chrome does not let Mason hold the requests of such a frame, the
 timeout of `waitForHeldRequest` names it. A hold does not cover:
 
 - Popups and other tabs (switch to the tab first, then hold), shared workers and
-  service workers.
+  service workers. A request of the page that its service worker answers with a
+  `fetch` of its own is the worker's, and is missed too; one that the worker leaves
+  alone is held.
 - The script of a worker that another worker starts.
 - What a frame fetches after it has gone back to the page's own site, in a leased
   browser: a payment frame that returns to the shop, say. While it showed another
@@ -1780,7 +1801,10 @@ Its limits:
   step itself fails or [stalls](#browser-stalls). The release after it works only
   in the second case.
   Before the release, use only steps that leave the page alone, such as
-  `waitForHeldRequest` and `getNetworkLog`. To check what the page showed
+  `waitForHeldRequest` and `getNetworkLog`. Their screenshots wait in the same
+  way: with `artifacts: all` each step takes one before and after it, so use
+  `on-failure` or `none` there, and with `on-failure` a step that fails, such as a
+  `waitForHeldRequest` that times out, still takes one. To check what the page showed
   meanwhile, release with `action: fulfill` and `response: {status: 204}`: the
   page then stays as it is, and the request never reaches its server.
 - A held synchronous `XMLHttpRequest` stops the page's thread. The `tapOn` whose
