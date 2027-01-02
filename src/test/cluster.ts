@@ -134,6 +134,8 @@ export interface WorkerSpec {
   webOrigin?: string
   /** Its engine's mesh port, for real engines that link: `defaultPorts.mesh`, which one engine on a computer can hold, unless given. */
   meshPort?: number
+  /** The `mason-engine` it runs in place of the cluster's `engine.binary`. */
+  engineBinary?: string
   /** How it reads how busy its computer is. */
   monitor?: NodeOptions['monitor']
 }
@@ -167,7 +169,8 @@ export interface Cluster {
   ): Promise<RunningNode>
   hosts: Map<string, RunningNode>
   stopWorker(name: string): Promise<void>
-  restartMaster(): Promise<void>
+  /** Closes the master and starts it again; `during` runs while it is down. */
+  restartMaster(during?: () => Promise<void> | void): Promise<void>
   /** Closes a worker's link and keeps the master from redialing it for `ms`; resolves once it is back. */
   drop(name: string, ms: number, during?: () => Promise<void>): Promise<void>
   fingerprint(name: string): string
@@ -208,12 +211,16 @@ export async function cluster(
     engine?: Omit<EngineOptions, 'home'>
   } = {},
 ): Promise<Cluster> {
-  const engineFor = (name: string): Pick<NodeOptions, 'engine'> =>
+  const engineFor = (
+    name: string,
+    binary?: string,
+  ): Pick<NodeOptions, 'engine'> =>
     options.engine == null
       ? {}
       : {
           engine: {
             ...options.engine,
+            ...(binary == null ? {} : { binary }),
             home: path.join(root, `${name}-daemon`),
             // The seed never reads this machine's own maestro-d hub.
             env: isolatedEngineEnv(root, name, options.engine.env),
@@ -312,7 +319,7 @@ export async function cluster(
         linkPort: 0,
         listen: '127.0.0.1',
         heartbeatMs: 0,
-        ...engineFor(spec.name),
+        ...engineFor(spec.name, spec.engineBinary),
         ...(spec.slots == null ? {} : { slots: spec.slots }),
         ...(spec.vmHostOnly === true ? { vmHostOnly: true } : {}),
         ...(spec.webOrigin == null ? {} : { webOrigin: spec.webOrigin }),
@@ -482,8 +489,9 @@ export async function cluster(
         `${name} to relink`,
       )
     },
-    async restartMaster() {
+    async restartMaster(during) {
       await master.close()
+      await during?.()
       master = await startNode(masterOptions, masterPrint)
       for (const name of workers.keys())
         await until(
