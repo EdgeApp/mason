@@ -117,3 +117,19 @@ func TestTextSizeSteps_Parse(t *testing.T) {
 		t.Error("the text size steps are not step types")
 	}
 }
+
+func TestParse_GetMemory(t *testing.T) {
+	for y, want := range map[string]string{
+		"getMemory": "getMemory", "getMemory: com.x": "getMemory: com.x",
+		"getMemory: {process: web}":             "getMemory: web",
+		"getMemory: {appId: com.x, process: w}": "getMemory: com.x w",
+	} {
+		s, err := ParseStep([]byte(y), "t")
+		if err != nil || s.Type() != StepGetMemory || s.Describe() != want {
+			t.Errorf("%s: %v %v", y, s, err)
+		}
+	}
+	if _, err := ParseStep([]byte("getMemory: {appId: [1]}"), "t"); err == nil {
+		t.Error("a list as appId parsed")
+	}
+}

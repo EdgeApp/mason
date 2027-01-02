@@ -473,6 +473,7 @@ var stepExamples = map[flow.StepType]string{
 	flow.StepSetStatusBar:           `setStatusBar: {mode: demo, time: "9:41", battery: 100}`,
 	flow.StepKeyboardVisible:        "keyboardVisible",
 	flow.StepStartSampler:           "startSampler: {kind: cpu}",
+	flow.StepGetMemory:              "getMemory: {process: p}",
 	flow.StepStopSampler:            "stopSampler: {kind: cpu}",
 	flow.StepSetDisplayDensity:      "setDisplayDensity: 420",
 	flow.StepResetDisplayDensity:    "resetDisplayDensity",

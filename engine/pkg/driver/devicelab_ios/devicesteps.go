@@ -6,6 +6,7 @@ package devicelab_ios
 import (
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/procmem"
 )
 
 func (d *Driver) isSimulator() bool { return d.info != nil && d.info.IsSimulator }
@@ -21,3 +22,6 @@ func (d *Driver) setStatusBar(s *flow.SetStatusBarStep) *core.CommandResult {
 func (d *Driver) SampleProbe(kind, appID string) (core.SampleFunc, error) {
 	return core.IOSSampleProbe(d.udid, d.isSimulator(), kind, appID)
 }
+
+// MemorySource reads processes' footprint (procmem.MemorySourcer).
+func (d *Driver) MemorySource() (procmem.Source, error) { return procmem.ForApple(d.info, d.udid) }

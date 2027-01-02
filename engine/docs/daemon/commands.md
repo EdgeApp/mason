@@ -49,6 +49,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`getConsoleLogs`](#getconsolelogs) | `output` | Retrieves captured browser console logs as JSON. |
 | [`getCookies`](#getcookies) | `output` | Retrieves browser cookies and stores them as JSON. |
 | [`getDeviceEmulation`](#getdeviceemulation) | _none_ | Answers the emulation this session has in force: mediaFeatures always ({} when none is set), and timezone, locale, media, touch and safeAreaInsets while set. {mediaFeatures: {}} means the device is as the session found it. |
+| [`getMemory`](#getmemory) | `appId` | Reads the memory of an app's or a named process's processes once, without restarting or stopping them, and answers {platform, measure, at, readMs, running, bytes, processes: [{pid, name, appId, bytes, foreground, breakdown}]}: the footprint on iOS and tvOS and their simulators, PSS with its breakdown on Android. appId alone is every process of the app, process alone every process with that name, both the app's processes with that name; with neither, the flow file's own app, else the session's. On Android the renderer of a WebView in the app is not among its processes: read it by its own process name. On a simulator appId is the app's main process alone: read its WebContent processes by name. A target that is not running answers running false. |
 | [`getNetworkLog`](#getnetworklog) | `output` | Answers the browser session's network log as data {entries, nextSeq, dropped, more?}: every request, response, failure and WebSocket event of its tabs, frames and workers, oldest first. nextSeq is the since that reads on from here; dropped counts entries the log no longer holds. One read answers at most 8 MB, then more is true. entries: false answers a mark: nextSeq one past the newest entry, and no entries. The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`grantPermissions`](#grantpermissions) | — | Grants browser permissions to the current page's origin (or origin:), all origins on a page without one such as about:blank. Takes Maestro and Permissions API names: clipboard-read (CDP clipboardReadWrite), clipboard-write (clipboardSanitizedWrite), camera (videoCapture), microphone (audioCapture), location (geolocation), notifications, persistent-storage (durableStorage), screen-wake-lock, accelerometer and the other sensors (sensors), and any CDP Browser.PermissionType by its own name; case, '-' and '_' do not matter. A clipboard grant also emulates focus on the page, which the Clipboard API needs. An unknown name fails, listing the known ones. |
 | [`hideKeyboard`](#hidekeyboard) | _none_ | Hides the keyboard. |
@@ -1039,6 +1040,28 @@ await m.getDeviceEmulation()
 | `label` | `string` |  |
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+
+## `getMemory`
+
+Reads the memory of an app's or a named process's processes once, without restarting or stopping them, and answers {platform, measure, at, readMs, running, bytes, processes: [{pid, name, appId, bytes, foreground, breakdown}]}: the footprint on iOS and tvOS and their simulators, PSS with its breakdown on Android. appId alone is every process of the app, process alone every process with that name, both the app's processes with that name; with neither, the flow file's own app, else the session's. On Android the renderer of a WebView in the app is not among its processes: read it by its own process name. On a simulator appId is the app's main process alone: read its WebContent processes by name. A target that is not running answers running false.
+
+```sh
+maestro-d getMemory <appId>
+maestro-d getMemory --appId <appId> [--key value …]
+```
+```js
+await m.getMemory('<appId>')
+await m.getMemory({ appId: '<appId>', … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `appId` | `string` | Bundle id or package (default, when process is not given either: the flow file's own app, else the session's) |
+| `process` | `string` | Exact process name, e.g. com.apple.WebKit.WebContent |
 
 ## `getNetworkLog`
 
