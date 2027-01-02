@@ -1333,6 +1333,9 @@ describe('Artifacts and publication', function () {
     assert.equal(failing.status, 202, await failing.clone().text())
     const flakyKey = keyOf(`${mac.id}-flaky`, flaky, 'dmg')
     assert.notEqual(await host.host!.objects.head(flakyKey), undefined)
+    // The upload's own flush may still be under way, having met the corrupt
+    // row: the first call joins it, the second starts after it.
+    await host.host!.outbox.flush(host.host!.options.link())
     await host.host!.outbox.flush(host.host!.options.link())
     await c.until(
       () =>
