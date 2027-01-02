@@ -52,6 +52,8 @@ const tools = {
  */
 export class SchedulerHarness {
   readonly db = new DatabaseSync(':memory:')
+  /** An inventory's tools with none installed. */
+  readonly emptyTools = tools
   readonly master: MasterDatabase
   readonly scheduler: Scheduler
   readonly nodes: NodeRecord[] = []

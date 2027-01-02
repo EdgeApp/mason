@@ -231,6 +231,12 @@ export interface StageOptions {
    * stage that must win a scarce node (the one Mac) can claim it first.
    */
   priority?: number
+  /**
+   * This stage is stopped when a stage of priority 0 or more waits for its
+   * node's slot, and runs again from its start when a slot is free. Needs a
+   * `priority` below 0.
+   */
+  givesWay?: boolean
 }
 
 /** One stage of a sequence inside a parallel group. */

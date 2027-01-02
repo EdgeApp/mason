@@ -992,6 +992,36 @@ describe('pipeline graph', () => {
     }
   })
 
+  it('U10 records givesWay where it is true, and only beside a priority below 0, in a received graph too', () => {
+    const fn = (): void => {}
+    const graphOf = (options: object): ReturnType<typeof record> =>
+      record(
+        (m) => {
+          m.apiVersion(1)
+          m.stage('check', { on: 'linux', run: fn, ...options })
+        },
+        { fn },
+      )
+    const stageOf = (graph: ReturnType<typeof record>): object =>
+      graph.workflows[0]!.stages[0]!
+    const graph = graphOf({ givesWay: true, priority: -50 })
+    assert.equal((stageOf(graph) as { givesWay?: unknown }).givesWay, true)
+    validateGraph(JSON.parse(JSON.stringify(graph)), project)
+    for (const options of [{}, { givesWay: false }])
+      assert(!('givesWay' in stageOf(graphOf(options))))
+    for (const [fields, message] of [
+      [{ givesWay: true }, 'Stage check: givesWay needs a priority below 0'],
+      [{ givesWay: 'yes' }, 'Stage check: givesWay is true or false'],
+    ] as const) {
+      const refused = (error: Error): boolean =>
+        error instanceof GraphError && error.message === message
+      assert.throws(() => graphOf(fields), refused)
+      const sent = JSON.parse(JSON.stringify(graph)) as typeof graph
+      Object.assign(stageOf(sent), { priority: 0, ...fields })
+      assert.throws(() => validateGraph(sent, project), refused)
+    }
+  })
+
   it('U1 records commitStatus where it is true, and refuses anything but true or false, in a received graph too', () => {
     const fn = (): void => {}
     const workflow = (options: object): ReturnType<typeof record> =>
