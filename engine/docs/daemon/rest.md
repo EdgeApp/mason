@@ -1708,13 +1708,18 @@ a step does not take is `USAGE`.
   fails, and `clearNetworkMocks` drops the hold. When the browser does not
   confirm some of the requests in time, or refuses to settle them, the step fails
   and says how many it settled. Those others stay held. While a release of all is
-  under way the hold takes nothing: a request that matches meanwhile goes on, and
-  should the release fail, its error and the hold's next ones say how many did.
+  under way a hold of `count: all` takes nothing: a request that matches meanwhile
+  goes on, and should the release fail, its error and the hold's next ones say how
+  many did. A hold of `count: 1` takes the next request when the page gives the
+  first one up before the browser has confirmed its release. Once the browser
+  confirms, the hold is over and that request goes on.
 - **Names** belong to the session, not to a tab, so a release works from any
   tab. `holdNetwork` fails when a hold of that name holds a request; any other
   hold of that name it replaces. A `holdNetwork` that fails lets go of what it had
   already taken, and the hold it was to replace stays in force. That one takes
   nothing while the step runs, and its next error says how many requests it missed.
+  `holdNetwork` fails too when its own hold is over before the step is: its tab
+  closed, say.
 - **Mocks and blocks.** A hold comes before both. A request that `continue` or
   the timeout lets go then meets the mocks and blocks in force at that moment.
 - **Errors** are `COMMAND_FAILED`. An unknown name fails at once. A release with
