@@ -91,8 +91,10 @@ func (a *answersRun) notLeasable(when string) {
 	p := a.s.prep
 	p.mu.Lock()
 	failed, rec := p.last[answersID].State == daemon.PrepFailed, p.recs[answersID]
+	// As view has it, under the same lock: a preparation that ends now changes both.
+	leasable := rec != nil && rec.state == daemon.PrepReady && !rec.probing && !p.usbHeldLocked(answersID)
 	p.mu.Unlock()
-	if _, _, leasable, _ := p.view(answersID); failed && rec != nil && leasable {
+	if failed && leasable {
 		a.t.Errorf("%s: its last answer is a failure and it is leasable", when)
 	}
 }
