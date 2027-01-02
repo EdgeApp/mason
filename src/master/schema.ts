@@ -7,7 +7,7 @@ import { migrate } from '../schema.js'
  * The master's own tables, versioned in `meta` under `master_schema` so the
  * distribution tables can keep their `PRAGMA user_version` migrations.
  */
-export const MASTER_SCHEMA = 64
+export const MASTER_SCHEMA = 65
 
 const migrations: Array<(db: DatabaseSync) => void> = [
   (db): void =>
@@ -1208,6 +1208,16 @@ const migrations: Array<(db: DatabaseSync) => void> = [
     CREATE INDEX IF NOT EXISTS holder_unreached_since ON holder_unreached(since);
     CREATE INDEX IF NOT EXISTS holder_unreached_newest
       ON holder_unreached(node, since, holder_id);`)
+  },
+  // 65: whether Mason may restart a shared phone by itself; it may restart
+  // those shared before.
+  (db): void => {
+    const columns = db.prepare('PRAGMA table_info(node_devices)').all()
+    // Replaying an older schema number keeps the column in place.
+    if (!columns.some((column) => column.name === 'auto_restart'))
+      db.exec(
+        'ALTER TABLE node_devices ADD COLUMN auto_restart INTEGER NOT NULL DEFAULT 1',
+      )
   },
 ]
 

@@ -182,6 +182,8 @@ export interface NodeDeviceInput {
   shaping?: NodeShaping
   /** This device's longest lease, 60 s up to the cluster's maximum; absent: the cluster's. */
   leaseMaxSeconds?: number
+  /** False: Mason never restarts this phone by itself; absent: it may. */
+  autoRestart?: boolean
 }
 
 /** A shared device, as `GET …/devices` answers it. */
@@ -203,8 +205,9 @@ export interface DeviceHold {
 
 /**
  * A shared phone's preparation on its node's engine: `preparing` (`step`
- * is `webdriveragent` or `address`), `failed` (an iPhone whose
- * WebDriverAgent did not work; `reason` says why) or `ready` (leasable;
+ * is `webdriveragent`, `address` or, while the phone restarts, `restart`),
+ * `failed` (an iPhone whose WebDriverAgent did not work, or a phone that a
+ * restart did not bring back; `reason` says why) or `ready` (leasable;
  * `reason` says why it has no address). `retryAt` (RFC 3339) is the next
  * attempt for a `failed` phone or a `ready` one without an address.
  * `since` (RFC 3339) is when it entered its state: for `preparing` and
@@ -224,14 +227,41 @@ export interface DevicePrep {
    * for it or runs it.
    */
   recovery?: DeviceRecovery
+  /** What only a person at the phone can do now. */
+  needsHand?: NeedsHand
 }
 
-/** An iPhone's USB recovery and its machine's CoreDevice reset (times RFC 3339). */
+/** Why a phone needs a person (`passcode`, `unreachable`), in words, and since when (RFC 3339). */
+export interface NeedsHand {
+  reason: string
+  message: string
+  since?: string
+}
+
+/**
+ * A phone's last restart, or the one that runs, which has no `outcome` yet.
+ * `count` counts only those Mason made by itself since the phone last worked
+ * for an hour; `nextAt` is the next one it may make; `seen` is what was seen
+ * of this one, in order: `sent`, `left`, `returned`, `prepared`. Times are
+ * RFC 3339.
+ */
+export interface PhoneRestart {
+  count: number
+  lastAt: string
+  nextAt?: string
+  by: 'mason' | 'person'
+  why?: string
+  outcome?: 'ok' | 'failed' | 'unsure'
+  seen?: string[]
+}
+
+/** An iPhone's USB recovery, its machine's CoreDevice reset and a phone's restart (times RFC 3339). */
 export interface DeviceRecovery {
   usbAttempts?: number
   lastUsbAttemptAt?: string
   nextUsbAttemptAt?: string
   coreDeviceReset?: CoreDeviceReset
+  restart?: PhoneRestart
 }
 
 /**
@@ -408,6 +438,8 @@ export interface PushedDevice {
   capabilities?: Record<string, unknown>
   shaping?: NodeShaping
   leaseMaxSeconds?: number
+  /** Only ever false: Mason does not restart the phone by itself. */
+  autoRestart?: boolean
   /** False while it waits for its lease to end: the engine stops offering it. */
   offered: boolean
 }
@@ -603,6 +635,28 @@ const asCoreDeviceReset = asObject<CoreDeviceReset>({
   lastResetError: asOptional(asString),
 })
 
+/** A malformed `restart` is dropped, never the `recovery` that carries it. */
+const asPhoneRestart = asMaybe(
+  asObject<PhoneRestart>({
+    count: asNumber,
+    lastAt: asString,
+    nextAt: asOptional(asString),
+    by: asValue('mason', 'person'),
+    why: asOptional(asString),
+    outcome: asOptional(asValue('ok', 'failed', 'unsure')),
+    seen: asOptional(asArray(asString)),
+  }),
+)
+
+/** A malformed `needsHand` is dropped, never the `prep` that carries it. */
+const asNeedsHand = asMaybe(
+  asObject<NeedsHand>({
+    reason: asString,
+    message: asString,
+    since: asOptional(asString),
+  }),
+)
+
 /** A malformed `recovery` is dropped, never the `prep` that carries it. */
 const asDeviceRecovery = asMaybe(
   asObject<DeviceRecovery>({
@@ -610,6 +664,7 @@ const asDeviceRecovery = asMaybe(
     lastUsbAttemptAt: asOptional(asString),
     nextUsbAttemptAt: asOptional(asString),
     coreDeviceReset: asOptional(asCoreDeviceReset),
+    restart: asPhoneRestart,
   }),
 )
 
@@ -622,6 +677,7 @@ export const asDevicePrep = asMaybe(
     retryAt: asOptional(asString),
     since: asOptional(asString),
     recovery: asDeviceRecovery,
+    needsHand: asNeedsHand,
   }),
 )
 
@@ -655,6 +711,7 @@ export const asNodeDevice = asObject<NodeDevice>({
   capabilities: asOptional(asJsonObject),
   shaping: asOptional(asNodeShaping),
   leaseMaxSeconds: asOptional(asNumber),
+  autoRestart: asOptional(asBoolean),
   unshareAfterLease: asBoolean,
   createdAt: asNumber,
   updatedAt: asNumber,
@@ -860,6 +917,10 @@ export interface EngineDevice {
   prep?: DevicePrep
   /** A prepared phone's own Wi-Fi address. */
   address?: DeviceAddress
+  /** Whether a phone has a passcode, as Mason's engine last read it; absent for a device it does not prepare. */
+  passcode?: 'set' | 'none' | 'unknown'
+  /** Why a phone is listed and not ready: it does not trust the computer, or does not answer. */
+  fault?: 'untrusted' | 'unreachable' | 'other'
   /** A browser's capabilities: `gpu`, `videoDecode`, `hevc`. */
   features?: string[]
 }
@@ -905,6 +966,9 @@ export const asEngineDevice = asObject<EngineDevice>({
   maxSec: asOptional(asNumber),
   prep: asDevicePrep,
   address: asDeviceAddress,
+  // A value of a later engine is dropped, not the device.
+  passcode: asMaybe(asValue('set', 'none', 'unknown')),
+  fault: asMaybe(asValue('untrusted', 'unreachable', 'other')),
   features: asOptional(asArray(asString)),
 })
 
@@ -936,6 +1000,9 @@ export const asEngineLeases = asObject({
  * prepare, or with no `prep` when only its failed attach was forgotten.
  */
 export const asDevicePrepareAnswer = asObject({ device: asEngineDevice })
+
+/** `POST /api/v2/test-devices/devices/:id/restart`: the phone as its restart begins. */
+export const asDeviceRestartAnswer = asObject({ device: asEngineDevice })
 
 /** `POST /api/v2/test-devices/leases`. */
 export const asEngineLeaseAnswer = asObject({ lease: asEngineLease })
