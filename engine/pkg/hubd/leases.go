@@ -1100,6 +1100,9 @@ func (s *Server) shared(id string) bool {
 	s.shareMu.Unlock()
 	info, found := s.Registry().Lookup(id)
 	if !found {
+		info, found = s.Away(id)
+	}
+	if !found {
 		info = daemon.DeviceInfo{ID: id}
 	}
 	ok := s.sharedInfo(info)
@@ -1208,10 +1211,14 @@ func (s *Server) remoteEvent(ev daemon.Event) (daemon.Event, bool) {
 }
 
 // Discovered shows the preparer what a live discovery found: a phone that
-// appeared and, in a complete one, the phones that went.
-func (s *Server) Discovered(devs []daemon.DeviceInfo, complete bool) {
+// appeared and, in a complete one, the phones that went. It began to look at
+// began.
+func (s *Server) Discovered(began time.Time, devs []daemon.DeviceInfo, complete bool) {
 	if s.prep != nil {
-		s.prep.observe(devs, complete)
+		s.prep.observeFrom(began, devs, complete)
+		if complete {
+			s.prep.holds.listing(began)
+		}
 	}
 }
 
@@ -1242,6 +1249,9 @@ func (s *Server) visibleTo(r *http.Request, devs []daemon.DeviceInfo) []daemon.D
 	// nothing about the phones now: Discovered has the live ones.
 	if s.prep != nil && r.URL.Path != "/v1/devices" {
 		s.prep.observe(devs, false)
+	}
+	if r.URL.Path == "/v1/devices" {
+		devs = s.withRestarting(devs)
 	}
 	c := daemon.CallerFrom(r.Context())
 	return s.visible(devs, c.Remote, r.Header.Get(daemon.HeaderLease), c.Principal)
@@ -1296,7 +1306,8 @@ func (s *Server) annotate(devs []daemon.DeviceInfo) {
 			// Booting for a selector lease, or still being released.
 			d.Available = false
 		}
-		s.restarts.fill(d)
+		s.fillFacts(d)
+		s.annotateRestart(d)
 		// Preparing, failed or under a probe hold: not available.
 		s.annotatePrep(d)
 		s.annotateForward(d)
@@ -1458,12 +1469,20 @@ func (s *Server) Gate(mode daemon.LeaseMode, h http.HandlerFunc) http.HandlerFun
 			return
 		}
 		if e == nil {
+			if re := s.restartRefusal(id); re != nil {
+				s.refuse(w, r, id, re)
+				return
+			}
 			h(w, r)
 			return
 		}
 		if fe := foreignLease(r, e, e.id); fe != nil {
 			s.LogForbidden(r, fe)
 			s.refuse(w, r, id, fe)
+			return
+		}
+		if re := s.restartRefusal(id); re != nil {
+			s.refuse(w, r, id, re)
 			return
 		}
 		if mode == daemon.LeaseIfHeld {
@@ -1778,9 +1797,9 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 		// would get a lease no driver can use.
 		d, listed := s.Registry().Lookup(req.Device)
 		if !listed {
-			// A phone under a USB recovery hold is off usbmux for part
+			// A phone under a restart or a USB recovery hold is away for part
 			// of it: in use, not gone, and refused as when it is listed.
-			if e := s.usbHoldRefusal(req.Device); e != nil {
+			if e := s.offListRefusal(req.Device); e != nil {
 				s.recordRefusedGrant(daemon.RecordContextFrom(r), label, req.Device, audit.LeaseAcquire, e)
 				daemon.WriteError(w, e)
 				return
@@ -1967,6 +1986,7 @@ func (s *Server) attachNoted(ctx context.Context, id string, cfg *daemon.AttachC
 	if s.prep == nil {
 		return s.AttachDevice(ctx, id, cfg)
 	}
+	s.usedPhone(id)
 	var a *daemon.DeviceInfo
 	var ae *daemon.Error
 	if s.prep.takeAttachFault(id) {
@@ -2123,6 +2143,7 @@ func (s *Server) leaseDeviceLocked(remote bool, d daemon.DeviceInfo, by leaseOwn
 		// A wake queued at the last lease's end that has not got the lane
 		// yet is dropped: the new holder's session wakes the phone.
 		s.prep.cancelWake(device)
+		s.usedPhone(device)
 	}
 	return e, nil, nil
 }
@@ -2975,6 +2996,9 @@ func (s *Server) sweepLeases() {
 	// before them have ended: their teardowns may still run, and dev()
 	// holds the new lease's requests until they are done.
 	started, missed := s.leases.startDue(s.removing, s.reservationStart)
+	for _, e := range started {
+		s.usedPhone(e.device)
+	}
 	stale := s.staleStarts
 	s.staleStarts = nil
 	if len(stale) > 0 {

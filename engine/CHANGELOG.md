@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- added: `mason devices restart <id>` and the JavaScript client's `device.restart()` and `mason.restartDevice()` restart a leased phone, or with `testDevices.manage` one that nobody holds, and wait until it is ready again (EdgeApp/mason#186).
+- added: Mason's engine restarts a physical phone or tablet: `POST /v1/devices/<id>/restart` for the holder of its lease, who keeps the lease, or for a caller with `testDevices.manage` while nobody holds it; `GET` of the same path says how far it is. The phone is listed `restarting` and held until it is prepared again. A phone that has or may have a passcode needs `allowPasscode`. See `engine/docs/daemon/hub.md` (Restarting a phone by hand) (EdgeApp/mason#186).
+- added: A listing says whether a phone has a passcode (`passcode`: `set`, `none` or `unknown`) and what only a person can do for it (`prep.needsHand`), such as unlocking an Android phone for the first time since it booted (EdgeApp/mason#186).
+- added: A device in `config.json`'s `hubDevices` takes `autoRestart` (EdgeApp/mason#186).
 - added: A phone that is listed and cannot be used carries `fault` in every listing: `untrusted`, `unreachable` or `other`. Mason's engine lists it under the name, model and OS version it had when it last worked, also after an engine restart; they are kept in `restarts.json`, beside `leases.json`. See `engine/docs/daemon/hub.md` (A phone that does not answer) (EdgeApp/mason#186).
 - fixed: An iPhone that is attached and no longer answers is listed with its real error, `connected (not answering: …)`. It used to be listed as not paired, which sent people to unlock and trust a phone that was already trusted (EdgeApp/mason#186).
 - fixed: An iPhone no longer fails on another iPhone's error. All iPhones of one Apple team and iOS version wrote one WebDriverAgent start log, so a working phone could read a broken one's `Timed out waiting for all destinations` and be taken out of the pool. Each phone now has its own, `logs/runner-<udid>.log` (EdgeApp/mason#67).

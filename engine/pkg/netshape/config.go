@@ -85,6 +85,9 @@ type Device struct {
 	Name        string        `json:"-"`
 	Description string        `json:"-"`
 	LeaseMax    time.Duration `json:"-"`
+	// NoAutoRestart is config.json's "autoRestart": false: only a person
+	// restarts the phone.
+	NoAutoRestart bool `json:"-"`
 	// Capabilities is config.json's capabilities for the device: any JSON
 	// value, kept as written here. The daemon adds a physical device's
 	// features to what it answers (daemon.deriveCapabilities).
@@ -190,6 +193,7 @@ type hubDevice struct {
 	Name           string          `json:"name,omitempty"`
 	Description    string          `json:"description,omitempty"`
 	LeaseMax       string          `json:"leaseMax,omitempty"`
+	AutoRestart    *bool           `json:"autoRestart,omitempty"`
 	Capabilities   json.RawMessage `json:"capabilities,omitempty"`
 	TrafficShaping *struct {
 		Set          *Call `json:"setTrafficShape"`
@@ -199,11 +203,11 @@ type hubDevice struct {
 }
 
 // ParseConfig decodes and validates a config.json: {"hubDevices": [{"id",
-// "name", "description", "capabilities", "leaseMax", "trafficShaping":
+// "name", "description", "capabilities", "leaseMax", "autoRestart", "trafficShaping":
 // {"setTrafficShape", "resetTrafficShape", "needsAddress"}}]}. Each id must be given once;
 // name, description, capabilities (any JSON value, a null one as if
-// absent), leaseMax (a duration of at least a minute) and trafficShaping
-// are optional, and trafficShaping needs both calls. The optional ai,
+// absent), leaseMax (a duration of at least a minute), autoRestart (on
+// unless false) and trafficShaping are optional, and trafficShaping needs both calls. The optional ai,
 // installApp, engine and browsers blocks and secretsFile are validated too
 // (ai.go, installapp.go, engine.go, browsers.go, secrets.go).
 func ParseConfig(data []byte) (*Config, error) {
@@ -257,7 +261,8 @@ func ParseConfig(data []byte) (*Config, error) {
 		if _, dup := cfg.Devices[id]; dup {
 			return nil, &ConfigError{Device: id, Err: errors.New("is listed twice in hubDevices")}
 		}
-		d := Device{Name: strings.TrimSpace(e.Name), Description: strings.TrimSpace(e.Description)}
+		d := Device{Name: strings.TrimSpace(e.Name), Description: strings.TrimSpace(e.Description),
+			NoAutoRestart: e.AutoRestart != nil && !*e.AutoRestart}
 		if e.LeaseMax != "" {
 			max, err := parseMinutes(e.LeaseMax)
 			if err != nil {

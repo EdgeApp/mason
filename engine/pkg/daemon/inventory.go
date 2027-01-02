@@ -63,7 +63,7 @@ type inventory struct {
 	fresh, wait time.Duration
 	// seen, when set, is given each live discovery's devices before any
 	// listing is answered with them; a snapshot is not given again.
-	seen func(platform string, devs []DeviceInfo)
+	seen func(began time.Time, platform string, devs []DeviceInfo)
 
 	mu sync.Mutex
 	// started is the number of the last refresh to start.
@@ -116,9 +116,10 @@ func (i *inventory) invalidate() {
 func (i *inventory) devices(ctx context.Context, platform string, req inventoryRequest) ([]DeviceInfo, error) {
 	scan := i.scans[strings.ToLower(platform)]
 	if scan == nil {
+		began := time.Now()
 		devs := i.discover(platform)
 		if i.seen != nil && !isWebPlatform(platform) {
-			i.seen(platform, devs)
+			i.seen(began, platform, devs)
 		}
 		return devs, nil
 	}
@@ -250,13 +251,14 @@ func (i *inventory) read(platform string) (out []DeviceInfo, err error) {
 			err = fmt.Errorf("panicked: %v", r)
 		}
 	}()
+	began := time.Now()
 	for _, d := range i.discover(platform) {
 		if !isWebPlatform(d.Platform) {
 			out = append(out, d)
 		}
 	}
 	if i.seen != nil {
-		i.seen(platform, out)
+		i.seen(began, platform, out)
 	}
 	return out, nil
 }

@@ -403,16 +403,16 @@ func TestMockDeviceMetadata(t *testing.T) {
 func TestMockDeviceAddressAndPrepProps(t *testing.T) {
 	t.Setenv(envMockDevices, "mock-1,mock-2")
 	t.Setenv("MAESTRO_D_MOCK_DEVICE_PROPS", `{"mock-1":{"platform":"android","address":"10.10.5.10",`+
-		`"prep":{"state":"failed","step":"webdriveragent","reason":"developer profile not trusted"}}}`)
+		`"prep":{"state":"failed","step":"webdriveragent","reason":"developer profile not trusted"},"restart":"unsure"}}`)
 	if daemonDeps().MockProps == nil {
 		t.Fatal("no MockProps dep")
 	}
 	p, ok := daemonMockProps("mock-1")
 	if !ok || p.Address != "10.10.5.10" || p.Prep == nil || p.Prep.State != "failed" || p.Prep.Step != "webdriveragent" ||
-		p.Prep.Reason != "developer profile not trusted" {
+		p.Prep.Reason != "developer profile not trusted" || p.Restart != "unsure" {
 		t.Fatalf("mock-1: %+v %t", p, ok)
 	}
-	if p, ok := daemonMockProps("mock-2"); !ok || p.Address != "" || p.Prep != nil {
+	if p, ok := daemonMockProps("mock-2"); !ok || p.Address != "" || p.Prep != nil || p.Restart != "" {
 		t.Fatalf("mock-2: %+v %t", p, ok)
 	}
 	if _, ok := daemonMockProps("R5CT"); ok {

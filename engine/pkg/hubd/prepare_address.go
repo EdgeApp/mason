@@ -9,6 +9,7 @@ package hubd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os/exec"
@@ -56,8 +57,15 @@ func adbAddressShell(ctx context.Context, serial string) (string, error) {
 	return string(out), err
 }
 
-// readAndroid runs one adb shell, bounded by adbReadTimeout.
+// readAndroid runs one adb shell, bounded by adbReadTimeout, once a phone that
+// was restarted has been unlocked (askUnlock).
 func (p *preparer) readAndroid(ctx context.Context, serial string) readResult {
+	switch err := p.askUnlock(ctx, serial); {
+	case errors.Is(err, errLocked):
+		return readResult{locked: true}
+	case err != nil:
+		return readResult{reason: "adb: " + err.Error(), adbErr: err}
+	}
 	ctx, cancel := context.WithTimeout(ctx, adbReadTimeout)
 	defer cancel()
 	out, err := p.adbShell(ctx, serial)
@@ -71,7 +79,7 @@ func (p *preparer) readAndroid(ctx context.Context, serial string) readResult {
 	case ip != "":
 		res.address = &daemon.DeviceAddress{IPv4: ip, MAC: mac, Source: "adb"}
 	case err != nil:
-		res.reason = "adb: " + err.Error()
+		res.reason, res.adbErr = "adb: "+err.Error(), err
 	default:
 		res.reason = noWiFiAddress
 	}

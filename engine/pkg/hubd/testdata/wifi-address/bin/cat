@@ -1,9 +1,13 @@
 #!/bin/sh
-# An interface's MAC in sysfs; any other file is the computer's own.
+# An interface's MAC in sysfs and the phone's boot_id; any other file is the computer's own.
 case "$1" in
 /sys/class/net/*/address)
   i=${1#/sys/class/net/}
   exec /bin/cat "$STUB_PHONE/mac-${i%/address}"
+  ;;
+/proc/sys/kernel/random/boot_id)
+  /bin/cat "$STUB_PHONE/boot_id" 2>/dev/null || echo 00000000-0000-4000-8000-000000000000
+  exit
   ;;
 esac
 exec /bin/cat "$@"

@@ -370,7 +370,7 @@ func TestInventory_SeenOncePerDiscovery(t *testing.T) {
 	d := &slowDiscovery{devs: phones("a"), web: []DeviceInfo{{ID: "browser-1", Platform: "web"}}}
 	bubble(t, d, func(t *testing.T, i *inventory) {
 		var seen []string
-		i.seen = func(platform string, devs []DeviceInfo) {
+		i.seen = func(_ time.Time, platform string, devs []DeviceInfo) {
 			d.set(func() { seen = append(seen, platform+":"+idsOf(devs)) })
 		}
 		want := func(what, all string) {
