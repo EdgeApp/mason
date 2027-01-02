@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- added: `holdNetwork`, `waitForHeldRequest` and `releaseNetwork`, in flows, `mason device`, REST and `@edge.app/mason`, hold a browser's request, so a test can check what the page shows while it waits, and then let it go on, answer it (`fulfill`) or fail it (`fail`), on a leased browser too. Holds cover the tab with its frames and dedicated workers. A request goes on by itself after `holdTimeoutMs` (60 s by default), and one still held when the session ends never reaches its server. The network log shows each in `hold`. Other devices answer `UNSUPPORTED` (EdgeApp/mason#78).
+- fixed: On a browser, requests of a tab with `mockNetwork` or `blockNetwork` in force are answered also while another tab is current. They used to hang after `switchTab` (EdgeApp/mason#78).
+- fixed: On a browser, `mockNetwork` and `blockNetwork` work in a second tab, where they did nothing once they had run in another, and `clearNetworkMocks` ends them in every tab (EdgeApp/mason#78).
+- fixed: On a browser, a mock with a status that has no standard phrase, such as 299 or 520, is answered. It used to leave the request hanging, as did one with a header that Chrome refuses: that request now goes to its server, and the log says so (EdgeApp/mason#78).
+
 ## 2.19.1 (2027-01-02)
 
 - fixed: The master no longer freezes while test machines' init scripts print. It wrote each line to its database with a commit of its own, which waits for the disk, so that on a disk that takes 40 ms for it 3,000 lines stopped everything else, TLS handshakes and nodes' links included, for two minutes. It now writes what came in 250 ms, of all machines, at once. `mason machine logs --follow` shows a line at most that much later. See `docs/api.md` section 20.
