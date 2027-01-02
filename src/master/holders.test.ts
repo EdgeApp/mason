@@ -108,10 +108,10 @@ type Row = { lastSeen?: number; endedAt?: number; reapedAt?: number }
 // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
 function rig(nodeNames: string[] = [], options: { waitMs?: number } = {}) {
   const clock = { now: START }
-  const database = new MasterDatabase(
-    new DatabaseSync(path.join(root('holders-'), 'master.sqlite')),
-    () => clock.now,
-  )
+  const file = new DatabaseSync(path.join(root('holders-'), 'master.sqlite'))
+  // Hundreds of commits a test: none waits for the disk.
+  file.exec('PRAGMA synchronous=OFF')
+  const database = new MasterDatabase(file, () => clock.now)
   const registry = new FakeRegistry()
   registry.nodes.push(...nodeNames)
   const logs: string[] = []
