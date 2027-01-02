@@ -46,7 +46,8 @@ var (
 	// firstRetry and lastRetry bound the wait before a sustained source
 	// connects again, which doubles with every failure in turn.
 	firstRetry, lastRetry = time.Second, 30 * time.Second
-	// listEvery is the least time between two lists of the apps.
+	// listEvery is the least time before the apps are listed again for a
+	// process that a list answered without an app.
 	listEvery = 5 * time.Second
 )
 
@@ -272,8 +273,10 @@ func (s *instruments) take(m dtxMessage) {
 			}
 			name, _ := vals[1].(string)
 			row := iosProc{pid, name, number(vals[2]), number(vals[3]), number(vals[4]), number(vals[5])}
-			if old, ok := s.procs[pid]; ok && old.started != row.started {
-				delete(s.apps, pid) // another process with the same pid
+			if old, ok := s.procs[pid]; ok && (old.started != row.started || s.apps[pid] == "" && old.name != name) {
+				// Another process with the same pid, or one that only now is
+				// the app: launchd's xpcproxy becomes it.
+				delete(s.apps, pid)
 			}
 			s.procs[pid] = row
 		}
@@ -301,15 +304,14 @@ func number(v any) int64 {
 }
 
 // needsList reports whether the apps must be listed: at first, and when a
-// wanted app has no process while there is one that no list has answered
-// and that may be it.
+// wanted app has no process while there is one that may be it: at once for
+// one that no list has answered, and every listEvery for one that has the
+// app's name and was answered without an app.
 func (s *instruments) needsList(targets []Target) bool {
 	if s.lastList.IsZero() {
 		return true
 	}
-	if now().Sub(s.lastList) < listEvery {
-		return false
-	}
+	again := now().Sub(s.lastList) >= listEvery
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	running := map[string]bool{}
@@ -322,7 +324,8 @@ func (s *instruments) needsList(targets []Target) bool {
 		}
 		name, named := s.names[t.AppID]
 		for pid, p := range s.procs {
-			if _, answered := s.apps[pid]; !answered && (!named || p.name == name) {
+			app, answered := s.apps[pid]
+			if !answered && (!named || p.name == name) || again && app == "" && named && p.name == name {
 				return true
 			}
 		}
@@ -352,11 +355,7 @@ func (s *instruments) listApps(ctx context.Context) error {
 	for _, x := range list {
 		p, _ := x.(map[string]any)
 		app, _ := p["bundleIdentifier"].(string)
-		pid := int(number(p["pid"]))
-		s.apps[pid] = app
-		if app != "" {
-			s.names[app] = s.procs[pid].name
-		}
+		s.apps[int(number(p["pid"]))] = app
 	}
 	return nil
 }
@@ -365,11 +364,18 @@ func (s *instruments) listApps(ctx context.Context) error {
 func (s *instruments) measure(targets []Target) Reading {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	select {
+	case <-s.fresh: // values that came while the apps were listed: this reading takes them
+	default:
+	}
 	procs := slices.SortedFunc(maps.Values(s.procs), func(a, b iosProc) int { return a.pid - b.pid })
 	owner := map[int64]string{} // app id by coalition
 	for _, p := range procs {
-		if app := s.apps[p.pid]; app != "" && p.coalition != 0 {
-			owner[p.coalition] = app
+		if app := s.apps[p.pid]; app != "" {
+			s.names[app] = p.name
+			if p.coalition != 0 {
+				owner[p.coalition] = app
+			}
 		}
 	}
 	appOf := func(p iosProc) string {

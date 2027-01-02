@@ -485,3 +485,95 @@ func TestForApple(t *testing.T) {
 		}
 	}
 }
+
+// answerApps sets what the next lists of the apps answer.
+func (p *fakePhone) answerApps(apps ...any) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.apps = apps
+}
+
+// An app launched right after a list is found by the next reading.
+func TestInstruments_AnAppLaunchedAfterAList(t *testing.T) {
+	p, s := newFakePhone(t)
+	firstTable(p)
+	launched := Target{AppID: "com.new"}
+	if u := read(t, s, launched); u[0].Running() {
+		t.Fatalf("before the launch: %+v", u)
+	}
+	p.answerApps(app(50, "com.new"))
+	go p.table(nil, row(50, "New", 70, 9, 31, 2))
+	if u := read(t, s, launched); u[0].Bytes != 70<<20 {
+		t.Errorf("just launched: %+v", u)
+	}
+}
+
+// An app that a list names before the table has its process is still found
+// when it is killed and started again.
+func TestInstruments_ListedBeforeItsProcess(t *testing.T) {
+	p, s := newFakePhone(t)
+	firstTable(p)
+	launched := Target{AppID: "com.new"}
+	p.answerApps(app(50, "com.new"))
+	read(t, s, launched)
+	go p.table(nil, row(50, "New", 70, 9, 31, 2))
+	if u := read(t, s, launched); u[0].Bytes != 70<<20 {
+		t.Errorf("first run: %+v", u)
+	}
+	p.answerApps(app(51, "com.new"))
+	go p.table([]any{50}, row(51, "New", 80, 9, 31, 3))
+	if u := read(t, s, launched); u[0].Bytes != 80<<20 {
+		t.Errorf("second run: %+v", u)
+	}
+}
+
+// launchd's xpcproxy becomes the app under the same pid, which a list may
+// have answered before that.
+func TestInstruments_AProcessBecomesTheApp(t *testing.T) {
+	p, s := newFakePhone(t)
+	firstTable(p)
+	read(t, s, myApp)
+	p.answerApps()
+	go p.table([]any{20, 21}, row(60, "xpcproxy", 1, 9, 31, 2))
+	read(t, s, myApp, Target{AppID: "com.never"}) // a list that answers 60 without an app
+	p.answerApps(app(60, myApp.AppID))
+	go p.table(nil, row(60, "Example", 55, 9, 31, 2))
+	if u := read(t, s, myApp); u[0].Bytes != 55<<20 {
+		t.Errorf("%+v", u)
+	}
+	// One that has the app's name already is asked about again, but not at once.
+	p.answerApps()
+	go p.table([]any{60}, row(61, "Example", 56, 9, 31, 3))
+	if u := read(t, s, myApp); u[0].Running() {
+		t.Errorf("answered without an app: %+v", u)
+	}
+	p.answerApps(app(61, myApp.AppID))
+	lists := p.count("runningProcesses")
+	go p.table(nil, row(61, "Example", 57, 9, 31, 3))
+	if u := read(t, s, myApp); u[0].Running() || p.count("runningProcesses") != lists {
+		t.Errorf("asked again at once: %+v", u)
+	}
+	s.lastList = s.lastList.Add(-listEvery)
+	go p.table(nil, row(61, "Example", 58, 9, 31, 3))
+	if u := read(t, s, myApp); u[0].Bytes != 58<<20 {
+		t.Errorf("later: %+v", u)
+	}
+}
+
+// Values that come while the apps are listed are this reading's, not the
+// next one's too.
+func TestInstruments_ValuesDuringAList(t *testing.T) {
+	old := newValuesWait
+	newValuesWait = 50 * time.Millisecond
+	defer func() { newValuesWait = old }()
+	p, s := newFakePhone(t)
+	firstTable(p)
+	read(t, s, myApp)
+	s.take(dtxMessage{channel: -sysmonChannel, payload: []any{map[string]any{"Processes": map[string]any{}}}})
+	if r := s.measure([]Target{myApp}); !r.Usages[0].Running() {
+		t.Errorf("%+v", r)
+	}
+	if _, err := s.Read(context.Background(), []Target{myApp}); !errors.Is(err, errNoValues) {
+		t.Errorf("the same values were read twice: %v", err)
+	}
+}
