@@ -765,6 +765,7 @@ The root `Makefile` drives the engine:
 | `make engine-build`       | `maestro-d`, `maestro-d-hub`, `mason-engine` and `mason`, and `mason-usb-reenumerate` on a Mac, in `dist/engine/bin`, the drivers in `dist/engine/drivers`; nothing in `~/.maestro-d` |
 | `make engine-gen-check`   | checks the generated command tables are current                                                                                                                                       |
 | `make engine-vet`         | `go vet`                                                                                                                                                                              |
+| `make engine-lint-groups` | The same linter over groups of packages, to fill its cache; run it before `engine-lint` on a machine that never linted                                                                |
 | `make engine-lint`        | golangci-lint v1.64.8 (`LINT_GOOS=linux` lints the Linux build)                                                                                                                       |
 | `make engine-test`        | the Go suite, with the race detector; the browser driver's tests run in two halves, `make engine-test-cdp-half HALF=0` and `HALF=1`, after `make engine-test-but-cdp`                 |
 | `make engine-cover`       | coverage of the lines changed since the import recorded in `engine/.maestro-d-import`; fails below 90%                                                                                |
