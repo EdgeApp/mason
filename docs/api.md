@@ -4604,18 +4604,52 @@ the node the client entered when it is not the owner.
   a name that contains `secret`, `password`, `passphrase`, `token`,
   `apikey`, `api_key` or `credential`, or is exactly `pin`, in any case,
   whether it names a request field, a setting, or an entry of an env map,
-  `--env` or `vars`. Every other value is
-  kept: an env or vars entry such as `API_HOST` keeps its value, and typed
-  text is kept (`inputText`'s args are `{"text": "<the text>"}`). The
-  engine's own daemon log, session reports, step events and step answers
-  show typed text as `"<redacted, N chars>"` instead; a record keeps it in
-  its args, and a record's `error` has it scrubbed the same way. Inside
-  free text (a message, a log line, a record's `error`), only typed text
-  of four or more characters is replaced: shorter typed text that a driver
-  echoes there stays as it is. A step's
-  args are its fields under their flow-file names, without a compound
-  step's children; a string over 4,096 characters is cut with
-  `…(+<n> chars)`, and an error's text is kept to 1,000 characters.
+  `--env` or `vars`. Typed text is recorded as its length too, in the same
+  form: the `text` of `inputText` and `setClipboard`, the `promptText` of
+  `answerJavascriptDialog`, and the `key` of `pressKey`, `keyDown` and
+  `keyUp` when it types one character, alone or with `shift` (`a`,
+  `shift+a`). The length counts the characters of the text as the flow
+  writes it: `inputText: ${CODE}` is `{"text": {"redacted": 7}}`. Every other
+  value is kept: named keys (`enter`), shortcuts (`cmd+a`), the `text` by
+  which `tapOn` finds an element, and an env or vars entry such as
+  `API_HOST`. A step's args are its fields under their flow-file names,
+  without a compound step's children; a string over 4,096 characters is cut
+  with `…(+<n> chars)`, and an error's text is kept to 1,000 characters.
+- **Typed variables.** A variable the call types through `${NAME}` or `$NAME`
+  is its length in every `env` recorded for the call, also when it reaches the
+  typed one through another variable's value or a sub-flow file's header. A
+  variable only keys use is, while its value is a key that types a character.
+  A record shows what was known when it was made, so these stay under the rule
+  for secret names alone: a `vars` call of its own; the variables of a step
+  that ended before the sub-flow file that types them was read (a
+  `defineVariables`, or the `env` of an earlier `runFlow`, `retry` or
+  `runScript`); and the text of a script (`eval`, `evalScript`), which is
+  kept as sent.
+- **Typed text in errors.** In a failed step's `error`, and in the records
+  that pass it on, typed text is `<redacted, N chars>`: a text of four or more
+  characters wherever it stands, a shorter one, or a key, where it stands
+  alone (between spaces, quotes, brackets or punctuation), so the words around
+  it stay whole. A call keeps at most 4,096 different typed values, or 1 MiB
+  of them, to take out of its errors; once it types more, each later error is
+  `[error left out: this call typed more values than Mason can take out of
+  it]`. The engine's daemon log, session reports, step events and step answers
+  show typed text as `<redacted, N chars>` as well; in a successful answer, a
+  text under four characters stays, and so does the text `pasteText` pasted,
+  which only its caller is sent.
+- **Records of older engines and nodes.** A node, and the master before it
+  stores a record, bring the records of an older engine to this form: the
+  typed fields above become their length, and their text is taken out of the
+  record's own `error`. Records already stored are not rewritten. What an
+  older engine's record does not tell stays in it until the node is upgraded:
+  - a variable typed through `${NAME}`, in a flow's `env`, unless its name
+    marks it as a secret;
+  - a text under four characters, or a key, typed through a variable, in the
+    `error` of the step's own record;
+  - a text under four characters, or a key, in the `error` of the `runFlow`,
+    `repeat`, `retry` and flow records that pass a step's error on;
+  - the text `pasteText` typed, in the `error` of its record and of those that
+    pass it on, except in the messages in which an older driver quoted the
+    piece it was pasting or the character it could not type.
 - **Delivery.** The engine spools its records to disk until its node's
   masond takes them; each node keeps them in its `logs.sqlite` outbox and
   sends them to the master over its link in acknowledged batches. Records
@@ -4691,7 +4725,7 @@ export const typed: DeviceCommandRecord = {
   clientAddress: "192.0.2.10",
   kind: "step",
   name: "inputText",
-  argsRedacted: { text: "hello from the flow" },
+  argsRedacted: { text: { redacted: 19 } },
   result: "ok",
   durationMs: 412,
   flowId: "f-9a8b7c6d",
@@ -4764,8 +4798,10 @@ store fails: OpenSearch unreachable, Mason's credentials refused, or any
 other failed item, such as a daily index the cluster cannot create at its
 shard limit (`validation_exception`) or a closed index, also when it fails
 the copy in `<prefix>-rejected-*`. Mason installs an index
-template for each and redacts nothing of its own: it stores the records as
-the log service makes them. Two masters writing to one cluster need
+template for each. Records reach OpenSearch with typed text as its length,
+those of older nodes and those copied from the local store included, except
+for what "Records of older engines and nodes" above says stays in them;
+nothing else is changed on the way. Two masters writing to one cluster need
 different prefixes.
 
 **Retention.** OpenSearch keeps records `retentionDays` days (30 to 365,

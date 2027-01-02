@@ -381,6 +381,59 @@ describe('LogShipping', function () {
     assert.equal(new Set(ids).size, ids.length)
   })
 
+  for (const resumed of [false, true])
+    it(`U12 the copy${resumed ? ', resumed after a restart,' : ''} sends typed text as its length and leaves the local rows as they are until they are emptied`, async () => {
+      seed(400, 20, 5)
+      const stored = (): unknown[] =>
+        db.prepare('SELECT * FROM device_commands ORDER BY id').all()
+      const before = stored()
+      assert(JSON.stringify(before).includes('typed-'))
+      let atClear: unknown[] | undefined
+      const watchClear = (): void => {
+        const clearLocal = host.clearLocal.bind(host)
+        host.clearLocal = async (...args): Promise<void> => {
+          atClear = stored()
+          await clearLocal(...args)
+        }
+      }
+      value = connection()
+      if (resumed) {
+        const first = new LogShipping({
+          host,
+          setting: (): SettingValue => value,
+          now: (): number => clock,
+          timers,
+          log: (): void => undefined,
+          pageSize: 100,
+          onSwitch: (status): void => {
+            if (status.phase === 'copy' && status.copied > 0) void first.stop()
+          },
+        })
+        await first.start()
+        await first.idle()
+        assert.equal(docs('device-commands'), 100)
+        await host.close()
+        reopen()
+      }
+      watchClear()
+      const next = make()
+      await next.start()
+      await next.idle()
+      assert.equal(statuses.at(-1)!.phase, 'done')
+      assert.deepEqual(atClear, before)
+      const sent = fake.docs('mason-device-commands-*')
+      assert.equal(sent.length, 400)
+      assert(!JSON.stringify(sent).includes('typed-'))
+      const typed = sent.filter((doc) => doc.name === 'inputText')
+      assert.equal(typed.length, 40)
+      for (const doc of typed) {
+        const n = String(doc.id).split(':').at(-1)!
+        assert.deepEqual(doc.argsRedacted, {
+          text: { redacted: `typed-${n}`.length },
+        })
+      }
+    })
+
   it('resumes at install, swap and clear; with clear saved the swap’s calls come before clearLocal; with no record the switch runs at start', async () => {
     seed(200, 5, 4)
     value = connection()

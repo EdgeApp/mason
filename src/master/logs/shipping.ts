@@ -12,6 +12,7 @@ import {
   type ShippingOutcome,
   type SwitchStatus,
 } from '../../shared/api/logShipping.js'
+import { withoutTypedText } from '../../shared/typedText.js'
 import { allow } from '../permissions.js'
 import { localOperator, type Actor } from '../roles.js'
 import type { SettingsArea, SettingValue } from '../settings.js'
@@ -582,12 +583,13 @@ function statusOf(record: SwitchRecord): SwitchStatus {
   }
 }
 
+/** A stored command record as the copy sends it, in this version's form. */
 const commandRow = (record: DeviceCommandRecord): OutboxRow => ({
   seq: 0,
   stream: 'device_command',
   id: record.id,
   at: Date.parse(record.at),
-  data: JSON.stringify(record),
+  data: JSON.stringify(withoutTypedText(record)),
 })
 const sessionRow = (record: SshSessionRecord): OutboxRow => ({
   seq: 0,

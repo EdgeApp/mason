@@ -64,11 +64,12 @@ const commands = (): DeviceCommandRecord[] =>
       clientLabel: 'api-test',
       clientAddress: '192.0.2.10',
       kind,
-      name: kind === 'lease' ? 'lease.acquire' : 'tapOn',
+      name:
+        kind === 'lease' ? 'lease.acquire' : i === 0 ? 'inputText' : 'tapOn',
       argsRedacted:
         i === 0
           ? {
-              text: 'typed',
+              text: { redacted: 5 },
               env: { API_HOST: 'h', API_TOKEN: { redacted: 6 } },
             }
           : { text: 'Login' },
@@ -412,7 +413,7 @@ describe('/api/v2/logs: audit.read, the queries, the cursor and the system-log s
       assert.deepEqual(await ids(query), want, query)
     }
     assert.deepEqual(await ids('device=w9-1%40w9'), [])
-    // The whole record comes back, typed text and the redacted value as stored.
+    // The whole record comes back, the lengths of the typed text and the secret as stored.
     const flow = (await get('/device-commands?flow=flow-1')).json
       .records as DeviceCommandRecord[]
     assert.deepEqual(
