@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/driver/mock"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	"github.com/devicelab-dev/maestro-runner/pkg/procmem"
+	"github.com/devicelab-dev/maestro-runner/pkg/report"
 )
 
 func TestGetMemory_OnTheMock(t *testing.T) {
@@ -191,4 +193,70 @@ func (sourceFunc) Measure() string { return procmem.MeasurePSS }
 func (sourceFunc) Close() error    { return nil }
 func (f sourceFunc) Read(_ context.Context, ts []procmem.Target) (procmem.Reading, error) {
 	return f(ts)
+}
+
+// cancelDriver cancels its flow in the first step after the sampler's start.
+type cancelDriver struct {
+	mockDriver
+	source closingSource
+}
+
+func (d *cancelDriver) MemorySource() (procmem.Source, error) { return d.source, nil }
+
+// closingSource closes read at its first reading and counts its closes.
+type closingSource struct {
+	read   chan<- struct{}
+	closed *atomic.Int32
+}
+
+func (closingSource) Measure() string { return procmem.MeasurePSS }
+func (s closingSource) Close() error  { s.closed.Add(1); return nil }
+func (s closingSource) Read(ctx context.Context, _ []procmem.Target) (procmem.Reading, error) {
+	s.read <- struct{}{}
+	<-ctx.Done()
+	return procmem.Reading{}, ctx.Err()
+}
+
+func TestMemorySampler_EndsWithACancelledFlow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	read, closed := make(chan struct{}, 1), &atomic.Int32{}
+	d := &cancelDriver{source: closingSource{read, closed}}
+	running := false
+	d.executeFunc = func(flow.Step) *core.CommandResult {
+		<-read // the sampler is in the middle of a reading
+		running = closed.Load() == 0
+		cancel()
+		return &core.CommandResult{Error: ctx.Err()}
+	}
+	f := mustFlow(t, "appId: a.b\n---\n- startMemorySampler: {targets: [{appId: a.b}]}\n- tapOn: x\n- tapOn: y\n")
+	res, err := New(d, RunnerConfig{OutputDir: t.TempDir(), Artifacts: ArtifactNever, Device: report.Device{ID: "dev-1", Platform: "android"}, DriverName: "mock"}).
+		Run(ctx, []flow.Flow{f})
+	if err == nil && res.Status == report.StatusPassed {
+		t.Errorf("the cancelled flow passed: %+v", res)
+	}
+	if !running || closed.Load() != 1 {
+		t.Errorf("sampling at the cancel: %v; closed %d times after the flow", running, closed.Load())
+	}
+}
+
+// A test case run in a session starts the session's sampler, which goes on
+// after the test case and ends with the session.
+func TestMemorySampler_OutlivesATestCase(t *testing.T) {
+	s := deviceSession(t, mock.New(mock.Config{}), SessionConfig{})
+	f := mustFlow(t, "appId: a.b\n---\n- startMemorySampler: {targets: [{appId: a.b}]}\n")
+	if out := s.RunTestFlow(context.Background(), f, TestFlowOptions{Artifacts: ArtifactNever}); !out.Success {
+		t.Fatalf("%+v", out)
+	}
+	sampler := s.fr.ownMemory.Sampler()
+	if sampler == nil || !sampler.Summary().Running {
+		t.Fatal("the test case ended the session's sampler")
+	}
+	if out := s.Execute(context.Background(), mustStep(t, "getMemorySamples")); !out.Success {
+		t.Errorf("the session does not see it: %+v", out)
+	}
+	s.Close()
+	if sampler.Summary().Running {
+		t.Error("it outlived the session")
+	}
 }

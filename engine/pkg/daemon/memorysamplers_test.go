@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,6 +71,40 @@ func TestMemorySampler_SurvivesAReattach(t *testing.T) {
 	env.s.endMemorySamplers()
 	if last.Summary().Running || len(env.s.memorySlots) != 0 {
 		t.Error("the daemon's stop left a sampler")
+	}
+}
+
+// A getMemorySamples sent again under the same request id, as a client whose
+// connection broke does, gets the kept answer, and reads again once that was
+// dropped for room: a command that acts would fail then.
+func TestGetMemorySamples_SentAgainReadsAgain(t *testing.T) {
+	env := newTestEnv(t, 0)
+	env.attach("mock-1")
+	handler := env.s.Handler()
+	send := func(command, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/v1/devices/mock-1/commands/"+command, strings.NewReader(body))
+		r.Header.Set(HeaderRequestID, "same-id-"+command)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", command, w.Code, w.Body)
+		}
+		return w
+	}
+	const start = `{"targets":[{"appId":"com.example"}]}`
+	send("startMemorySampler", start)
+	first := send("getMemorySamples", "{}")
+	if w := send("getMemorySamples", "{}"); w.Header().Get(HeaderReplayed) != "true" || w.Body.String() != first.Body.String() {
+		t.Errorf("the kept answer was not sent again: %s", w.Body)
+	}
+	for i := range idemMaxBytes/idemLargeBody + 1 { // younger answers, until every older one is gone
+		e, _ := env.s.idem.begin(fmt.Sprint("other-", i%8), fmt.Sprint(i))
+		env.s.idem.finish(e, http.StatusOK, nil, make([]byte, idemLargeBody))
+	}
+	w := send("getMemorySamples", "{}")
+	if w.Header().Get(HeaderReplayed) != "" || !strings.Contains(w.Body.String(), `"running": true`) {
+		t.Errorf("it did not read again: %s", w.Body)
 	}
 }
 
