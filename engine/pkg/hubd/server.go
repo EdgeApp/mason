@@ -40,6 +40,9 @@ type Server struct {
 	// prep, with Config.PrepareDevices (Mason's engine), prepares the
 	// shared phones and reads their addresses (prepare.go); nil otherwise.
 	prep *preparer
+	// restarts, with prep, is what the hub knows of its phones across their
+	// absences and its own restarts (restart_state.go); nil otherwise.
+	restarts *restartFacts
 
 	// browsers is the hub's browser pool (browsers.go); nil without one.
 	browsers     *browsers.Pool
@@ -65,6 +68,7 @@ func (s *Server) Bind(host *daemon.Server, cfg daemon.Config, deps daemon.Deps) 
 	s.initForwards()
 	if cfg.PrepareDevices {
 		s.prep = newPreparer(s)
+		s.restarts = newRestartFacts(restartsPath(cfg.Name))
 		s.guardDeviceAddrs(true)
 	}
 }

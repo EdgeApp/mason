@@ -1,14 +1,24 @@
 #!/bin/sh
 # A stub adb with one phone, $STUB_SERIAL: its shell runs the command here,
-# where the stubs beside this file answer from the files in $STUB_PHONE.
+# where the stubs beside this file answer from the files in $STUB_PHONE. With
+# the file "state" there, adb lists the phone in that state and reaches nothing.
 if [ -n "$STUB_ADB_ERROR" ]; then
   echo "$STUB_ADB_ERROR" >&2
   exit 1
 fi
+state=$(cat "$STUB_PHONE/state" 2>/dev/null)
 if [ "$1" = devices ]; then
   echo 'List of devices attached'
+  if [ -n "$state" ]; then
+    echo "${STUB_SERIAL:-STUB-1} $state transport_id:1"
+    exit 0
+  fi
   echo "${STUB_SERIAL:-STUB-1} device product:stub model:Stub device:stub transport_id:1"
   exit 0
+fi
+if [ -n "$state" ]; then
+  echo "adb: device $state" >&2
+  exit 1
 fi
 if [ "$1" = -s ]; then shift 2; fi
 [ "$1" = shell ] || exit 1

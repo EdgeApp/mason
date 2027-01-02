@@ -14,6 +14,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/device"
 	"github.com/devicelab-dev/maestro-runner/pkg/execbound"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
+	"github.com/devicelab-dev/maestro-runner/pkg/phonestate"
 	"github.com/devicelab-dev/maestro-runner/pkg/simulator"
 	"github.com/urfave/cli/v2"
 )
@@ -63,6 +64,9 @@ type DeviceEntry struct {
 	// unauthorized Android device and a shut-down simulator are all listed —
 	// knowing they exist is the point — but none of them is runnable yet.
 	Ready bool `json:"ready"`
+	// Fault is why a phone that is not ready cannot be used (maestro-d):
+	// untrusted, unreachable or other.
+	Fault phonestate.Fault `json:"fault,omitempty"`
 }
 
 func runDevices(c *cli.Context) error {
@@ -240,6 +244,7 @@ func androidEntries() (entries []DeviceEntry, confirmed bool) {
 			Ready:    d.State == "device",
 		})
 		applyAndroidProps(&entries[len(entries)-1], d) // maestro-d
+		listAndroidFault(&entries[len(entries)-1])     // maestro-d
 	}
 	return entries, err == nil
 }
@@ -391,17 +396,15 @@ func readIOSEntries() ([]DeviceEntry, error) {
 			State:    "connected",
 			Ready:    true,
 		}
-		// Name and OS version need a lockdown handshake, which fails on a
-		// locked or untrusted phone. That is worth reporting rather than
-		// hiding: the UDID alone is enough to run, but "trust this computer"
-		// is the most common reason a connected phone won't work.
+		// Name and OS version need a lockdown handshake, which fails on an
+		// untrusted phone and on one that no longer answers. That is worth
+		// reporting rather than hiding, each as what it is.
 		if info, infoErr := getPhysicalDeviceInfo(udid, nil); infoErr == nil {
 			entry.Name = info.Name
 			entry.Model = info.Model // maestro-d
 			entry.OSVersion = info.OSVersion
 		} else {
-			entry.State = "connected (not paired — unlock the device and trust this computer)"
-			entry.Ready = false
+			listIOSFault(&entry, infoErr) // maestro-d
 		}
 		entries = append(entries, entry)
 	}

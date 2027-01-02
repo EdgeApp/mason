@@ -377,7 +377,9 @@ per adb connection (a phone that has not finished booting lists its model as
 its name until a read 30 s later finds its user-set name). An iOS device's or Apple TV's `model` is its product type
 (`iPhone14,2`), and a simulator's is its device type's model identifier. A
 device that is offline or unauthorized lists without them, and so does every
-device of a hub running an older maestro-d.
+device of a hub running an older maestro-d. Mason's engine lists a phone with
+a `fault` under those it last had
+([hub](hub.md#a-phone-that-does-not-answer)).
 
 A running emulator's `name` is its AVD name. An AVD that is not running is
 listed once, as `avd:<name>`; booting it returns the emulator's serial.
@@ -385,6 +387,7 @@ listed once, as `avd:<name>`; booting it returns the emulator's serial.
 | field | |
 | --- | --- |
 | `ready` | booted / online, so it can be attached |
+| `fault` | why a phone that is listed cannot be used: `untrusted` (somebody has to unlock it and trust the computer; adb's `unauthorized`), `unreachable` (it is attached and does not answer; adb's `offline`) or `other`. `state` has the words. Omitted for a phone that works and for any other device |
 | `attached`, `attachedAt`, `appId`, `appVersion`, `appBuild`, `driver`, `reportDir` | this daemon's attachment; `appVersion` and `appBuild` are what the driver read from the installed app |
 | `attachReused` | on an attach response, true when the existing driver kept its original attach options |
 | `busy` | a step is running on it right now |
