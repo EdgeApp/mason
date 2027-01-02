@@ -699,8 +699,12 @@ func (b *frameBrowser) testPressEnds() {
 	// for the press with an error then, here always and once the press is sent.
 	b.serve("/reloads", `<iframe id="in" src="/inner" style="border:0"></iframe><script>addEventListener('message', () => {
 		const f = document.getElementById('in'); f.onload = () => parent.postMessage(1, '*'); f.src = '/inner?again' })</script>`)
-	const reload = `new Promise((r) => { onmessage = r; document.getElementById('embed').contentWindow.postMessage(1, '*') })`
+	// It answers once the document is replaced and held has passed.
+	reload := func(held time.Duration) string {
+		return fmt.Sprintf(`new Promise((r) => { onmessage = () => setTimeout(r, %d); document.getElementById('embed').contentWindow.postMessage(1, '*') })`, held.Milliseconds())
+	}
 	pressed := func(call cdpCall) bool { return strings.Contains(call.params, `"mousePressed"`) }
+	look := func(call cdpCall) bool { return strings.Contains(call.params, "armHitTarget") }
 	refused, refusals := make(chan error), 0
 	b.calls.set(func() {
 		b.calls.early = func(call cdpCall) <-chan error {
@@ -720,13 +724,18 @@ func (b *frameBrowser) testPressEnds() {
 		}
 	})
 	for _, name := range []string{"swipe", "dragAndDrop"} {
-		for when, at := range map[string]func(cdpCall) bool{
-			"the press": pressed,
-			"the look":  func(call cdpCall) bool { return strings.Contains(call.params, "armHitTarget") },
+		for when, c := range map[string]struct {
+			at   func(cdpCall) bool
+			held time.Duration
+		}{
+			"the press": {at: pressed},
+			"the look":  {at: look},
+			// A look that takes longer than the looks have is not the only one.
+			"a slow look": {at: look, held: 2 * answerWait},
 		} {
 			b.open(`<iframe id="embed" src="{embed}/reloads" style="width:400px;height:300px"></iframe>`)
 			b.do(b.byURL("{embed}/reloads"))
-			if r := b.runAt(presses[name](), reload, at); !r.Success {
+			if r := b.runAt(presses[name](), reload(c.held), c.at); !r.Success {
 				b.t.Errorf("%s in a document replaced at %s: %v", name, when, r.Error)
 			}
 			b.do(toTop())
