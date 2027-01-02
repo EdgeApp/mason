@@ -73,6 +73,11 @@ func (p *preparer) readDuePasscodes(tried map[string]time.Time) {
 			logger.Info("prepare %s: whether it has a passcode could not be read: %v", id, err)
 			continue
 		}
+		if android {
+			p.mu.Lock()
+			p.reachedLocked(id)
+			p.mu.Unlock()
+		}
 		used := p.s.restarts.usesOf(id) != uses
 		if p.s.restarts.edit(id, func(facts *phoneFacts) {
 			facts.Passcode, facts.PasscodeAt, facts.UsedSince = code, p.now().UTC().Truncate(time.Second), used

@@ -302,7 +302,7 @@ func (p *preparer) followDestNotReadyLocked(listed, ready map[string]bool, now t
 
 // appleCountLocked is how many Apple devices the machine has, as the
 // wedge's threshold counts them: the shared ones the latest complete listing
-// listed ready, every iPhone with a record, and every device whose
+// listed ready, every iPhone with a record that answers, and every device whose
 // destination failure is noted or that carries a mark, listed or not. Any
 // other (an Apple TV that is off or not paired, a device that is not shared,
 // an unplugged one) cannot fail, so it must not raise a threshold only the
@@ -313,7 +313,7 @@ func (p *preparer) appleCountLocked() int {
 		ids[id] = true
 	}
 	for id, rec := range p.recs {
-		if rec.platform == "ios" {
+		if rec.platform == "ios" && !p.unreachableLocked(id) {
 			ids[id] = true
 		}
 	}
@@ -456,8 +456,14 @@ func (p *preparer) noteAttach(ctx context.Context, id string, ae *daemon.Error) 
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.appleLocked(id) || p.cd.unshared[id] {
+	if p.cd.unshared[id] {
 		return
+	}
+	if ae == nil {
+		p.attachedLocked(id)
+	}
+	if !p.appleLocked(id) || ae != nil && p.unreachableLocked(id) {
+		return // no Apple device, or its record says already that it does not answer
 	}
 	now := p.now()
 	changed := false
@@ -522,7 +528,7 @@ func (p *preparer) attachWorkedLocked(id string, now time.Time) bool {
 func (p *preparer) readyAgainLocked(id string, rec *prepState, now time.Time) {
 	setSince(rec, daemon.PrepReady, now)
 	rec.state, rec.step, rec.reason, rec.retryAt = daemon.PrepReady, "", "", time.Time{}
-	rec.destination, rec.failedAt = false, time.Time{}
+	rec.destination, rec.failedAt, rec.destFails = false, time.Time{}, 0
 	if rec.address != nil {
 		logger.Info("prepare %s: ready: an attach works again; it keeps the address %s", id, rec.address.IPv4)
 	} else {

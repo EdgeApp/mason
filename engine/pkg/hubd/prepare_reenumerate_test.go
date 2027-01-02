@@ -159,9 +159,9 @@ func (f *usbFake) set(udid string, mutate func(*usbPhone)) {
 // newUSBEnv is a prepEnv with a prepared IPHONE-1 that usbmux lists over
 // USB (DeviceID 7), a fake re-enumeration, and the relisting wait's bounds
 // shortened.
-func newUSBEnv(t *testing.T) (*prepEnv, *usbFake) {
+func newUSBEnv(t *testing.T, mutate ...func(*daemon.Config)) (*prepEnv, *usbFake) {
 	t.Helper()
-	env := readyIPhone(t)
+	env := readyIPhone(t, mutate...)
 	f := &usbFake{s: env.s.Server, phones: map[string]*usbPhone{"IPHONE-1": {id: 7, conn: "USB"}}}
 	prevList, prevPoll, prevMax, prevSettle := usbreenum.ListUSB, usbPollEvery, usbRelistMax, usbSettle
 	usbreenum.ListUSB, usbPollEvery, usbRelistMax, usbSettle = f.list, time.Millisecond, 300*time.Millisecond, 40*time.Millisecond

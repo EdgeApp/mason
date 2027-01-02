@@ -76,6 +76,7 @@ Each entry is one device of this host:
 | `id` | required | The device's id, as `maestro-d devices` lists it: a UDID, an adb serial or `avd:<name>`. `avd:<name>` also names that AVD while it runs under an emulator serial, and an Android boot or create of that bare name (a boot with no platform is Android when only an AVD has the name) |
 | `description` | optional | Free text, returned as `description` |
 | `capabilities` | optional | Any JSON value, returned as `capabilities` as written (key order, number literals and all), with the [features Mason adds](#features-mason-adds) to a physical phone or tablet. The rest has no meaning to maestro-d: each installation defines its own convention, and a test runner matches devices against it |
+| `autoRestart` | optional | `false`: Mason's engine never restarts this phone by itself ([when it does](hub.md#when-mason-restarts-a-phone-by-itself)). Left out, or `true`, it may |
 | `trafficShaping` | optional | The device's `setTrafficShape` and `resetTrafficShape` calls, both required when the key is there ([the calls](network.md#a-call)), and optional `needsAddress: true` when the calls shape the phone by the Wi-Fi address Mason's engine reads ([network](network.md#where-the-call-is-made)) |
 
 ### Features Mason adds

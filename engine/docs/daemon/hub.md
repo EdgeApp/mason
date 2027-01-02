@@ -774,6 +774,45 @@ forgotten 90 days after it left, unless `config.json` lists it. A file that
 cannot be read is set aside as `restarts.json.unreadable`, and each phone's
 name is learnt again once it works. A phone never seen working has none.
 
+An Android phone can also be listed as one that works while its shell hangs. So
+each idle one is asked for a sign of life (`adb shell true`, at most 10 s) every
+150 s, unless a preparation or reading has just reached it, and four at a time.
+
+A shared phone counts as unreachable once it was found `unreachable` in three
+complete listings in a row over 2 minutes, or gave no sign of life three times
+in a row over 5 minutes. It is then `failed` at step `connection` with the error
+as its reason, and has `"fault": "unreachable"`, also while adb calls it ready. It has no `retryAt`, as nothing
+would answer a preparation: it is prepared as soon as it answers. An attach that
+works ends it too. Such an iPhone is re-enumerated on USB like one that fails on
+its destination, and neither wants a CoreDevice reset nor counts for a wedge.
+
+### When Mason restarts a phone by itself
+
+Last, and seldom: once the gentler recoveries of a `failed` phone are spent.
+
+| Phone | Restarted |
+| --- | --- |
+| iPhone that fails on its destination | when a preparation fails so again after three USB re-enumerations and a CoreDevice reset |
+| iPhone that is unreachable | 2 minutes after the third re-enumeration |
+| iPhone that is on the network only | without the re-enumerations |
+| iPhone on a computer that cannot re-enumerate | after 30 minutes, and three failed preparations unless it is unreachable |
+| Android phone that is unreachable | 10 minutes after it became so; its adb connection is made anew (`adb reconnect`) once before |
+
+Only a phone that is shared and idle, with no reservation in the next 15 minutes
+and no screen capture kept running for it, and one at a time on a computer.
+While half of a computer's Android phones, and at least two, are unreachable
+together, or its CoreDevice is wedged, none is: that points to the computer.
+
+Mason never restarts a phone that may then wait for a passcode: its last reading
+must be `none`, with no lease or attach since. An iPhone is never read as `none`
+([Passcodes](#passcodes)), so Mason restarts none for now. `"autoRestart": false`
+in the device's `hubDevices` entry leaves every restart to a person.
+
+The second restart comes 6 hours after the first at the earliest and the third
+24 hours after the second, which `prep.recovery.restart.nextAt` says; there is
+no fourth. The count starts over once the phone has been `ready` for an hour
+without a break. It outlives the engine, and a restart by hand is not counted.
+
 ### Restarting a phone by hand
 
 [`POST /v1/devices/{id}/restart`](rest.md#post-v1devicesidrestart) restarts a
@@ -815,8 +854,8 @@ prepares the phone as it does any other. Each restart and each refusal is a
 record in the command log, kind `command`, name `restartDevice`, and the
 engine's log has a `restart <id>: …` line for each step.
 
-**A phone that needs a person.** `prep.needsHand` is `{"reason": "passcode",
-"message", "since"}` while only somebody at the phone can go on:
+**A phone that needs a person.** `prep.needsHand` is `{"reason", "message",
+"since"}` while only somebody can go on. With the reason `passcode`:
 
 - An Android phone that waits for its first unlock since it booted lets nobody
   drive it. The engine asks a phone that is back whether it is unlocked, and
@@ -827,6 +866,14 @@ engine's log has a `restart <id>: …` line for each step.
 - A phone that left and did not come back to work, and that has or may have a
   passcode, `it may be waiting for its passcode`. Its next preparation that works
   clears that.
+
+With the reason `unreachable`:
+
+- A phone that Mason would restart now and may not: `it does not answer, and
+  Mason does not restart it by itself (<why>)`. It goes once the phone is ready
+  or Mason may restart it.
+- A phone that no restart command reached, Mason's or a person's: `no restart
+  command reaches it; force-restart it by hand`.
 
 #### Passcodes
 
