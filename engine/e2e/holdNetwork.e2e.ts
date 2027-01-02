@@ -48,13 +48,14 @@
 //
 // Every action is printed as a `$ ` line followed by what it returned, so
 // the output is the scenario's log; the addresses are printed as <page>,
-// <frame> and <master>. The script exits 1 at the end when any scenario failed.
+// <frame>, <daemon> and <master>. The script exits 1 at the end when any
+// scenario failed.
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdir, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer, type RequestListener, type Server } from 'node:http'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -99,9 +100,13 @@ const token = leased
 const sites = { page: '', frame: '', master: env('MASON_E2E_MASTER', leased) }
 function redact(line: string): string {
   let out = line.split(token).join('<token>').split(scratch).join('<scratch>')
-  for (const [name, origin] of Object.entries(sites))
-    if (origin !== '') out = out.split(origin).join(`<${name}>`)
-  return out
+  const origins = { ...sites, daemon: `http://${restAddress}` }
+  for (const [name, origin] of Object.entries(origins))
+    if (origin !== '')
+      // A Host header has the address alone.
+      for (const text of [origin, new URL(origin).host])
+        out = out.split(text).join(`<${name}>`)
+  return out.split(homedir()).join('~')
 }
 function say(line: string): void {
   const at = ((Date.now() - started) / 1000).toFixed(1).padStart(6)
