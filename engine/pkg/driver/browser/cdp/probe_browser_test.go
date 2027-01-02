@@ -2,6 +2,7 @@ package cdp
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,7 +13,13 @@ import (
 // detects, it answers ok with the browser's version and a fingerprint,
 // and leaves no profile behind.
 func TestProbe_RealBrowser(t *testing.T) {
-	tmp := t.TempDir()
+	// Chromium puts a socket under TMPDIR, whose path Linux limits to 107
+	// bytes: t.TempDir's own name takes too many of them.
+	tmp, err := os.MkdirTemp("", "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
 	t.Setenv("TMPDIR", tmp)
 	r := Probe(context.Background(), ProbeOptions{})
 	if r.State != ProbeOK || r.Binary == "" || !strings.Contains(r.Browser, "/") || !strings.HasPrefix(r.Fingerprint, r.Browser) || r.CheckedAt.IsZero() {
