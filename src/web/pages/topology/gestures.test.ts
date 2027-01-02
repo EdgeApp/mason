@@ -4,8 +4,10 @@ import {
   followGestures,
   keyGesture,
   Pointers,
+  wheeled,
   wheelGesture,
   type Scrolling,
+  type Wheeled,
   type WheelInput,
 } from './gestures.js'
 
@@ -51,6 +53,23 @@ describe('The map’s gestures', () => {
       wheelGesture(wheel({ deltaY: 9, shiftKey: true }), 'auto'),
       { kind: 'pan', dx: -9, dy: 0 },
     )
+  })
+
+  it('U8 keeps a run of wheel events what its first was, and judges the next run anew', () => {
+    let last: Wheeled | undefined
+    const run = (from: number, steps: number[]): string => {
+      const kinds = steps.map((deltaY, n) => {
+        const event = wheel({ deltaY })
+        last = wheeled(event, from + n * 16, last)
+        return wheelGesture(event, 'auto', last.mouse).kind
+      })
+      return [...new Set(kinds)].join()
+    }
+    // A flick grows past a mouse wheel's step and slows down again.
+    assert.equal(run(1000, [4, 31, 100, 180, 240, 120, 60, 9, 1]), 'pan')
+    assert.equal(run(2000, [100, 200, 300, 100]), 'zoom')
+    assert.equal(run(2200, [120]), 'zoom', 'the next step of the wheel')
+    assert.equal(run(3000, [7]), 'pan')
   })
 
   it('U8 pans by the arrows, zooms by + and −, and fits by 0', () => {
@@ -143,6 +162,7 @@ describe('The map’s gestures', () => {
       return event
     }
     const heard = (): string[] => said.splice(0)
+    const mouse = { pointerId: 1, pointerType: 'mouse', clientX: 0, clientY: 0 }
     send(map, 'pointerdown', {
       pointerId: 1,
       pointerType: 'mouse',
@@ -158,7 +178,12 @@ describe('The map’s gestures', () => {
       clientX: 0,
       clientY: 0,
     })
-    send(window, 'pointermove', { pointerId: 1, clientX: 30, clientY: 0 })
+    send(window, 'pointermove', {
+      pointerId: 1,
+      buttons: 1,
+      clientX: 30,
+      clientY: 0,
+    })
     assert.deepEqual(heard(), ['hold', 'pan 30 0'])
     assert('dragging' in map.dataset && dragged())
     send(map, 'pointerdown', {
@@ -168,7 +193,12 @@ describe('The map’s gestures', () => {
       clientX: 130,
       clientY: 0,
     })
-    send(window, 'pointermove', { pointerId: 2, clientX: 230, clientY: 0 })
+    send(window, 'pointermove', {
+      pointerId: 2,
+      buttons: 1,
+      clientX: 230,
+      clientY: 0,
+    })
     assert.deepEqual(heard(), ['hold', 'pan 50 0', 'zoom 2.00 at 130 0'])
     // On a touch screen Safari's own pinch says it a second time.
     send(map, 'gesturechange', { scale: 3, clientX: 1, clientY: 1 })
@@ -176,6 +206,20 @@ describe('The map’s gestures', () => {
     send(window, 'pointerup', { pointerId: 1 })
     send(window, 'pointercancel', { pointerId: 2 })
     assert(!('dragging' in map.dataset))
+    // A Control-click on a Mac opens a menu, which hears its release: it is no drag.
+    send(map, 'pointerdown', { ...mouse, button: 0, ctrlKey: true })
+    assert.equal(dragged(), false)
+    send(window, 'pointermove', { ...mouse, buttons: 0, clientX: 40 })
+    send(window, 'pointermove', { ...mouse, buttons: 1, clientX: 80 })
+    assert.deepEqual(heard(), [])
+    // Nor does a press go on whose release was not heard.
+    send(map, 'pointerdown', { ...mouse, button: 0 })
+    send(window, 'pointermove', { ...mouse, buttons: 1, clientX: 40 })
+    assert.deepEqual(heard(), ['hold', 'pan 40 0'])
+    send(window, 'pointermove', { ...mouse, buttons: 0, clientX: 80 })
+    assert(!('dragging' in map.dataset))
+    send(window, 'pointermove', { ...mouse, buttons: 1, clientX: 120 })
+    assert.deepEqual(heard(), [])
     send(map, 'gesturestart', {})
     send(map, 'gesturechange', { scale: 2, clientX: 9, clientY: 9 })
     send(map, 'gesturechange', { scale: 3, clientX: 9, clientY: 9 })
@@ -184,8 +228,15 @@ describe('The map’s gestures', () => {
       send(map, 'wheel', { ...wheel({ deltaY: 5 }), clientX: 1, clientY: 2 })
         .defaultPrevented,
     )
-    send(map, 'wheel', { ...wheel({ deltaY: -100 }), clientX: 1, clientY: 2 })
-    assert.deepEqual(heard(), ['pan 0 -5', 'zoom 1.17 at 1 2'])
+    const whole = { ...wheel({ deltaY: -100 }), clientX: 1, clientY: 2 }
+    send(map, 'wheel', whole)
+    assert.deepEqual(heard(), ['pan 0 -5', 'pan 0 100'], 'one flick')
+    const next = new window.Event('wheel', { bubbles: true, cancelable: true })
+    Object.defineProperty(next, 'timeStamp', {
+      value: next.timeStamp + 1000,
+    })
+    map.dispatchEvent(Object.assign(next, whole))
+    assert.deepEqual(heard(), ['zoom 1.17 at 1 2'])
     send(map, 'dblclick', { clientX: 4, clientY: 5 })
     send(map.firstChild!, 'dblclick', { clientX: 4, clientY: 5 })
     assert.deepEqual(heard(), ['step at 4 5'])

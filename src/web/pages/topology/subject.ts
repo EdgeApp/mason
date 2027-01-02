@@ -564,7 +564,10 @@ export function placeOf(subject: Subject): Place | undefined {
     case 'master':
       return SETTINGS
     case 'node':
-      return nodePlace(subject.node)
+      // One that Cloud made is managed there.
+      return subject.node.managedBy === 'cloud'
+        ? CLOUD
+        : nodePlace(subject.node)
     case 'machine':
       return subject.node == null ? CLOUD : nodePlace(subject.node)
     case 'account':

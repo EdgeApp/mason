@@ -5,6 +5,7 @@
 import {
   Fragment,
   memo,
+  useMemo,
   useLayoutEffect,
   useRef,
   type JSX,
@@ -364,7 +365,7 @@ const Row = memo(function Row({
 })
 
 /** The objects of one sort under this one, with how many there are. */
-function Group({
+const Group = memo(function Group({
   title,
   under,
   onSelect,
@@ -402,7 +403,7 @@ function Group({
       </section>
     </Reveal>
   )
-}
+})
 
 /** Everything the details draw of one object, kept as it last was for one that leaves. */
 interface Shown {
@@ -469,6 +470,14 @@ export function Details({
       place: placeOf(subject),
     }
   const shown = last.current
+  // Each list as it was while nothing in it can have changed: one may be of hundreds.
+  const under = useMemo(() => {
+    const all = gone ? [] : objects.filter(({ parent }) => parent === picked)
+    return GROUPS.map(({ title, kinds }) => ({
+      title,
+      objects: all.filter(({ kind }) => kinds.includes(kind)),
+    }))
+  }, [objects, picked, gone])
   // Another object starts at its top, its old one fading where it was scrolled to.
   useLayoutEffect(() => {
     const body = surface.current?.querySelector('.m-sidepane__body')
@@ -584,18 +593,11 @@ export function Details({
                 />
               )}
             </Part>
-            {GROUPS.map(({ title, kinds }) => (
+            {under.map(({ title, objects }) => (
               <Group
                 key={title}
                 title={title}
-                under={
-                  gone
-                    ? []
-                    : objects.filter(
-                        ({ parent, kind }) =>
-                          parent === picked && kinds.includes(kind),
-                      )
-                }
+                under={objects}
                 onSelect={onSelect}
               />
             ))}

@@ -378,9 +378,14 @@ export const Canvas = memo(function Canvas({
   )
   // What has left the map leaves the page once the stage has taken it there.
   const closers = useRef(new Map<string | number, () => void>())
-  closers.current = new Map()
-  for (const { key, onClosed } of [...lines, ...trays, ...drawn])
-    closers.current.set(key, onClosed)
+  useLayoutEffect(() => {
+    closers.current = new Map(
+      [...lines, ...trays, ...drawn].map(({ key, onClosed }) => [
+        key,
+        onClosed,
+      ]),
+    )
+  }, [lines, trays, drawn])
   useLayoutEffect(() => {
     stage.onGone = (ids): void => {
       for (const id of ids) closers.current.get(id)?.()

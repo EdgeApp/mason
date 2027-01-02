@@ -67,6 +67,13 @@ const sameInsets = (a: Insets, b: Insets): boolean =>
 const sameCamera = (a: Camera, b: Camera): boolean =>
   a.x === b.x && a.y === b.y && a.k === b.k
 
+/** Whether any of a box lies in the room. */
+const meets = (box: Box, room: Box): boolean =>
+  box.x <= room.x + room.w &&
+  box.y <= room.y + room.h &&
+  box.x + box.w >= room.x &&
+  box.y + box.h >= room.y
+
 /** Whether the viewer asked for less motion. */
 const calm = (): boolean =>
   window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -86,6 +93,8 @@ export class Stage {
   private readonly trays = new Map<string, string>()
   /** The lines as drawn, those of what is leaving too. */
   private lines = new Map<string, Line>()
+  /** The lines that come to or leave an object which stays, since when. */
+  private readonly fades = new Map<string, { at: number; leaves: boolean }>()
   /** Which way the lines run: a turned map's change halfway. */
   private turning: { at: number; from: Layout['direction'] } | undefined
   private frame: number | undefined
@@ -102,8 +111,8 @@ export class Stage {
   private roomsUntil = 0
   /** When what moves from the next frame on began, objects and camera alike. */
   private moment: number | undefined
-  /** The map as it was is fading out since this frame, which needs no other picture. */
-  private pictured = false
+  /** The map as it was, while it fades out: what jumps meanwhile needs no other picture. */
+  private picture: HTMLElement | undefined
   private canvas: HTMLElement | undefined
   private world: HTMLElement | undefined
   private dots: HTMLElement | undefined
@@ -189,8 +198,9 @@ export class Stage {
       ...this.objects,
       ...layout.objects.map((object) => [object.id, object] as const),
     ])
+    const drawnLines = this.lines
     this.lines = new Map([
-      ...this.lines,
+      ...drawnLines,
       ...layout.lines.map((line) => [line.id, line] as const),
     ])
     for (const { id, parent } of layout.trays) this.trays.set(id, parent)
@@ -208,6 +218,7 @@ export class Stage {
       (id) => !layout.boxes.has(id),
     )
     if (turned && !atOnce) this.turning = { at: now, from: before.direction }
+    this.fadeLines(drawnLines, layout, now)
     const held = hold == null ? undefined : this.movement.places.get(hold)
     const next = hold == null ? undefined : layout.boxes.get(hold)
     this.movement.aim(
@@ -240,10 +251,52 @@ export class Stage {
     )
       this.refit()
     if (atOnce) {
+      this.endFades(Infinity)
       this.writeAll()
       if (leaving.length > 0) this.forget(leaving)
     }
     this.run()
+  }
+
+  /**
+   * A line fades with the objects it joins. One whose object stays, as a
+   * machine does that moves into a tray or out of it, fades by itself.
+   */
+  private fadeLines(
+    drawn: ReadonlyMap<string, Line>,
+    layout: Layout,
+    now: number,
+  ): void {
+    const kept = new Set(layout.lines.map(({ id }) => id))
+    for (const [id, { to }] of this.lines) {
+      const leaves = !kept.has(id)
+      if (leaves && !layout.boxes.has(to)) continue
+      const fade = this.fades.get(id)
+      const comes = !drawn.has(id) && this.movement.places.has(to)
+      if (fade == null ? !leaves && !comes : fade.leaves === leaves) continue
+      // One that turns back goes on from how far it was.
+      const since = fade == null ? MOVE_MS : Math.min(MOVE_MS, now - fade.at)
+      this.fades.set(id, { at: now - MOVE_MS + since, leaves })
+    }
+  }
+
+  /** Lets go of the fades that are done by then, and of the lines that left. */
+  private endFades(now: number): void {
+    const left: string[] = []
+    for (const [id, { at, leaves }] of this.fades) {
+      if (now - at < MOVE_MS) continue
+      this.fades.delete(id)
+      if (leaves && this.lines.delete(id)) left.push(id)
+    }
+    if (left.length > 0) this.onGone(left)
+  }
+
+  /** How much of a line shows at `now`, of what its objects let show. */
+  private fadeOf(id: string, now: number): number {
+    const fade = this.fades.get(id)
+    if (fade == null) return 1
+    const share = Math.min(1, (now - fade.at) / MOVE_MS)
+    return fade.leaves ? 1 - share : share
   }
 
   /** What a thing comes from and leaves into: a leaf's tray counts as its parent. */
@@ -469,20 +522,28 @@ export class Stage {
   /** The map as it was drawn last fades out where it stands, over what is drawn next, which fades in. */
   private crossFade(): void {
     const { world } = this
-    if (this.pictured || typeof world?.animate !== 'function') return
-    this.pictured = true
+    if (this.picture != null || typeof world?.animate !== 'function') return
     // What has only just come has no place yet, or is not put there.
     for (const [id, element] of this.elements) {
       if (this.movement.places.has(id)) this.write(id)
       else if (!this.lines.has(id)) element.style.opacity = '0'
     }
-    const was = world.cloneNode(true) as HTMLElement
+    const was = world.cloneNode() as HTMLElement
+    this.picture = was
+    const drawn: Element[] = [world]
+    const copies: HTMLElement[] = [was]
+    const away = this.outside()
+    for (const part of world.children) {
+      if (away.has(part)) continue
+      const copy = part.cloneNode(true) as HTMLElement
+      was.append(copy)
+      drawn.push(part, ...part.querySelectorAll('*'))
+      copies.push(copy, ...copy.querySelectorAll<HTMLElement>('*'))
+    }
     was.classList.add('m-topology__was')
     was.setAttribute('aria-hidden', 'true')
     was.inert = true
     // What is fading stays as far as it is: a copy would start over, or be done.
-    const drawn = [world, ...world.querySelectorAll('*')]
-    const copies = [was, ...was.querySelectorAll<HTMLElement>('*')]
     const at = new Map(drawn.map((element, n) => [element, copies[n]!]))
     for (const animation of world.getAnimations({ subtree: true })) {
       const { target, pseudoElement } = animation.effect as KeyframeEffect
@@ -498,14 +559,36 @@ export class Stage {
     const shown = getComputedStyle(world).opacity
     world.after(was)
     const time = { duration: 200, easing: 'ease-out' }
-    was.animate([{ opacity: shown }, { opacity: 0 }], time).onfinish =
-      (): void => was.remove()
+    const fading = was.animate([{ opacity: shown }, { opacity: 0 }], time)
+    fading.onfinish = fading.oncancel = (): void => {
+      was.remove()
+      this.picture = undefined
+    }
     world.animate([{ opacity: 0 }, { opacity: 1 }], time)
+  }
+
+  /** The elements of what stands outside the window, clear of its edge by the most a name reaches past its object. */
+  private outside(): Set<Element> {
+    const room = {
+      x: -NAME_ROOM,
+      y: -NAME_ROOM,
+      w: (this.canvas?.clientWidth ?? 0) + 2 * NAME_ROOM,
+      h: (this.canvas?.clientHeight ?? 0) + 2 * NAME_ROOM,
+    }
+    const away = new Set<Element>()
+    for (const [id, place] of this.movement.places) {
+      const element = this.elements.get(id)
+      if (element != null && !meets(onScreen(place, this.glide.camera), room))
+        away.add(element)
+    }
+    return away
   }
 
   /** Eases the camera there; for a viewer who wants less motion it is there at once, in a cross-fade. */
   private go(camera: Camera, { instant = false } = {}): void {
     this.whole = false
+    // It stands there, as at an end of the zoom, or is on its way.
+    if (!instant && sameCamera(camera, this.glide.end)) return
     if (instant) this.glide.set(camera)
     else if (calm()) {
       this.crossFade()
@@ -531,19 +614,21 @@ export class Stage {
   private readonly step = (): void => {
     this.frame = undefined
     this.moment = undefined
-    this.pictured = false
     const now = performance.now()
     this.besideFor -= Math.min(FRAME_MS, this.besideFor, now - this.stepped)
     this.stepped = now
     const { moved, gone } = this.movement.step(now)
     this.glide.step(now)
-    if (moved.length > 0) this.writeMoved(moved, now)
+    for (const id of moved) this.write(id)
+    if (moved.length > 0 || this.fades.size > 0) this.writeLines(now)
     this.writeCamera()
     if (gone.length > 0) this.forget(gone)
+    this.endFades(now)
     if (
       this.movement.moving ||
       this.glide.moving ||
       this.turning != null ||
+      this.fades.size > 0 ||
       this.besideFor > 0 ||
       now < this.roomsUntil
     )
@@ -557,6 +642,7 @@ export class Stage {
       this.objects.delete(id)
       this.trays.delete(id)
       const line = `line:${id}`
+      this.fades.delete(line)
       if (this.lines.delete(line)) lines.push(line)
     }
     this.onGone([...gone, ...lines])
@@ -566,11 +652,6 @@ export class Stage {
     for (const id of this.movement.places.keys()) this.write(id)
     this.writeLines(performance.now())
     this.writeCamera()
-  }
-
-  private writeMoved(moved: string[], now: number): void {
-    for (const id of moved) this.write(id)
-    this.writeLines(now)
   }
 
   /** Where one thing stands. */
@@ -620,7 +701,9 @@ export class Stage {
           direction,
         ),
       )
-      element.style.opacity = String(shown * Math.min(from.opacity, to.opacity))
+      element.style.opacity = String(
+        shown * this.fadeOf(id, now) * Math.min(from.opacity, to.opacity),
+      )
     }
   }
 
@@ -683,8 +766,7 @@ export class Stage {
       const place = this.movement.places.get(id)
       if (object == null || place == null) continue
       const box = onScreen(place, camera)
-      if (box.x > w || box.y > h || box.x + box.w < 0 || box.y + box.h < 0)
-        continue
+      if (!meets(box, { x: 0, y: 0, w, h })) continue
       const pool = object.kind === 'vmPool' || object.kind === 'browserPool'
       const letters = Math.max(7, pool ? this.poolLetters : object.name.length)
       const most = NAME_ROOM / (LETTER * NAME_SIZE * letters)

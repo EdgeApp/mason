@@ -473,6 +473,14 @@ describe('What the details say of an object', () => {
     assert.equal(to('node:fp-host'), '/nodes#node-3')
     assert.equal(to('machine:21'), '/nodes#node-2')
     assert.equal(to('machine:22'), '/cloud')
+    assert.equal(
+      placeOf({
+        kind: 'node',
+        node: workerNode({ managedBy: 'cloud' }),
+      })?.to,
+      '/cloud',
+      'one that Cloud made',
+    )
     assert.equal(to('account:example-cloud'), '/cloud')
     assert.equal(to('pool:example-build'), '/cloud')
     assert.equal(to('vm:tm-1'), '/test-devices?tab=vms')

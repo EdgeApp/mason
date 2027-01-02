@@ -479,6 +479,41 @@ describe('The Topology page', () => {
     assert(objects().length > 1)
   })
 
+  it('U9 keeps the sheet and what was typed when something joins the map meanwhile', async () => {
+    const lone = topology({
+      nodes: [],
+      accounts: [],
+      pools: [],
+      vms: [],
+      hidden: [],
+    })
+    const app = open(lone, { devices: [] }, { [NODE_PATH]: nodeInfo() })
+    const canvas = await map()
+    fireEvent.click(await screen.findByRole('button', { name: 'Pair a node' }))
+    const field = within(
+      await screen.findByRole('dialog', { name: 'Pair a node' }),
+    ).getByLabelText<HTMLInputElement>('Address and port')
+    fireEvent.change(field, { target: { value: '192.0.2.20:9310' } })
+    app.node.set(DEVICES, { devices: devices() })
+    app.send('added')
+    await until(
+      () =>
+        objects().length > 1 &&
+        screen.queryByText('Only the master so far') == null,
+      'the empty state gone',
+      4000,
+    )
+    assert(field.isConnected)
+    assert.equal(field.value, '192.0.2.20:9310')
+    press('Cancel')
+    press('Discard')
+    await until(
+      () => screen.queryByRole('dialog', { name: 'Pair a node' }) == null,
+      'the sheet closed',
+    )
+    assert(document.activeElement === canvas, 'its button is gone')
+  })
+
   it('U9 folds a branch, counts what it hides, and follows what comes and goes', async () => {
     topologyTiming.pollMs = 30
     const app = open(topology(), { devices: [] })
@@ -600,7 +635,12 @@ describe('The Topology page', () => {
       clientX: 0,
       clientY: 0,
     })
-    fireEvent.pointerMove(window, { pointerId: 1, clientX: 40, clientY: 0 })
+    fireEvent.pointerMove(window, {
+      pointerId: 1,
+      buttons: 1,
+      clientX: 40,
+      clientY: 0,
+    })
     fireEvent.pointerUp(window, { pointerId: 1 })
     fireEvent.click(object(id), { detail: 1 })
     assert.equal(object(id).getAttribute('aria-pressed'), 'false')
@@ -1321,6 +1361,39 @@ describe('The Topology page', () => {
       press('Clear filters')
       assert.equal((find as HTMLInputElement).value, '')
       assert.equal(screen.queryByText('Nothing matches'), null)
+    })
+  })
+
+  it('U11 shows a typed letter before the map follows, with the note that counts it', async () => {
+    await at(1440, async () => {
+      open()
+      await map()
+      await settled()
+      const leaving = (): number =>
+        document.querySelectorAll('[data-object][inert]').length
+      const find = within(form()).getByRole<HTMLInputElement>('searchbox', {
+        name: 'Find an object',
+      })
+      // As in the browser, where no test waits for all that an event leads to.
+      const scope = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+      scope.IS_REACT_ACT_ENVIRONMENT = false
+      try {
+        Object.getOwnPropertyDescriptor(
+          window.HTMLInputElement.prototype,
+          'value',
+        )!.set!.call(find, 'web-1')
+        find.dispatchEvent(new window.Event('input', { bubbles: true }))
+        await Promise.resolve()
+        assert.equal(find.value, 'web-1')
+        assert.equal(leaving(), 0)
+        assert.equal(note(), undefined)
+        for (let n = 0; n < 100 && note() == null; n++)
+          await new Promise((resolve) => setTimeout(resolve, 10))
+      } finally {
+        scope.IS_REACT_ACT_ENVIRONMENT = true
+      }
+      assert.equal(note(), '1 of 16')
+      assert(leaving() > 0)
     })
   })
 

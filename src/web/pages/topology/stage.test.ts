@@ -124,6 +124,44 @@ describe('The map’s stage', () => {
     assert.equal(world.style.transform, there)
   })
 
+  it('U9 fades a line whose object stays, out as it moves into a tray and in as it leaves it', () => {
+    const own = 'machine:21'
+    const lone = objects().filter(({ parent }) => parent !== own)
+    const device = objects().find(({ kind }) => kind === 'device')!
+    const busy = [...lone, { ...device, id: 'device:own', parent: own }]
+    const { stage, show } = staged(busy)
+    const line = document.createElement('div')
+    const id = `line:${own}`
+    stage.hold(id, line)
+    show(busy)
+    const gone: string[] = []
+    stage.onGone = (ids): void => {
+      gone.push(...ids)
+    }
+    const at = (ms: number): number => {
+      frame(ms)
+      return Number(line.style.opacity)
+    }
+    frame(1000)
+    show(lone)
+    const leaving = [at(1100), at(1200)]
+    assert(leaving[0]! < 1 && leaving[1]! < leaving[0]! && leaving[1]! > 0)
+    // Its device back before it has gone, it comes back from there.
+    show(busy)
+    assert(at(1210) >= leaving[1]!)
+    assert.equal(at(1200 + 2 * MOVE_MS), 1)
+    assert(!gone.includes(id))
+    now = 3000
+    show(lone)
+    at(3000 + MOVE_MS)
+    at(3001 + MOVE_MS)
+    assert(gone.includes(id))
+    now = 5000
+    show(busy)
+    assert(at(5001) < 0.1, 'it fades in')
+    assert.equal(at(5000 + 2 * MOVE_MS), 1)
+  })
+
   it('U9 eases how far a large name may grow', () => {
     const near = buildPool({ name: 'pool' })
     const { stage, show } = staged(
@@ -400,6 +438,36 @@ describe('The map’s stage', () => {
     )
     for (const { done } of faded) done()
     assert.equal(document.querySelector('.m-topology__was'), null)
+  })
+
+  it('U9 keeps one picture while a key is held for less motion, of what the window shows, and none where nothing moves', () => {
+    const faded = calmed()
+    const { stage, world } = staged(objects())
+    const pictures = (): HTMLElement[] => [
+      ...document.querySelectorAll<HTMLElement>('.m-topology__was'),
+    ]
+    const shown = world.children.length
+    const hold = (factor: number, times: number): void => {
+      for (let n = 0; n < times; n++) {
+        stage.zoom(factor, { eased: true })
+        frame(now + 33)
+        assert(pictures().length <= 1)
+      }
+    }
+    hold(1.3, 6)
+    assert.equal(pictures().length, 1)
+    assert.equal(pictures()[0]!.children.length, shown, 'all was in view')
+    for (const { done } of faded.splice(0)) done()
+    assert.equal(pictures().length, 0)
+    hold(1.3, 20)
+    for (const { done } of faded.splice(0)) done()
+    // At the end of the zoom another press changes nothing.
+    hold(1.3, 3)
+    assert.equal(pictures().length, 0)
+    stage.pan(300, 0)
+    frame(now + 33)
+    stage.zoom(1 / 1.3, { eased: true })
+    assert(pictures()[0]!.children.length < shown, 'only what is near')
   })
 
   it('U9 leaves what was fading as far as it was in the picture', () => {

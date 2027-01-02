@@ -5,6 +5,7 @@
 import {
   memo,
   useCallback,
+  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -194,27 +195,32 @@ const warning = (
   ),
 })
 
-/** Pairs a node from an empty map. */
-function PairFirst({ onPaired }: { onPaired: () => void }): JSX.Element {
-  const [open, setOpen] = useState(false)
+/** Pairs a node from an empty map, whose empty state may go while this is filled in. */
+function PairFirst({
+  open,
+  onClose,
+  onClosed,
+  onPaired,
+}: {
+  open: boolean
+  onClose: () => void
+  /** It no longer holds the focus, which is back on what opened it, if that is there. */
+  onClosed: () => void
+  onPaired: () => void
+}): JSX.Element {
   const node = useResource(NODE_PATH, asNodeInfo)
+  const was = useRef(open)
+  useLayoutEffect(() => {
+    if (was.current && !open) onClosed()
+    was.current = open
+  }, [open, onClosed])
   return (
-    <>
-      <Button
-        variant="primary"
-        icon="lan"
-        aria-haspopup="dialog"
-        onClick={() => setOpen(true)}
-      >
-        Pair a node
-      </Button>
-      <PairNodeSheet
-        open={open}
-        release={node.data?.release}
-        onClose={() => setOpen(false)}
-        onPaired={onPaired}
-      />
-    </>
+    <PairNodeSheet
+      open={open}
+      release={node.data?.release}
+      onClose={onClose}
+      onPaired={onPaired}
+    />
   )
 }
 
@@ -266,14 +272,21 @@ export function TopologyPage(): JSX.Element {
     (next: Partial<Look>) => setLook((was) => ({ ...was, ...next })),
     [],
   )
+  const focusMap = useCallback(
+    () =>
+      room.current
+        ?.querySelector<HTMLElement>('.m-topology__canvas')
+        ?.focus({ preventScroll: true }),
+    [],
+  )
   /** From the note and the empty state, which go: the focus is on the map then. */
   const clear = useCallback(() => {
     change({ filter: NO_FILTER })
-    room.current
-      ?.querySelector<HTMLElement>('.m-topology__canvas')
-      ?.focus({ preventScroll: true })
-  }, [change])
-  const { filter, temporary, faint, spotlight, labels } = look
+    focusMap()
+  }, [change, focusMap])
+  // The form shows a letter at once. The map and all that is said of it
+  // follow together, and a letter typed meanwhile starts that over.
+  const { filter, temporary, faint, spotlight, labels } = useDeferredValue(look)
   const offer = useRef<Offer | undefined>(undefined)
   const filtered = useMemo(
     () => filterObjects(objects, { filter, temporary, faint }, offer.current),
@@ -375,7 +388,9 @@ export function TopologyPage(): JSX.Element {
   )
   const folded = useMemo(() => drawnFolds(folds, opening), [folds, opening])
   const openingNow = useRef(opening)
-  openingNow.current = opening
+  useLayoutEffect(() => {
+    openingNow.current = opening
+  }, [opening])
   const fold = useCallback(
     (id: string) => setFolds((was) => pressFold(was, id, openingNow.current)),
     [],
@@ -438,6 +453,11 @@ export function TopologyPage(): JSX.Element {
   // Kept faint, the rest shows that nothing matches.
   const none = drawn && !alone && active > 0 && filtered.matched === 0 && !faint
   const noted = drawn && !alone && !none && active > 0
+  const [pairing, setPairing] = useState(false)
+  // The sheet stays for as long as the page does, once it may be needed.
+  const mayPair = session.permissions.includes('nodes.change')
+  const [pairs, setPairs] = useState(false)
+  if (alone && mayPair && !pairs) setPairs(true)
   const only = useRef<HTMLDivElement>(null)
   const nothing = useRef<HTMLDivElement>(null)
   const pane = useRef<HTMLElement>(null)
@@ -574,8 +594,15 @@ export function TopologyPage(): JSX.Element {
             <EmptyState
               title="Only the master so far"
               actions={
-                session.permissions.includes('nodes.change') && (
-                  <PairFirst onPaired={read.reloadTopology} />
+                mayPair && (
+                  <Button
+                    variant="primary"
+                    icon="lan"
+                    aria-haspopup="dialog"
+                    onClick={() => setPairing(true)}
+                  >
+                    Pair a node
+                  </Button>
                 )
               }
             >
@@ -584,6 +611,16 @@ export function TopologyPage(): JSX.Element {
             </EmptyState>
           </div>
         </Fade>
+        {pairs && (
+          <PairFirst
+            open={pairing}
+            onClose={() => setPairing(false)}
+            onClosed={() => {
+              if (!alone) focusMap()
+            }}
+            onPaired={read.reloadTopology}
+          />
+        )}
         <Fade show={none} className="m-topology__empty">
           <div ref={nothing}>
             <EmptyState

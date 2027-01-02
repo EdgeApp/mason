@@ -30,6 +30,8 @@ export function zoomed(
   y: number,
 ): Camera {
   const k = clampZoom(camera.k * factor)
+  // At an end of the zoom it stays where it is, to the last digit.
+  if (k === camera.k) return camera
   const by = k / camera.k
   return { x: x - (x - camera.x) * by, y: y - (y - camera.y) * by, k }
 }

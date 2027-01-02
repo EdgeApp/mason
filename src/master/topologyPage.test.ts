@@ -490,7 +490,7 @@ describe('The Topology page in a real browser', function () {
     const near = (a: number, z: number, what: string, by = 1): void =>
       assert(Math.abs(a - z) <= by, `${what}: ${a} is not ${z}`)
     await b.script(`
-      const send = (on, type, x, y) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'mouse', button: 0, clientX: x, clientY: y }))
+      const send = (on, type, x, y) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'mouse', button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y }))
       send(${MAP}, 'pointerdown', 700, 700); send(window, 'pointermove', 760, 660); send(window, 'pointerup', 760, 660)`)
     await pause(200)
     let now = await middle(b, 'master')
@@ -543,7 +543,7 @@ describe('The Topology page in a real browser', function () {
     const spot = await middle(b, about)
     const unpinched = await scale()
     await b.script(`
-      const send = (on, type, id, x) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: id, pointerType: 'touch', button: 0, clientX: x, clientY: ${spot.y} }))
+      const send = (on, type, id, x) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: id, pointerType: 'touch', button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: ${spot.y} }))
       send(${MAP}, 'pointerdown', 1, ${spot.x - 50}); send(${MAP}, 'pointerdown', 2, ${spot.x + 50})
       for (let n = 1; n <= 10; n++) { send(window, 'pointermove', 1, ${spot.x - 50} - n * 3); send(window, 'pointermove', 2, ${spot.x + 50} + n * 3) }
       send(window, 'pointerup', 1, 0); send(window, 'pointerup', 2, 0)`)
@@ -623,7 +623,7 @@ describe('The Topology page in a real browser', function () {
       await b.tap('.m-sidebar a[href="/topology"]')
       await drawn(b)
       await b.script(`
-        const send = (on, type, x, y) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'mouse', button: 0, clientX: x, clientY: y }))
+        const send = (on, type, x, y) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'mouse', button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y }))
         send(${MAP}, 'pointerdown', 700, 700)
         let n = 0
         const go = () => { n += 1; send(window, 'pointermove', 700 + 120 * Math.sin(n / 12), 700 + 40 * Math.sin(n / 6)); if (n < 76) requestAnimationFrame(go); else send(window, 'pointerup', 700, 700) }
@@ -1947,7 +1947,7 @@ describe('The Topology page in a real browser', function () {
         await b.script(`
           const map = ${MAP}
           const middle = 900
-          const send = (on, type, by) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'mouse', button: 0, clientX: middle + by, clientY: 850 }))
+          const send = (on, type, by) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'mouse', button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: middle + by, clientY: 850 }))
           const state = { done: false, frame: [], script: [] }
           window.masonCost = state
           let n = 0

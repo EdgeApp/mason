@@ -23,12 +23,42 @@ const isMouseWheel = ({ deltaX, deltaY, deltaMode }: WheelInput): boolean =>
   deltaMode !== 0 ||
   (deltaX === 0 && Math.abs(deltaY) >= 100 && Number.isInteger(deltaY))
 
+/** So soon after another, a wheel event is more of the same: a flick's events follow each other within a frame or two. */
+const RUN_MS = 150
+
+/** What the last wheel event was, and when. */
+export interface Wheeled {
+  mouse: boolean
+  at: number
+}
+
+/**
+ * What a wheel event is, after the one before it. A trackpad's flick starts
+ * with small steps and grows some as large as a mouse wheel's, whose first
+ * step is whole: an event that follows another keeps that one's kind.
+ */
+export const wheeled = (
+  event: WheelInput,
+  at: number,
+  before: Wheeled | undefined,
+): Wheeled => ({
+  mouse:
+    before != null && at - before.at < RUN_MS
+      ? before.mouse
+      : isMouseWheel(event),
+  at,
+})
+
 /**
  * What a wheel event asks. A pinch on a trackpad comes as the wheel with
  * Control held, in small steps; two fingers pan; a mouse's wheel zooms, or
  * as the setting says.
  */
-export function wheelGesture(event: WheelInput, scrolling: Scrolling): Gesture {
+export function wheelGesture(
+  event: WheelInput,
+  scrolling: Scrolling,
+  mouse = isMouseWheel(event),
+): Gesture {
   const unit = event.deltaMode === 1 ? LINE : event.deltaMode === 2 ? PAGE : 1
   const dx = event.deltaX * unit
   const dy = event.deltaY * unit
@@ -37,7 +67,7 @@ export function wheelGesture(event: WheelInput, scrolling: Scrolling): Gesture {
       kind: 'zoom',
       factor: Math.exp(-Math.max(-40, Math.min(40, dy)) * 0.011),
     }
-  if (scrolling === 'zoom' || (scrolling === 'auto' && isMouseWheel(event)))
+  if (scrolling === 'zoom' || (scrolling === 'auto' && mouse))
     return {
       kind: 'zoom',
       factor: Math.exp(-Math.sign(dy) * Math.min(0.2, Math.abs(dy) * 0.0016)),
@@ -177,10 +207,22 @@ export function followGestures(
   const listening = new window.AbortController()
   const { signal } = listening
   let pinch = 1
+  let wheel: Wheeled | undefined
+  const up = (event: PointerEvent): void => {
+    pointers.up(event.pointerId)
+    if (pointers.size === 0) delete element.dataset.dragging
+  }
   element.addEventListener(
     'pointerdown',
     (event) => {
-      if (event.pointerType === 'mouse' && event.button > 1) return
+      if (event.pointerType === 'mouse') {
+        if (event.button > 1) return
+        // On a Mac it opens the context menu, which hears the release.
+        if (event.ctrlKey) {
+          pointers.moved = false
+          return
+        }
+      }
       target.hold()
       pointers.down(event.pointerId, event.clientX, event.clientY)
     },
@@ -190,6 +232,11 @@ export function followGestures(
   window.addEventListener(
     'pointermove',
     (event) => {
+      // No button down: the press ended unheard, as under a menu.
+      if (event.buttons === 0) {
+        up(event)
+        return
+      }
       const drag = pointers.move(event.pointerId, event.clientX, event.clientY)
       if (drag == null) return
       element.dataset.dragging = ''
@@ -198,17 +245,14 @@ export function followGestures(
     },
     { signal },
   )
-  const up = (event: PointerEvent): void => {
-    pointers.up(event.pointerId)
-    if (pointers.size === 0) delete element.dataset.dragging
-  }
   window.addEventListener('pointerup', up, { signal })
   window.addEventListener('pointercancel', up, { signal })
   element.addEventListener(
     'wheel',
     (event) => {
       event.preventDefault()
-      const gesture = wheelGesture(event, target.scrolling())
+      wheel = wheeled(event, event.timeStamp, wheel)
+      const gesture = wheelGesture(event, target.scrolling(), wheel.mouse)
       if (gesture.kind === 'pan') target.pan(gesture.dx, gesture.dy)
       else target.zoom(gesture.factor, event.clientX, event.clientY)
     },
