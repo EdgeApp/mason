@@ -1326,8 +1326,9 @@ restarts and stops nothing:
   largest. A target that is not running is no error: `running` is false and
   `bytes` 0. On Android one reading measures at most 32 processes, for
   at most 20 s, and counts the rest in `more`.
-- Android (`pss`) reads `dumpsys meminfo` of each process, native ones
-  included, and counts one that gives no total in `more`.
+- Android (`pss`) reads `dumpsys meminfo --local` of each process, native
+  ones and a browser's page processes included, which does not call into the
+  process, and counts one that gives no total in `more`.
   An app's processes are those under its uid, whatever `android:process`
   names them, and the isolated ones named after its package. When packages
   share a uid (`sharedUid: true`), only those named after the package count.
@@ -1391,10 +1392,9 @@ starts ends with that flow. One runs per device; a second start is `USAGE`.
   steps as commands of their own (command line, REST or a client) for them.
 - It keeps the newest 20000 readings (5.5 hours at one a second) and 16 MB,
   and stops after 12 hours (`endedBy: "limit"`).
-- Its cost: Android runs `ps`, about 0.3 s, and then `dumpsys meminfo`,
-  0.1 to 0.3 s for an app's process and 0.02 s for a small native one: on a
-  Pixel 6 Pro 0.7 s a reading for one app and the system UI, and 0.7 s for
-  16 native processes. The device is then left alone for as long as the
+- Its cost: Android runs `ps` and then `dumpsys meminfo --local` of each
+  process: on a Pixel 6 Pro 0.4 to 0.5 s a reading for Chrome's four
+  processes and the system UI, and 0.6 to 0.9 s for 16 processes. The device is then left alone for as long as the
   reading took. iOS and tvOS send their whole process table once, about
   86 KB, and then once a second the processes that changed, 1 to 25 KB,
   whatever the targets and the interval, over one connection that stays open. Its services then use at most a fifth of one core of an

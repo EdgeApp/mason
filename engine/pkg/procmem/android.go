@@ -180,14 +180,17 @@ const (
 
 // meminfoCommand measures pids in one shell, as dumpsys meminfo takes one,
 // each after its pid, since the report of a native process does not name
-// it. A pid it has no time left for gets no report.
+// it. A pid it has no time left for gets no report. With --local the system
+// reads the process without calling into it, which disturbs it less and is
+// the only way for one that has no Java code to answer, such as the process
+// that holds a page of Chrome on Android 17.
 func meminfoCommand(pids []int) string {
 	var b strings.Builder
 	b.WriteString("for p in")
 	for _, p := range pids {
 		b.WriteString(" " + strconv.Itoa(p))
 	}
-	fmt.Fprintf(&b, "; do echo \"PROCESS $p\"; if [ $SECONDS -lt %d ]; then dumpsys -t %d meminfo $p; fi; done", meminfoSeconds, meminfoWait)
+	fmt.Fprintf(&b, "; do echo \"PROCESS $p\"; if [ $SECONDS -lt %d ]; then dumpsys -t %d meminfo --local $p; fi; done", meminfoSeconds, meminfoWait)
 	return b.String()
 }
 
