@@ -1447,6 +1447,51 @@ describe('Host cache, sign-in and offline serving', function () {
     )
   })
 
+  it('starts nothing for a pull request or a fork, whose branches are never built', async () => {
+    // Not their status: a run from an earlier test goes on meanwhile.
+    const jobs = (): Json[] =>
+      c.master
+        .master!.database.db.prepare(
+          'SELECT id,branch,requested_commit FROM jobs ORDER BY id',
+        )
+        .all() as Json[]
+    const before = jobs()
+    const fork = { full_name: 'Someone/edge-react-gui' }
+    // A fork's own push names the fork, even on a branch of an automatic name.
+    const pushed = await deliver('push', {
+      ...push('develop', '4'.repeat(40)),
+      repository: fork,
+    })
+    assert.equal(pushed.status, 422)
+    // GitHub sends these for the project's repository, so they are signed.
+    const pulls: Array<[string, object]> = [
+      [
+        'pull_request',
+        {
+          ...push('develop', '5'.repeat(40)),
+          action: 'synchronize',
+          number: 1,
+          pull_request: {
+            head: { ref: 'develop', sha: '5'.repeat(40), repo: fork },
+          },
+        },
+      ],
+      [
+        'push',
+        {
+          ...push('develop', '6'.repeat(40)),
+          ref: 'refs/pull/1/head',
+        },
+      ],
+    ]
+    for (const [event, body] of pulls) {
+      const answer = await deliver(event, body)
+      assert.equal(answer.status, 202)
+      assert.equal(((await answer.json()) as Json).status, 'ignored')
+    }
+    assert.deepEqual(jobs(), before)
+  })
+
   it('U10.13 keeps only the latest delivery per project and branch while the master is unreachable, then forwards it', async () => {
     const db = c.master.master!.database.db
     db.exec("UPDATE jobs SET status='cancelled' WHERE trigger='push'")
