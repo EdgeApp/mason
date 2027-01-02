@@ -84,6 +84,7 @@ describe('The Masonfile for Mason itself', () => {
     const build = graphOf({ publish: false, version: '' }).workflows[0]!
     assert.equal(build.name, 'build')
     assert.deepEqual(build.triggers, [{ request: true }])
+    assert.ok(!('commitStatus' in build))
     assert.deepEqual(
       build.stages.map((stage) => stage.name),
       ['mason', 'mason-cli', 'npm'],
@@ -353,6 +354,7 @@ describe('The Masonfile for Mason itself', () => {
   it('checks every push in a workflow beside the release build, which stays as it was', async () => {
     const checks = await checksOf()
     assert.deepEqual(checks.triggers, [{ push: true }, { request: true }])
+    assert.equal(checks.commitStatus, true)
     assert.equal(checks.failFast, false)
     assert.equal(checks.timeout, 24 * 3600)
     assert.deepEqual(checks.keep, { days: 14, stashes: 1 })
