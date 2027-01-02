@@ -1557,9 +1557,10 @@ describe('Pages in the shell', () => {
         replies: shellReplies('admin', 'master', settingsReplies()),
       })
       await page('Settings')
+      // An effect after the page's first draw, which may run in a later task.
+      await until(() => calls.length > 0, 'the page at the element')
       grow()
       let held = calls.length
-      assert(held > 0)
       const holds = (what: string): void => {
         scrolled()
         grow()
