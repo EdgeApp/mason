@@ -1381,8 +1381,12 @@ with the flow. One runs per device; a second start is `USAGE`.
   16 native processes. The device is then left alone for as long as the
   reading took. iOS and tvOS send their whole process table once a second,
   1 to 25 KB, whatever the targets and the interval, over one connection
-  that stays open; `devicectl` holds the tunnel meanwhile. After a loss it
-  connects again after 1 s, doubling to 30 s. A simulator takes one `launchctl list` and one `ps` a reading.
+  that stays open. Its services then use at most a fifth of one core of an
+  iPhone 15 Plus, measured with an Activity Monitor recording of Xcode's
+  running beside the sampler. `devicectl` holds the tunnel meanwhile, and
+  after a loss it connects again after 1 s, doubling to 30 s. A simulator
+  takes one `launchctl list` and one `ps` a reading, about 1 s on a busy Mac
+  and none of it in the simulator's apps.
 
 **Samplers.** `startSampler` (`{"kind": "cpu"|"memory"|"frames", "appId",
 "intervalMs"}`) answers `{kind, appId, intervalMs}` and samples in the
