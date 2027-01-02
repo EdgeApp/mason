@@ -311,6 +311,7 @@ func (s *Server) isMock(id string) bool {
 // phone is prepared again when it comes back, and a USB iPhone failing on
 // its destination may be re-enumerated (considerRecovery).
 func (p *preparer) observe(devs []daemon.DeviceInfo, complete bool) {
+	p.s.noteRestartFacts(devs, complete)
 	present := map[string]bool{}
 	unshared := map[string]bool{}
 	for _, d := range devs {

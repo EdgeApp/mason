@@ -693,6 +693,26 @@ ready, or had its attach mark cleared`.
 (`{"state": "failed", "step": "webdriveragent", "reason": "…"}`), which the
 lease gate applies as to a phone. A mock is never prepared or read.
 
+### A phone that does not answer
+
+A phone that is attached and cannot be used stays listed, `"ready": false`,
+with its error in `state` and the error's kind in `fault`:
+
+| `fault` | iPhone or iPad: `state` | Android phone: `state` |
+| --- | --- | --- |
+| `untrusted` | `connected (not paired — unlock the device and trust this computer)`: the Mac has no pair record for it | `unauthorized` |
+| `unreachable` | `connected (not answering: <the error>)`: it refuses the connection to lockdown | `offline` |
+| `other` | `connected (<the error>)` | any other that adb gives, such as `recovery` |
+
+Such a phone cannot say who it is, so the engine lists it under the name,
+model and OS version it had when it last worked. They are in
+`restarts.json`, beside the hub's `leases.json`, so they outlive the phone's
+preparation record and the engine. The file is written when one of them
+changes, or when a phone leaves the listings or returns. A phone is
+forgotten 90 days after it left, unless `config.json` lists it. A file that
+cannot be read is set aside as `restarts.json.unreadable`, and each phone's
+name is learnt again once it works. A phone never seen working has none.
+
 ## Discovery and membership
 
 - **mDNS once, at launch.** The hub advertises `_maestro-d._tcp` (TXT: name,
