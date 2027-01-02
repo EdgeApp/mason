@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -110,6 +111,8 @@ type pausedRequest struct {
 		URL    string `json:"url"`
 		Method string `json:"method"`
 	} `json:"request"`
+	// nth is the number of its event (eventsRead).
+	nth int64
 }
 
 // maxSettledMarks bounds the marks of settled requests that the log has not
@@ -172,6 +175,10 @@ type fetchSession struct {
 	// call, which is nil while it never was.
 	on   bool
 	call *pendingCall
+	// heldFrom is the first event whose pause a hold may have. Chrome sends on
+	// what is paused as interception goes off, so after that it is the first one
+	// past the answer to the next Fetch.enable, and until then there is none.
+	heldFrom int64
 	// requests is how many of interceptor.requests paused here.
 	requests int
 }
@@ -237,9 +244,10 @@ func (i *interceptor) unlock() {
 	}
 }
 
-// take handles e when it is a pause on a session of the interceptor's, and says
-// so. It looks at the end of a session too, which is others' to see as well.
-func (i *interceptor) take(e *rodcdp.Event) bool {
+// take handles e, the nth event, when it is a pause on a session of the
+// interceptor's, and says so. It looks at the end of a session too, which is
+// others' to see as well.
+func (i *interceptor) take(e *rodcdp.Event, nth int64) bool {
 	switch e.Method {
 	case "Fetch.requestPaused":
 		i.mu.Lock()
@@ -248,7 +256,7 @@ func (i *interceptor) take(e *rodcdp.Event) bool {
 		if s == nil {
 			return false
 		}
-		var p pausedRequest
+		p := pausedRequest{nth: nth}
 		if err := json.Unmarshal(e.Params, &p); err != nil {
 			log.Printf("[browser] %s: %v", e.Method, err)
 			return true
@@ -632,11 +640,20 @@ func (i *interceptor) enable(ctx context.Context, session, tab string, rules boo
 // so Chrome is asked in the order of the changes. mu is held.
 func (i *interceptor) turn(s *fetchSession, on bool) {
 	s.on = on
-	if on {
-		s.call = i.client.post(s.ctx, s.id, "Fetch.enable", proto.FetchEnable{}, nil)
-	} else {
+	if !on {
+		s.heldFrom = math.MaxInt64
 		s.call = i.client.post(s.ctx, s.id, "Fetch.disable", proto.FetchDisable{}, nil)
+		return
 	}
+	var c *pendingCall
+	c = i.client.post(s.ctx, s.id, "Fetch.enable", proto.FetchEnable{}, func(_ []byte, err error) {
+		i.mu.Lock()
+		defer i.mu.Unlock()
+		if err == nil && s.call == c && s.heldFrom == math.MaxInt64 {
+			s.heldFrom = i.client.eventsRead() + 1
+		}
+	})
+	s.call = c
 }
 
 // clear lets go of what is held, drops every hold, mock and block, and turns

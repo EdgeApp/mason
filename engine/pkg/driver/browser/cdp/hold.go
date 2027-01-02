@@ -192,7 +192,7 @@ func (b *holdBook) lose() { b.loseThem() }
 // soon, and says so.
 func (i *interceptor) hold(s *fetchSession, p *pausedRequest, params json.RawMessage) bool {
 	i.mu.Lock()
-	wanted := slices.ContainsFunc(i.holds, func(h *networkHold) bool { return h.matches(s, p) })
+	wanted := (p.nth >= s.heldFrom || i.closing) && slices.ContainsFunc(i.holds, func(h *networkHold) bool { return h.matches(s, p) })
 	i.mu.Unlock()
 	if !wanted {
 		return false

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -40,6 +41,10 @@ type postingClient interface {
 	post(ctx context.Context, session, method string, params any, then func([]byte, error)) *pendingCall
 	// load is what the posted calls weigh.
 	load() *callLoad
+	// eventsRead is how many events the browser has sent. Every answer before
+	// this one has ended its call, but the last event may still be on its way to
+	// who reads Event.
+	eventsRead() int64
 }
 
 // socketClient is the postingClient of a connection.
@@ -58,6 +63,8 @@ func (c *socketClient) post(ctx context.Context, session, method string, params 
 }
 
 func (c *socketClient) load() *callLoad { return &c.socket.calls }
+
+func (c *socketClient) eventsRead() int64 { return c.socket.events.Load() }
 
 // pendingCall is a posted call. result and err are read once done is closed.
 type pendingCall struct {
@@ -112,7 +119,9 @@ func (c *pendingCall) end(result []byte, err error, answered bool) {
 type cdpSocket struct {
 	conn  rodcdp.WebSocketable
 	calls callLoad
-	gone  chan struct{} // closed when the connection ended; err says why
+	// events counts those Read returned.
+	events atomic.Int64
+	gone   chan struct{} // closed when the connection ended; err says why
 
 	mu      sync.Mutex
 	more    *sync.Cond // the queue grew, or the connection ended
@@ -256,6 +265,9 @@ func (s *cdpSocket) Read() ([]byte, error) {
 		}
 		id := answerID(msg)
 		if id <= postedIDs {
+			if id == 0 {
+				s.events.Add(1)
+			}
 			return msg, nil
 		}
 		var res rodcdp.Response

@@ -70,9 +70,11 @@ func newRecordingClient(real postingClient) *recordingClient {
 	c := &recordingClient{postingClient: real, events: make(chan *rodcdp.Event), mice: &mousePlaces{}}
 	go func() {
 		defer close(c.events)
+		var nth int64 // as the connection counts them (eventsRead)
 		for e := range real.Event() {
+			nth++
 			i := c.fetch.Load()
-			if i != nil && i.take(e) {
+			if i != nil && i.take(e, nth) {
 				continue
 			}
 			r := c.rec.Load()

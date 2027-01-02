@@ -76,7 +76,8 @@ func (f *networkTransport) Call(ctx context.Context, session, method string, par
 func (f *networkTransport) post(ctx context.Context, session, method string, params any, then func([]byte, error)) *pendingCall {
 	return answerLater(ctx, method, params, then, func() ([]byte, error) { return f.Call(ctx, session, method, params) })
 }
-func (f *networkTransport) load() *callLoad { return &f.weight }
+func (f *networkTransport) load() *callLoad   { return &f.weight }
+func (f *networkTransport) eventsRead() int64 { return 0 }
 func (f *networkTransport) fail(method string, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

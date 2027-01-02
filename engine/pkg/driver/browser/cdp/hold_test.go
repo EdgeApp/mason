@@ -944,6 +944,56 @@ func TestHoldReplacedDuringItsRelease(t *testing.T) {
 	wantError(t, g.wait("h", 0, 10_000), "is over", whyClosed)
 }
 
+// What paused before interception went off is on its way to its server, so a hold
+// that comes next does not take it. It takes what pauses from Chrome's answer on.
+func TestHoldTakesNothingFromBefore(t *testing.T) {
+	shorten(t, &recordCallWait, 10*time.Millisecond)
+	g := newHeldRig(t)
+	g.hold("first", "a", flow.HoldOne)
+	g.chrome.hold("s1")
+	g.chrome.hold("f1")
+	g.frame("rec1", "F1", sourceIframe) // its Fetch.enable has no answer yet
+	g.i.clear(context.Background())
+	g.wantFetchCalls("enable disable", "s1", "f1")
+	g.chrome.refuses(func(c fakeCall) error {
+		if c.Method == "Fetch.disable" { // after the answer to the first Fetch.enable
+			g.pause(c.SessionID, "before "+c.SessionID, "a")
+		}
+		return nil
+	})
+	done := g.armLater(&networkHold{name: "h", tab: "T1", session: "s1", url: "*/a", all: true, timeout: time.Minute})
+	g.wantFetchCalls("enable disable enable", "s1")
+	g.chrome.release("s1")
+	g.wantAnswered("s1", "before s1", "continue")
+	eventually(t, "the answer", func() bool {
+		g.i.mu.Lock()
+		defer g.i.mu.Unlock()
+		return g.i.sessions["s1"].call.ended()
+	})
+	g.pause("s1", "1", "a") // while the step waits for the frame
+	g.wantHas("h", "1")
+	g.wantFetchCalls("enable disable enable", "f1")
+	g.chrome.release("f1")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	g.pause("f1", "2", "a")
+	g.wantHas("h", "1 2")
+	g.wantAnswers("f1", "before f1", "continue")
+
+	// An event that came before the answer can be looked at after it.
+	g.i.clear(context.Background())
+	g.chrome.refuses(nil)
+	g.hold("late", "a", flow.HoldAll)
+	read := g.client.eventsRead()
+	for n, id := range []string{"3", "4"} {
+		g.i.take(&rodcdp.Event{SessionID: "s1", Method: "Fetch.requestPaused",
+			Params: fmt.Appendf(nil, `{"requestId":%q,"networkId":%q,"request":{"url":"http://x/a","method":"GET","headers":{}}}`, id, "n"+id)}, read+int64(n))
+	}
+	g.wantHas("late", "4")
+	g.wantAnswers("s1", "3", "continue")
+}
+
 // When a release of all fails, its hold gets the requests that wait for another.
 func TestHoldTakesWhatWaitsAfterAFailedRelease(t *testing.T) {
 	shorten(t, &fullHoldWait, time.Hour)
