@@ -1776,7 +1776,9 @@ Its limits:
   `location.href`), Chrome answers nothing about the page, just as when a server
   is slow to answer a navigation. A step that reads or touches the page
   (`assertVisible`, `tapOn`, `evalBrowserScript`, `takeScreenshot`) then waits
-  until `holdTimeoutMs` lets the request go, and the release after it fails.
+  until `holdTimeoutMs` lets the request go or, with a longer hold, until the
+  step itself fails or [stalls](#browser-stalls). The release after it works only
+  in the second case.
   Before the release, use only steps that leave the page alone, such as
   `waitForHeldRequest` and `getNetworkLog`. To check what the page showed
   meanwhile, release with `action: fulfill` and `response: {status: 204}`: the
