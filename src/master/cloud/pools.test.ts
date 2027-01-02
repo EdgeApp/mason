@@ -92,6 +92,7 @@ import {
 import { fakeCloudPushes } from '../../test/fakeEngine.js'
 import { inventoryPlatform } from '../updates.js'
 import { BrowserPools, type BrowserPoolsEngine } from '../browserPools.js'
+import { walkOn } from '../scheduler.js'
 
 // API responses are read field by field in assertions.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -4679,6 +4680,234 @@ describe('Pools matched to an entry by selector', () => {
     assert.equal(u.pools.priceOf(u.setting.pools[0]!), 0.8)
   })
 
+  describe('a NoMac account’s most Macs at once', () => {
+    const mac = (name: string, maxNodes: number): UnitPool => ({
+      name,
+      type: name,
+      provider: 'nomac',
+      account: 'do',
+      maxNodes,
+    })
+    const waits = (pool: string, macs: string): string =>
+      `The ${pool} pool waits: NoMac runs at most ${macs} at once for its account`
+
+    it('U3 a third Mac starts when the account’s limit allows it, and not when it does not; its pools share the limit', () => {
+      const u = unitPools([mac('a', 10), mac('b', 10)])
+      u.mostMacs.set('do', 2)
+      u.machine('a')
+      u.machine('b')
+      for (const pool of ['a', 'b']) {
+        const answer = u.pools.demand(pool)
+        assert.equal(answer?.reason, waits(pool, '2 Macs'))
+        assert.equal(answer?.serving, true)
+      }
+      assert.deepEqual(u.created, [])
+      u.mostMacs.set('do', 3)
+      assert.equal(u.pools.demand('a')?.reason, 'Starting a a machine')
+      assert.deepEqual(u.created, ['a'])
+      // A limit that fell below what runs starts nothing.
+      u.mostMacs.set('do', 1)
+      assert.equal(u.pools.demand('b')?.reason, waits('b', '1 Mac'))
+      // A Mac being stopped still counts, a stopped one does not.
+      u.mostMacs.set('do', 2)
+      u.master.db
+        .prepare("UPDATE cloud_machines SET state='retiring' WHERE pool='a'")
+        .run()
+      assert.equal(u.pools.demand('b')?.reason, waits('b', '2 Macs'))
+      u.master.db
+        .prepare("UPDATE cloud_machines SET state='destroyed' WHERE pool='a'")
+        .run()
+      assert.equal(u.pools.demand('b')?.reason, 'Starting a b machine')
+    })
+
+    it('U3 a limit NoMac has not said holds nothing back, another account’s Macs do not count, and a stage goes on to a pool with room', () => {
+      const u = unitPools([
+        mac('a', 10),
+        { ...mac('other', 10), account: 'two' },
+        { name: 'vm', type: 'a', provider: 'tart', maxNodes: 1 },
+      ])
+      u.sizes.set('two', {})
+      for (let i = 0; i < 4; i++) u.machine('a')
+      for (let i = 0; i < 4; i++) u.machine('other')
+      // The cheaper VM pool is full, so the Mac’s is asked.
+      u.machine('vm')
+      assert.equal(u.pools.demand('a')?.reason, 'Starting a a machine')
+      u.mostMacs.set('do', 5)
+      assert.equal(u.pools.demand('a')?.reason, 'Starting a a machine')
+      u.mostMacs.set('do', 4)
+      u.setting.pools[2]!.maxNodes = 2
+      const answer = u.pools.demand('a')
+      assert.equal(answer?.pool, 'vm')
+      assert.deepEqual(u.created, ['a', 'a', 'vm'])
+    })
+
+    it('U3 a stage whose pool has no Mac of its own at the account’s limit goes on to its next entry; one whose pool has waits', () => {
+      const u = unitPools([
+        mac('a', 10),
+        mac('b', 10),
+        { name: 'vm', type: 'vm', provider: 'digitalocean', maxNodes: 1 },
+      ])
+      const walk = (types: string[]): unknown =>
+        walkOn(
+          { name: 'build', on: types } as unknown as Parameters<
+            typeof walkOn
+          >[0],
+          {
+            free: () => undefined,
+            demand: (selector, start) => u.pools.demand(selector, start),
+          },
+        )
+      u.mostMacs.set('do', 1)
+      u.machine('a')
+      assert.deepEqual(walk(['b']), { reason: waits('b', '1 Mac') })
+      assert.deepEqual(walk(['a', 'vm']), { reason: waits('a', '1 Mac') })
+      // Its Mac being wiped leaves it the place within minutes.
+      const { id } = u.pools.machines()[0]!
+      u.master.db
+        .prepare("UPDATE cloud_machines SET state='retiring' WHERE id=?")
+        .run(id)
+      const { retiring } = u.pools as unknown as { retiring: Set<number> }
+      retiring.add(id)
+      assert.deepEqual(walk(['a', 'vm']), { reason: waits('a', '1 Mac') })
+      assert.deepEqual(u.created, [])
+      assert.deepEqual(walk(['b', 'vm']), { reason: 'Starting a vm machine' })
+      assert.deepEqual(u.created, ['vm'])
+    })
+
+    it('U3 a pool moved to an account at its limit waits for the Mac it still has on the one before', () => {
+      const u = unitPools([mac('a', 10), { ...mac('b', 10), account: 'two' }])
+      u.sizes.set('two', {})
+      u.machine('a')
+      u.machine('b')
+      u.master.db
+        .prepare("UPDATE cloud_machines SET account='do' WHERE pool='a'")
+        .run()
+      u.mostMacs.set('two', 1)
+      u.setting.pools[0]!.account = 'two'
+      const answer = u.pools.demand('a')
+      assert.equal(answer?.reason, waits('a', '1 Mac'))
+      assert.equal(answer?.serving, true)
+      assert.deepEqual(u.created, [])
+    })
+
+    it('U3 one ask counts the Macs once, by the state index', () => {
+      const u = unitPools([
+        { ...mac('a', 10), type: 'mac' },
+        { ...mac('b', 10), type: 'mac' },
+        { ...mac('c', 10), type: 'mac' },
+      ])
+      u.mostMacs.set('do', 1)
+      u.machine('a')
+      const prepare = u.master.db.prepare.bind(u.master.db)
+      const asked: string[] = []
+      u.master.db.prepare = (sql: string): ReturnType<typeof prepare> => {
+        asked.push(sql)
+        return prepare(sql)
+      }
+      assert.equal(u.pools.demand('mac')?.reason, waits('a', '1 Mac'))
+      const counts = asked.filter((sql) =>
+        sql.startsWith('SELECT * FROM cloud_machines'),
+      )
+      assert.equal(counts.length, 1)
+      assert.match(
+        JSON.stringify(prepare(`EXPLAIN QUERY PLAN ${counts[0]!}`).all()),
+        /cloud_machines_state/,
+      )
+    })
+
+    it('U4 a browser demand starts no more Macs than the account has left, over its pools, and at most five at a time', () => {
+      const browsers = { generic: 1, gpu: 0, videoDecode: 0, hevc: 0 }
+      const demand = { generic: { waiting: 10, paidWaiting: 10 } }
+      const pools = (): UnitPools =>
+        unitPools([
+          { ...mac('a', 2), browsers },
+          { ...mac('b', 10), browsers },
+        ])
+      const u = pools()
+      u.mostMacs.set('do', 3)
+      assert.deepEqual(
+        u.pools.browserDemand(demand, () => true),
+        {
+          generic: {
+            pool: 'a',
+            reason: 'The a pool is at its 2-machine limit',
+          },
+        },
+      )
+      assert.deepEqual(u.created, ['a', 'a', 'b'])
+      // The account, not the pool, is what holds these back.
+      const full = pools()
+      full.mostMacs.set('do', 1)
+      full.machine('b')
+      assert.deepEqual(
+        full.pools.browserDemand(demand, () => true),
+        { generic: { pool: 'a', reason: waits('a', '1 Mac') } },
+      )
+      assert.deepEqual(full.created, [])
+      // NoMac refuses a sixth start while five wait; said no limit or a high one.
+      for (const most of [undefined, 10]) {
+        const many = unitPools([{ ...mac('b', 10), browsers }])
+        if (most != null) many.mostMacs.set('do', most)
+        assert.deepEqual(
+          many.pools.browserDemand(demand, () => true),
+          {
+            generic: {
+              pool: 'b',
+              reason: 'The b pool waits: 5 Macs of its account are starting',
+            },
+          },
+        )
+        assert.equal(many.created.length, 5)
+      }
+    })
+
+    it('U4 a stage’s pool starts no Mac while five of its account are starting, and goes on to one with room', () => {
+      const u = unitPools([
+        mac('a', 10),
+        mac('b', 10),
+        { name: 'vm', type: 'a', provider: 'digitalocean', maxNodes: 1 },
+      ])
+      u.mostMacs.set('do', 10)
+      for (let i = 0; i < 5; i++) u.starting('b')
+      u.machine('vm')
+      assert.deepEqual(u.pools.demand('a')?.skipped, [
+        {
+          pool: 'a',
+          reason: 'The a pool waits: 5 Macs of its account are starting',
+        },
+      ])
+      assert.deepEqual(u.created, [])
+      u.setting.pools[2]!.maxNodes = 2
+      assert.equal(u.pools.demand('a')?.pool, 'vm')
+      u.master.db
+        .prepare("UPDATE cloud_machines SET state='ready' WHERE id=1")
+        .run()
+      u.setting.pools[2]!.maxNodes = 1
+      assert.equal(u.pools.demand('a')?.reason, 'Starting a a machine')
+      assert.deepEqual(u.created, ['vm', 'a'])
+    })
+
+    it('U5 a start that NoMac refuses for the limit has the limit read again, and no other refusal does', () => {
+      const u = unitPools([mac('a', 10)])
+      const refused = (
+        u.pools as unknown as {
+          refused: (pool: unknown, error: unknown) => void
+        }
+      ).refused.bind(u.pools)
+      refused(
+        u.setting.pools[0],
+        new ProviderError('no', 'capacity', 'queue_full'),
+      )
+      assert.deepEqual(u.limitsReached, [])
+      refused(
+        u.setting.pools[0],
+        new ProviderError('no', 'capacity', 'session_limit_reached'),
+      )
+      assert.deepEqual(u.limitsReached, ['do'])
+      assert.match(u.pools.demand('a')!.reason, /refused a new a machine/)
+    })
+  })
+
   it('U1 a pool of 200 whose host is full waits out its refusal, and the stage takes the next pool', () => {
     const u = unitPools([
       { name: 'host', type: 'cloud', provider: 'proxmox', maxNodes: 200 },
@@ -5001,13 +5230,18 @@ describe('Browser pools: the setting', () => {
     pools: Array<Record<string, unknown>>,
     stored?: Saved[],
     live: LiveMachines = () => 0,
+    most?: number,
   ): Saved[] =>
     (
-      cloudArea(() => [account, nomacAccount], hosts, live).validate(
-        { pools },
-        stored == null ? undefined : { pools: stored },
-        { actor: admin, now: 0 },
-      ) as unknown as CloudSetting
+      cloudArea(
+        () => [account, nomacAccount],
+        hosts,
+        live,
+        (id) => (id === 'nomac' ? most : undefined),
+      ).validate({ pools }, stored == null ? undefined : { pools: stored }, {
+        actor: admin,
+        now: 0,
+      }) as unknown as CloudSetting
     ).pools
   const one = (
     pool: Record<string, unknown>,
@@ -5260,9 +5494,37 @@ describe('Browser pools: the setting', () => {
     })
   })
 
-  it('U1 a maximum is any whole number of at least 1, but two for macOS VMs and NoMac', () => {
+  it('U2 a NoMac pool’s maximum is what its account runs at once; one set higher before the limit fell may stay or go down', () => {
+    const nomac = (maxNodes: number, stored?: Saved, most?: number): number =>
+      save(
+        [{ name: 'p', account: 'nomac', maxNodes }],
+        stored == null ? undefined : [stored],
+        undefined,
+        most,
+      )[0]!.maxNodes
+    const over = (most: number): { message: string } => ({
+      message: `Pool p: pool.maxNodes is a whole number from 1 to ${most}`,
+    })
+    assert.throws(() => nomac(3, undefined, 2), over(2))
+    assert.equal(nomac(3, undefined, 10), 3)
+    assert.throws(() => nomac(11, undefined, 10), over(10))
+    // Not said yet, or not to be had: no pool is refused for it.
+    assert.equal(nomac(6), 6)
+    const six = one({ name: 'p', account: 'nomac', maxNodes: 6 })
+    assert.equal(nomac(6, six, 4), 6)
+    assert.equal(nomac(5, six, 4), 5)
+    assert.throws(() => nomac(7, six, 4), over(6))
+    // A pool set to two stays at two until its owner raises it.
+    const two = one({ name: 'p', account: 'nomac', maxNodes: 2 })
+    assert.equal(nomac(two.maxNodes, two, 10), 2)
+    assert.equal(nomac(3, two, 10), 3)
+    // Another account's number is not this one's to keep.
+    const droplets = one({ ...cloudPool, maxNodes: 50 })
+    assert.throws(() => nomac(5, droplets, 4), over(4))
+  })
+
+  it('U1 a maximum is any whole number of at least 1, but two for macOS VMs', () => {
     const macVm = { ...tartPool, image: 'macos-tahoe-base', diskGb: 50 }
-    const nomac = { name: 'p', account: 'nomac' }
     for (const pool of [
       cloudPool,
       pvePool,
@@ -5283,19 +5545,19 @@ describe('Browser pools: the setting', () => {
         message: `Pool p: pool.maxNodes is a whole number from 1 to ${Number.MAX_SAFE_INTEGER}`,
       })
     }
-    for (const pool of [macVm, nomac]) {
-      const saved = one({ ...pool, maxNodes: 2 })
-      assert.equal(saved.maxNodes, 2)
-      for (const stored of [undefined, saved])
-        assert.throws(() => one({ ...pool, maxNodes: 3 }, stored), {
-          message: 'Pool p: pool.maxNodes is a whole number from 1 to 2',
-        })
-    }
+    const saved = one({ ...macVm, maxNodes: 2 })
+    assert.equal(saved.maxNodes, 2)
+    for (const stored of [undefined, saved])
+      assert.throws(() => one({ ...macVm, maxNodes: 3 }, stored), {
+        message: 'Pool p: pool.maxNodes is a whole number from 1 to 2',
+      })
     assert.equal(poolCap('amazon', 'linux'), undefined)
     assert.equal(poolCap('proxmox', 'linux'), undefined)
     assert.equal(poolCap('tart', 'linux'), undefined)
     assert.equal(poolCap('tart', 'darwin'), 2)
-    assert.equal(poolCap('nomac', 'darwin'), 2)
+    assert.equal(poolCap('nomac', 'darwin'), undefined)
+    assert.equal(poolCap('nomac', 'darwin', { stored: 6 }), undefined)
+    assert.equal(poolCap('nomac', 'darwin', { most: 10, stored: 2 }), 10)
   })
 
   it('gives a browser pool no labels and the browsers type unless it was a browser pool already', () => {

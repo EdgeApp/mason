@@ -65,6 +65,8 @@ export interface CloudAccountView {
   region?: string
   /** An `aws` account's Device Farm project: a name or a project ARN, `mason` by default. */
   deviceFarmProject?: string
+  /** A `nomac` account's most Macs at once, as NoMac last said; absent until it has. */
+  mostMacs?: number
   /** The last check, if any; the list never checks again. */
   check?: CloudAccountCheck
 }
@@ -154,6 +156,7 @@ export const asCloudAccountView = asObject<CloudAccountView>({
   accessKeyId: asOptional(asString),
   region: asOptional(asString),
   deviceFarmProject: asOptional(asString),
+  mostMacs: asOptional(asNumber),
   check: asOptional(asCloudAccountCheck),
 })
 export const asCloudAccountViews = asArray(asCloudAccountView)

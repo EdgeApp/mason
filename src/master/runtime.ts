@@ -920,12 +920,20 @@ export class Master {
     this.cloudAccounts = new CloudAccounts({
       settings: this.settings,
       now: this.database.now,
+      // A test's fake NoMac serves the pools and the accounts alike.
+      ...(options.cloud?.nomac?.fetch == null
+        ? {}
+        : { fetch: options.cloud.nomac.fetch }),
+      log: (line): void => (this.options.log ?? console.log)(line),
       ...options.cloudAccounts,
       // Device Farm's fake in end-to-end runs, as the engine's.
       endpoints: {
         ...(process.env.MAESTRO_D_DEVICEFARM_ENDPOINT == null
           ? {}
           : { aws: process.env.MAESTRO_D_DEVICEFARM_ENDPOINT }),
+        ...(options.cloud?.nomac?.api == null
+          ? {}
+          : { nomac: options.cloud.nomac.api }),
         ...options.cloudAccounts?.endpoints,
       },
     })
@@ -953,6 +961,7 @@ export class Master {
         (fingerprint) => this.vmHosts.named(fingerprint),
         // Read at save time, once the pools are built.
         (pool, browsers) => this.pools.liveMachines(pool, browsers),
+        (account) => this.cloudAccounts.mostMacs(account),
       ),
       // Device Farm's push first, as before browser pools.
       changed: (): void => {
@@ -1386,6 +1395,13 @@ export class Master {
         this.cloudAccounts.get(account)?.key,
       accountProvider: (account): CloudProviderName | undefined =>
         this.cloudAccounts.get(account)?.provider,
+      macLimits: {
+        most: (account): number | undefined =>
+          this.cloudAccounts.mostMacs(account),
+        read: async (): Promise<void> =>
+          await this.cloudAccounts.readMostMacs(),
+        reached: (account): void => this.cloudAccounts.limitReached(account),
+      },
       // A machine held for a stage's Apple signing is in use, too, and so
       // is a browser pool machine with a lease, or one the mesh view
       // cannot vouch for.

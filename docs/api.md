@@ -1707,7 +1707,11 @@ An account answers as:
 
 `check.state` is `ok`, `refused`, `timeout`, `unavailable` or `error`, with a
 `message` when not `ok`; a NoMac check has `nomac` with `credit`,
-`spendableSeconds`, `concurrency` and `spendingBlocked`. `DELETE` answers
+`spendableSeconds`, `concurrency` and `spendingBlocked`. A NoMac account has
+`mostMacs`, the most Macs NoMac runs for it at once, as the master last read
+it: every 5 minutes, at each check, when the account is added or its key
+replaced, and after a start that NoMac refused for it. A read that fails or gives no whole number of at least 1 keeps the last;
+the field is absent until the first. `DELETE` answers
 `null`; 400 while a pool or a host uses the account.
 
 `adminKeyed` says whether an administrator entered the account's key. A
@@ -1783,7 +1787,7 @@ Pools live in the `cloud` settings area beside the monthly budget.
 | `image` on a VM host      | required: a Mac's image ID (`ubuntu`, `macos-tahoe-base`, …) or a Proxmox node's template VM ID |
 | `cpus`, `memoryGb`, `diskGb` | a VM host's only: vCPUs, GB of memory and GB of disk (a multiple of 10), within the host's limits below |
 | `labels`                  | labels its machines carry, slugs (left out: the pool's own when it exists, else `["builder", "setup"]` on a VM host, `["builder"]` on a cloud account, whose machines then run no setup; `[]` for a browser pool). `builder` and `setup` say what its machines run; `tester` that test machines are made in it (section 20), which a NoMac pool and a browser pool refuse |
-| `maxNodes`                | the most machines at once, its own and its test machines together: any whole number of at least 1 (default 1); NoMac 1–2; a macOS image on a Mac 1–2 |
+| `maxNodes`                | the most machines at once, its own and its test machines together: any whole number of at least 1 (default 1); NoMac 1 to the account's `mostMacs`, or to the pool's own stored number when that is higher, and without a maximum while `mostMacs` is absent; a macOS image on a Mac 1–2 |
 | `slots`                   | 1–64 (default 1)                                                      |
 | `ttlMinutes`              | idle minutes before a builder machine goes, 1–1440 (default 60)       |
 | `maxHoursPerNode`         | the hours a builder machine lives, 1–720 (default 24); NoMac 1–8 (default 8) |
@@ -1846,6 +1850,14 @@ A VM host's pool answers `provider` `tart` or `proxmox`, `region` `local`,
 its machines' `name` is the VM's name on the host, and their `address` is
 `vm:<name>`, the master's way to the VM through its host, which no client
 uses.
+
+**A NoMac account's limit.** NoMac runs at most `mostMacs` Macs at once for
+an account, whichever of its pools they are in. The master counts its live
+Macs, one that is being stopped included, and starts no more than that: a
+stage goes to a later pool with room (to a later entry's too, from a pool with
+no Mac of its own), or waits with `The <pool> pool waits:
+NoMac runs at most <n> Macs at once for its account`. A limit that falls ends
+no Mac. While 5 of an account's Macs are starting, its pools start no other.
 
 **A pool with public addresses.** A Proxmox pool saved with `publicIp:
 true` gives each of its machines one of its node's public addresses (VM
@@ -5485,7 +5497,7 @@ paid machine.
 
 | Status | Code               | When                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | ------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 503    | `BUSY`             | `waitSec` passed with no grant. The message is what it last waited on: `Waiting for a <pool> machine to start`, `The <pool> pool is at its <n>-machine limit`, the spent budget's sentence (section 12, Cloud budget), or another reason the pool cannot start a machine; `details` has `pool`, `set` and `waitedSec`. A lease whose last try's outcome stayed unknown answers `The lease's outcome at hub <hub> is unknown`, with `details.hub`.                   |
+| 503    | `BUSY`             | `waitSec` passed with no grant. The message is what it last waited on: `Waiting for a <pool> machine to start`, `The <pool> pool is at its <n>-machine limit`, `The <pool> pool waits: NoMac runs at most <n> Macs at once for its account`, the spent budget's sentence (section 12, Cloud budget), or another reason the pool cannot start a machine; `details` has `pool`, `set` and `waitedSec`. A lease whose last try's outcome stayed unknown answers `The lease's outcome at hub <hub> is unknown`, with `details.hub`.                   |
 | 503    | `BUSY`             | `Too many browser leases are waiting (<n>); try again later`: 20 of the caller's leases, or 200 in all, already wait. `details` has `set`.                                                                                                                                                                                                                                                                                                                          |
 | 503    | `BUSY`             | `The master is shutting down`, to every waiting lease. The same request id sent again starts a new wait on the restarted master.                                                                                                                                                                                                                                                                                                                                    |
 | 404    | `DEVICE_NOT_FOUND` | Every pool whose counts offer the set is ruled out by its probe record, with the first one's reason: `The do-browsers pool's machines offer Generic only (no GPU)`, `The tart-gpu pool's machines offer no browsers: its GPU browsers need GPU, which its machines lack`, or `The <pool> pool's machines found no browser`. `details` has `pool` and `set`. It is answered at once, and to a waiting lease when a first probe rules out the last pool it waited on. |

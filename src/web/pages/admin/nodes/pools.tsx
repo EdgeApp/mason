@@ -428,11 +428,14 @@ export function PoolSheet({
   const labelsId = `${formId}-labels`
   // A browser pool's are no build pool's (`poolStart`).
   const storedLabels = pool?.browsers == null ? pool?.labels : undefined
-  /** The most machines an account's pool may have: NoMac's two, else none. */
+  /** The most machines an account's pool may have: what NoMac runs for it, else none. */
   const maxCap =
     account == null
       ? undefined
-      : poolCap(account.provider, mac ? 'darwin' : 'linux')
+      : poolCap(account.provider, mac ? 'darwin' : 'linux', {
+          most: account.mostMacs,
+          stored: pool?.maxNodes,
+        })
   // What a setup step answered, until the host's next read says the same.
   const [fresh, setFresh] = useState<VmHostFacts | undefined>()
   const facts = host == null ? undefined : (fresh ?? host.facts)

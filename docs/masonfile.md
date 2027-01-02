@@ -157,7 +157,8 @@ selectors (up to 8), tried in order, entry by entry:
   off after errors, the budget spent) passes to the entry's next pool, then
   to the next entry. A pool full of machines passes to a later pool of the
   entry that can start one, and the stage waits on the full pool only when
-  none can.
+  none can. A NoMac pool held back by its account's limit alone, with no Mac
+  of its own, passes to the next entry too.
 - A pool (of this entry or a later one) already starting a machine for
   this stage serves it before an earlier pool starts another, so a stage
   never starts machines in two pools. A machine another stage is starting
@@ -267,8 +268,8 @@ until it has been idle for an hour:
   installs the master's release. The master does not push updates to pool
   machines.
 - `maxNodes` caps concurrent machines; stages wait rather than exceed it. It
-  is any whole number of at least 1, but two at most for a NoMac pool and for
-  macOS VMs on a Mac.
+  is any whole number of at least 1, but two at most for macOS VMs on a Mac,
+  and for a NoMac pool what NoMac runs at once for its account (below).
   `maxHoursPerNode` retires a machine after its current stage even if it never
   goes idle. On startup the master lists the provider's machines and snapshots
   tagged with its pools and deletes any it has no record of, so a crash cannot
@@ -291,16 +292,20 @@ until it has been idle for an hour:
 - A pool can also run on **NoMac** (Apple silicon Macs with Xcode, by the
   minute): the master starts a NoMac Mac, installs Mason on it for the user,
   runs the worker as a NoMac service, and reaches it through NoMac's SSH
-  gateway, so the Mac accepts no inbound connection. NoMac runs a Mac for up
-  to eight hours, and an account two at once: when one runs, Mason starts the
-  second beside it (NoMac's `parallel`), which NoMac allows an account that
-  has bought credit while it has a Mac to spare. The second Mac starts on its
-  own drive, `mason-parallel`, since the first usually has the account's
-  default (when `mason-parallel` is on a Mac too, NoMac gives it the default
-  drive or a new, empty one). A Mac the account runs outside Mason (a
-  person's, another master's) counts as the first, so Mason's Mac then starts
-  as the second. With no Mac to spare, the pool asks again five minutes later.
-  Its Macs are never snapshotted, and a retired one is stopped.
+  gateway, so the Mac accepts no inbound connection. Mason keeps a Mac for up
+  to eight hours. Its Macs are never snapshotted, and a retired one is stopped.
+- **How many Macs at once** is the NoMac account's own limit, which its owner
+  raises at NoMac. Mason asks NoMac for it every five minutes, so a raised
+  limit needs no restart; a pool keeps its `maxNodes` until someone raises
+  that too. All of an account's pools share the limit: with it reached, a
+  stage waits, or goes to a later pool with room. A limit that falls ends no
+  Mac that runs, and a pool set higher keeps its number. While NoMac does not
+  answer, or gives no number, the last one holds. A Mac the account runs
+  outside Mason (a person's, another master's) counts at NoMac but not in
+  Mason's own count: NoMac then refuses the start, and the pool asks again
+  five minutes later. The first Mac has the account's default drive and NoMac
+  gives each further one its own, or Mason asks for none when NoMac has no
+  drive left.
 - DigitalOcean (Linux) is the first provider. A provider's API key is a cloud
   account on the master: an administrator or manager adds it on the Cloud page
   (or with `mason cloud accounts add --key-stdin`), where Mason checks it and

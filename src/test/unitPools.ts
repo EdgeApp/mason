@@ -34,6 +34,10 @@ export interface UnitPools {
   clock: { now: number }
   /** What each paid account answers for its sizes: an error fails the read. */
   sizes: Map<string, Record<string, SizeFacts> | Error>
+  /** The most Macs each NoMac account runs at once; one not in it has not been said. */
+  mostMacs: Map<string, number>
+  /** The NoMac accounts whose start hit the limit, in order. */
+  limitsReached: string[]
   /** The paid accounts whose prices were read, in order. */
   priceReads: string[]
   /** Reads the prices that are due, as a pass does. */
@@ -67,6 +71,8 @@ export function unitPools(
   )
   const sizes: UnitPools['sizes'] = new Map()
   const priceReads: string[] = []
+  const mostMacs = new Map<string, number>()
+  const limitsReached: string[] = []
   const setting: CloudSetting = {
     monthlyBudget: extra.monthlyBudget ?? 100,
     pools: pools.map((pool) => ({
@@ -103,6 +109,11 @@ export function unitPools(
     setting: () => setting,
     accountKey: (account: string) =>
       account === 'do' || sizes.has(account) ? account : undefined,
+    macLimits: {
+      most: (account: string) => mostMacs.get(account),
+      read: async () => await Promise.resolve(),
+      reached: (account: string) => limitsReached.push(account),
+    },
     // An account's key is its own id here.
     provider: (account: string) =>
       ({
@@ -147,6 +158,8 @@ export function unitPools(
     setting,
     clock,
     sizes,
+    mostMacs,
+    limitsReached,
     priceReads,
     readPrices: async () => await inner.readPrices(),
     backOff: (pool, reason) =>

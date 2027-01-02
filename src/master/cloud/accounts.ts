@@ -320,6 +320,8 @@ export interface AccountView {
   accessKeyId?: string
   region?: string
   deviceFarmProject?: string
+  /** A `nomac` account's most Macs at once, as NoMac last said. */
+  mostMacs?: number
   check?: AccountCheck
 }
 
@@ -331,13 +333,27 @@ export interface CloudAccountsOptions {
   endpoints?: { digitalocean?: string; nomac?: string; aws?: string }
   /** How long a check may take. */
   timeoutMs?: number
+  log?: (line: string) => void
 }
 
 const CACHE_MS = 60_000
+/** How often NoMac is asked for the most Macs an account runs at once. */
+const MOST_MACS_MS = 5 * 60_000
 
 /** Adds, checks and removes cloud accounts through the `cloudAccounts` area. */
 export class CloudAccounts {
   private readonly checks = new Map<string, AccountCheck>()
+  /**
+   * What NoMac last said each account's most Macs at once is, by account:
+   * the key it was asked with, and when it is asked next.
+   */
+  private readonly macs = new Map<
+    string,
+    { key: string; next: number; most?: number }
+  >()
+  /** The accounts NoMac answered for with no number, each logged once. */
+  private readonly numberless = new Set<string>()
+  private readingMacs: Promise<void> | undefined
   constructor(private readonly options: CloudAccountsOptions) {}
 
   /** The stored accounts with their keys, for code on the master. */
@@ -348,6 +364,98 @@ export class CloudAccounts {
     return this.all().find((account) => account.id === id)
   }
 
+  /**
+   * The most Macs a NoMac account runs at once, as NoMac last said for its
+   * key; undefined for any other account, and until NoMac has said.
+   */
+  mostMacs(id: string): number | undefined {
+    const account = this.get(id)
+    return account == null ? undefined : this.knownMost(account)
+  }
+
+  /** `mostMacs` of an account already read. */
+  private knownMost({ id, provider, key }: CloudAccount): number | undefined {
+    const known = this.macs.get(id)
+    return provider === 'nomac' && known?.key === key ? known.most : undefined
+  }
+
+  /**
+   * Asks NoMac for each of its accounts' most Macs, five minutes after the
+   * last ask or at once after `limitReached`. No answer, or one with no
+   * number, keeps the last. Never rejects; calls share a read under way.
+   */
+  async readMostMacs(): Promise<void> {
+    this.readingMacs ??= this.askMostMacs()
+      .catch((error: unknown) =>
+        this.options.log?.(
+          `NoMac's limits were not read: ${(error as Error).message}`,
+        ),
+      )
+      .finally(() => {
+        this.readingMacs = undefined
+      })
+    await this.readingMacs
+  }
+
+  private async askMostMacs(): Promise<void> {
+    const now = this.options.now()
+    const accounts = this.all().filter(({ provider }) => provider === 'nomac')
+    for (const id of this.macs.keys())
+      if (!accounts.some((account) => account.id === id)) this.macs.delete(id)
+    await Promise.all(
+      accounts.map(async (account) => {
+        const known = this.macs.get(account.id)
+        if (known?.key === account.key && now < known.next) return
+        await this.askMost(account)
+      }),
+    )
+  }
+
+  /** Asks NoMac for one account's most Macs; the next ask is five minutes on. */
+  private async askMost(account: CloudAccount): Promise<void> {
+    const most = this.knownMost(account)
+    this.macs.set(account.id, {
+      key: account.key,
+      // Before the answer: a start refused while it is under way asks again.
+      next: this.options.now() + MOST_MACS_MS,
+      ...(most == null ? {} : { most }),
+    })
+    try {
+      await this.noMacCredits(account)
+    } catch {
+      // The last number stands; the account's own check says what is wrong.
+    }
+  }
+
+  /** NoMac refused a start for the account's limit: its number is read again next. */
+  limitReached(id: string): void {
+    const known = this.macs.get(id)
+    if (known != null) known.next = 0
+  }
+
+  /** Keeps what NoMac said: a whole number of at least 1, else the last one. */
+  private keepMost(account: CloudAccount, most: number | undefined): void {
+    // An answer for a key replaced since says nothing of the new one.
+    if (this.get(account.id)?.key !== account.key) return
+    if (most == null) {
+      if (!this.numberless.has(account.id))
+        this.options.log?.(
+          `NoMac did not say how many Macs the account ${account.id} may run at once`,
+        )
+      this.numberless.add(account.id)
+      return
+    }
+    this.numberless.delete(account.id)
+    const known = this.macs.get(account.id)
+    if (known?.key === account.key) known.most = most
+    else
+      this.macs.set(account.id, {
+        key: account.key,
+        next: this.options.now() + MOST_MACS_MS,
+        most,
+      })
+  }
+
   list(actor: Actor): AccountView[] {
     allow(actor, 'settings.read')
     return this.all().map((account) => this.view(account))
@@ -355,6 +463,7 @@ export class CloudAccounts {
 
   private view(account: CloudAccount): AccountView {
     const check = this.checks.get(account.id)
+    const mostMacs = this.knownMost(account)
     return {
       id: account.id,
       name: account.name,
@@ -362,6 +471,7 @@ export class CloudAccounts {
       key: { set: true },
       adminKeyed: account.adminKeyed === true,
       ...readable(account),
+      ...(mostMacs == null ? {} : { mostMacs }),
       ...(check == null ? {} : { check }),
     }
   }
@@ -403,7 +513,14 @@ export class CloudAccounts {
       ],
     })
     this.checks.delete(id as string)
-    return this.view(this.get(id as string)!)
+    return await this.changed(id as string)
+  }
+
+  /** An account as it was just saved, with its most Macs when NoMac says it now. */
+  private async changed(id: string): Promise<AccountView> {
+    const account = this.get(id)!
+    if (account.provider === 'nomac') await this.askMost(account)
+    return this.view(account)
   }
 
   /**
@@ -440,7 +557,7 @@ export class CloudAccounts {
       ),
     })
     this.checks.delete(id)
-    return this.view(this.get(id)!)
+    return await this.changed(id)
   }
 
   async remove(actor: Actor, id: string): Promise<void> {
@@ -502,6 +619,7 @@ export class CloudAccounts {
     account: CloudAccount,
     base: string,
     route: string,
+    signal = AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
   ): Promise<Record<string, unknown>> {
     const label = providerNames[account.provider]
     let response: Response
@@ -511,7 +629,7 @@ export class CloudAccounts {
           Authorization: `Bearer ${account.key}`,
           Accept: 'application/json',
         },
-        signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
+        signal,
       })
     } catch (error) {
       const name = (error as Error).name
@@ -682,17 +800,50 @@ export class CloudAccounts {
   ): Promise<NonNullable<AccountCheck['nomac']>> {
     const base = this.options.endpoints?.nomac ?? 'https://nomac.app/api/v1'
     await this.call(account, base, '/me')
-    const body = await this.call(account, base, '/mac/credits')
+    return await this.noMacCredits(account)
+  }
+
+  /**
+   * A NoMac account's credit and the most Macs it runs at once, 0 when NoMac
+   * gives no whole number of at least 1. The number is kept (`keepMost`).
+   */
+  private async noMacCredits(
+    account: CloudAccount,
+  ): Promise<NonNullable<AccountCheck['nomac']>> {
+    const base = this.options.endpoints?.nomac ?? 'https://nomac.app/api/v1'
+    // One deadline for both reads: saving an account waits for them.
+    const signal = AbortSignal.timeout(this.options.timeoutMs ?? 10_000)
+    const body = await this.call(account, base, '/mac/credits', signal)
     const credits = (body.credits ?? {}) as {
       spendable_microunits?: unknown
       spendable_seconds?: unknown
       concurrency_limit?: unknown
       spending_blocked?: unknown
     }
+    // `/account` has the number too, should the credit answer lack it.
+    let said = credits.concurrency_limit
+    let read = true
+    if (said == null)
+      try {
+        const { limits } = (await this.call(
+          account,
+          base,
+          '/account',
+          signal,
+        )) as { limits?: { macs?: unknown } }
+        said = limits?.macs
+      } catch {
+        read = false
+      }
+    const most =
+      Number.isSafeInteger(said) && (said as number) >= 1
+        ? (said as number)
+        : undefined
+    if (read) this.keepMost(account, most)
     return {
       credit: Number(credits.spendable_microunits ?? 0) / 1_000_000,
       spendableSeconds: Number(credits.spendable_seconds ?? 0),
-      concurrency: Number(credits.concurrency_limit ?? 0),
+      concurrency: most ?? 0,
       spendingBlocked: credits.spending_blocked === true,
     }
   }
