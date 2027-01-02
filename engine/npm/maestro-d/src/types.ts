@@ -1055,6 +1055,52 @@ export interface NetworkLogOptions {
   maxBodyBytes?: number
 }
 
+/** One process's memory, in `getMemory`'s `processes`. */
+export interface ProcessMemory {
+  pid: number
+  name: string
+  /** The app the process was read for, or belongs to. */
+  appId?: string
+  bytes: number
+  /**
+   * iOS and tvOS hardware only: the process runs at the priority of what is
+   * on screen. Of an app's WebContent processes it marks the one that holds
+   * the page in front.
+   */
+  foreground?: boolean
+  /** Android only: meminfo's App Summary, in bytes. */
+  breakdown?: {
+    javaHeap?: number
+    nativeHeap?: number
+    code?: number
+    stack?: number
+    graphics?: number
+    privateOther?: number
+    system?: number
+    swapPss?: number
+  }
+}
+
+/** What `getMemory` answers, in the step's `data`. */
+export interface MemoryResult {
+  platform: string
+  /** What `bytes` are: the footprint (iOS, tvOS, simulators) or PSS (Android). */
+  measure: 'footprint' | 'pss'
+  /** When the memory was measured (RFC 3339). */
+  at: string
+  readMs: number
+  /** False when no such process runs: `bytes` is 0 then. */
+  running: boolean
+  /** The sum over `processes`. */
+  bytes: number
+  /** Foreground first, then the largest. */
+  processes: ProcessMemory[]
+  /** Android: processes found and not measured. One reading measures at most 32, for at most 20 s. */
+  more?: number
+  /** Android: other packages share the app's uid, so only processes named after the package count. */
+  sharedUid?: boolean
+}
+
 /** What `startSampler` answers, in the step's `data`. */
 export interface SamplerStarted {
   kind: 'cpu' | 'memory' | 'frames'

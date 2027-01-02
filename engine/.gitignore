@@ -69,6 +69,8 @@ testdata/
 !/pkg/capture/coredevice/testdata/
 # Mason's engine: what an Android phone prints about its Wi-Fi interfaces, and a stub phone
 !/pkg/hubd/testdata/
+# A recorded dumpsys meminfo report.
+!/pkg/procmem/testdata/
 docs_local/
 research/
 examples/
