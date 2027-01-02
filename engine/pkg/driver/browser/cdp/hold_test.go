@@ -729,6 +729,192 @@ func TestHoldTellsOfWhatAFailedReleaseMissed(t *testing.T) {
 	}
 }
 
+// armLater runs holdNetwork's part for h beside the test, and waits until h is
+// known.
+func (g *heldRig) armLater(h *networkHold) chan error {
+	g.t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- g.i.arm(context.Background(), h) }()
+	eventually(g.t, "the new hold", func() bool {
+		g.i.mu.Lock()
+		defer g.i.mu.Unlock()
+		return slices.Contains(g.i.holds, h)
+	})
+	return done
+}
+
+// wantOnce wants each name remembered once, and none that is in force.
+func (g *heldRig) wantOnce() {
+	g.t.Helper()
+	g.i.mu.Lock()
+	defer g.i.mu.Unlock()
+	all := slices.Concat(g.i.holds, g.i.past)
+	for n, h := range all {
+		if slices.ContainsFunc(all[n+1:], func(other *networkHold) bool { return other.name == h.name }) {
+			g.t.Errorf("%s is there twice", h.name)
+		}
+	}
+}
+
+// A hold that is over before its holdNetwork is fails that step, which says why.
+// The older one of the name stays in force.
+func TestHoldOverBeforeItsStep(t *testing.T) {
+	for name, c := range map[string]struct {
+		act func(g *heldRig)
+		why string
+	}{
+		"its tab closed": {func(g *heldRig) { g.chrome.end("", "rec2"); g.chrome.end("", "s2") }, whyClosed},
+		"its tab crashed": {func(g *heldRig) {
+			g.event("", "Target.targetCrashed", `{"targetId":"T2"}`)
+			eventually(g.t, "the crash", func() bool { g.i.mu.Lock(); defer g.i.mu.Unlock(); return len(g.i.past) == 1 })
+			g.chrome.release("f2")
+		}, whyCrashed},
+		"its request timed out": {func(g *heldRig) {
+			g.pause("s2", "9", "a")
+			g.wantAnswered("s2", "9", "continue")
+			eventually(g.t, "its end", func() bool { g.i.mu.Lock(); defer g.i.mu.Unlock(); return len(g.i.past) == 1 })
+			g.chrome.release("f2")
+		}, whyTimedOut},
+		"the browser ended":  {func(g *heldRig) { g.chrome.hangUp() }, "EOF"},
+		"the session closes": {func(g *heldRig) { g.i.close(); g.chrome.release("f2") }, errHoldsClosed.Error()},
+	} {
+		for _, older := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, older %t", name, older), func(t *testing.T) {
+				g := newHeldRig(t)
+				g.newTab("2")
+				g.frame("rec2", "F2", sourceIframe)
+				if older {
+					g.hold("h", "a", flow.HoldOne)
+				}
+				g.chrome.hold("f2")
+				done := g.armLater(&networkHold{name: "h", tab: "T2", session: "s2", url: "*/a", timeout: 10 * time.Millisecond})
+				g.wantFetchCalls("enable", "s2", "f2")
+				c.act(g)
+				if err := <-done; err == nil || !strings.Contains(err.Error(), c.why) {
+					t.Fatalf("the step ended with %v, want %q", err, c.why)
+				}
+				switch c.why {
+				case "EOF", errHoldsClosed.Error():
+					return
+				}
+				g.wantOnce()
+				if !older {
+					wantError(t, g.wait("h", 0, 10_000), "is over", c.why)
+					return
+				}
+				g.pause("s1", "1", "a")
+				g.wantHas("h", "1")
+				g.wantReleased(g.release(releaseOf("h")), 1)
+				wantError(t, g.wait("h", 0, 10_000), "is over", whyReleased)
+			})
+		}
+	}
+}
+
+// The frames of a tab that closes end with it. A holdNetwork that waits for one
+// knows by then that the tab is gone, however late the log hears of it.
+func TestHoldOverBeforeTheLogKnows(t *testing.T) {
+	g := newHeldRig(t)
+	g.newTab("2")
+	g.frame("rec2", "F2", sourceIframe)
+	g.hold("h", "a", flow.HoldOne)
+	g.chrome.hold("f2")
+	done := g.armLater(&networkHold{name: "h", tab: "T2", session: "s2", url: "*/a", timeout: time.Minute})
+	g.wantFetchCalls("enable", "s2", "f2")
+	eventually(t, "the tab's answer", func() bool {
+		g.i.mu.Lock()
+		defer g.i.mu.Unlock()
+		return g.i.sessions["s2"].call.ended()
+	})
+	g.l.mu.Lock()
+	g.chrome.end("", "rec2")
+	err := <-done
+	g.l.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), whyClosed) {
+		t.Errorf("the step ended with %v", err)
+	}
+	g.pause("s1", "1", "a")
+	g.wantHas("h", "1")
+}
+
+// The older hold counts what the new one of its tab had when that fails, also
+// what went on before the step ended.
+func TestHoldNotReplacedCountsWhatWentOn(t *testing.T) {
+	g := newHeldRig(t)
+	g.hold("h", "a", flow.HoldOne)
+	g.chrome.hold("f1")
+	g.frame("rec1", "F1", sourceIframe)
+	done := g.armLater(&networkHold{name: "h", tab: "T1", session: "s1", url: "*/a", timeout: 10 * time.Millisecond})
+	g.pause("s1", "1", "a")
+	g.wantAnswered("s1", "1", "continue")
+	eventually(t, "the new hold's end", func() bool {
+		g.i.mu.Lock()
+		defer g.i.mu.Unlock()
+		return len(g.i.past) == 1
+	})
+	g.chrome.release("f1")
+	if err := <-done; err == nil || !strings.Contains(err.Error(), whyTimedOut) {
+		t.Errorf("the step ended with %v", err)
+	}
+	g.wantOnce()
+	wantError(t, g.wait("h", 0, 20), whyNone, "1 matching request went on while")
+}
+
+// A release may still run when a new hold takes the name of its hold, which the
+// page emptied. Its end does not touch the new one, nor is it remembered as its.
+func TestHoldReplacedDuringItsRelease(t *testing.T) {
+	g := newHeldRig(t)
+	g.newTab("2")
+	g.hold("h", "a", flow.HoldOne)
+	g.sent("1", "a")
+	g.pause("s1", "1", "a")
+	g.wantState("1", holdHeld)
+	g.chrome.hold("s1")
+	done := make(chan *core.CommandResult, 1)
+	go func() { done <- g.release(releaseOf("h")) }()
+	g.wantAnswered("s1", "1", "continue")
+	g.over("1", false)
+	g.wantHas("h", "")
+	g.arm(&networkHold{name: "h", tab: "T2", session: "s2", url: "*/a", timeout: time.Minute})
+	g.chrome.release("s1")
+	g.wantReleased(<-done, 1)
+	g.wantOnce()
+	g.pause("s2", "2", "a")
+	g.wantHas("h", "2")
+	g.chrome.end("", "rec2")
+	g.chrome.end("", "s2")
+	eventually(t, "the tab's end", func() bool { return g.has("h") == "" })
+	wantError(t, g.wait("h", 0, 10_000), "is over", whyClosed)
+}
+
+// A wait that began with the older hold of the name sees what the new one has as
+// soon as that has taken its place.
+func TestHoldWaitSeesTheNewHold(t *testing.T) {
+	g := newHeldRig(t)
+	g.newTab("2")
+	g.frame("rec2", "F2", sourceIframe)
+	g.hold("h", "a", flow.HoldOne)
+	g.chrome.hold("f2")
+	armed := g.armLater(&networkHold{name: "h", tab: "T2", session: "s2", url: "*/a", timeout: time.Minute})
+	g.pause("s2", "1", "a")
+	eventually(t, "the new hold to have it", func() bool {
+		g.i.mu.Lock()
+		defer g.i.mu.Unlock()
+		return len(g.i.holds[1].held) == 1
+	})
+	waited := make(chan *core.CommandResult, 1)
+	go func() { waited <- g.wait("h", 0, 20_000) }()
+	time.Sleep(50 * time.Millisecond) // it has looked at the older one
+	start := time.Now()
+	g.chrome.release("f2")
+	if err := <-armed; err != nil {
+		t.Fatal(err)
+	}
+	if r := <-waited; !r.Success || time.Since(start) > 10*time.Second {
+		t.Errorf("after %s the wait answered %v", time.Since(start), r.Error)
+	}
+}
+
 // A wait does not answer a request that the log knows is over, though the hold
 // has it still.
 func TestHoldWaitSeesThatItIsOver(t *testing.T) {

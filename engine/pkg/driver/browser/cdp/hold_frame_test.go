@@ -265,7 +265,9 @@ func TestHoldFrameAnswersLate(t *testing.T) {
 		done := arm(g, ctx)
 		g.i.close()
 		cancel()
-		<-done
+		if err := <-done; !errors.Is(err, errHoldsClosed) {
+			t.Errorf("the step ended with %v", err)
+		}
 		g.chrome.release("f1")
 		g.pause("s1", "1", "a")
 		g.wantAnswers("s1", "1", "fail")

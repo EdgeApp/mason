@@ -60,6 +60,7 @@ const (
 	whyClosed   = "the tab closed, and Mason no longer holds its requests"
 	whyCrashed  = "the tab crashed, and Mason no longer holds its requests"
 	whyNotArmed = "holdNetwork failed"
+	whyReplaced = "a later holdNetwork of that name replaced it"
 )
 
 var errHoldsClosed = errors.New("the browser session is closing")
@@ -81,6 +82,8 @@ type networkHold struct {
 	// replacing says that arm may put another in its place: it takes none.
 	replacing bool
 	missed    int // requests that went on while it took none
+	// older is the hold in force that arm is to replace with this one.
+	older *networkHold
 }
 
 func (h *networkHold) matches(s *fetchSession, p *pausedRequest) bool {
@@ -104,6 +107,11 @@ func (h *networkHold) note() (text string) {
 		text += fmt.Sprintf("; %s went on while a releaseNetwork or holdNetwork of that name ran, which failed", count(h.missed, "matching request"))
 	}
 	return text
+}
+
+// overError is the error of a step that needs h in force.
+func (h *networkHold) overError() error {
+	return fmt.Errorf("the hold %q is over: %s%s", h.name, h.ended, h.note())
 }
 
 // heldRequest is a request that a hold has, or that waits for a full one.
@@ -328,6 +336,9 @@ func (i *interceptor) give(h *networkHold, r *heldRequest) {
 	i.waiting = slices.DeleteFunc(i.waiting, func(other *heldRequest) bool { return other == r })
 	r.hold, r.mark.name = h, h.name
 	h.held = append(h.held, r)
+	if h.older != nil && h.older.wants(r) {
+		h.older.missed++ // it tells of it should it stay in force
+	}
 	r.timer = time.AfterFunc(max(0, h.timeout-time.Since(r.mark.since)), func() {
 		i.mu.Lock()
 		defer i.unlock()
@@ -513,6 +524,13 @@ func (i *interceptor) givenUp(r *heldRequest, canceled bool) {
 	i.wake()
 }
 
+// letAllGo sends on what h has. mu is held.
+func (i *interceptor) letAllGo(h *networkHold) {
+	for _, r := range h.held {
+		i.letGo(r, holdContinued, i.onward(r))
+	}
+}
+
 // ---- holds ----
 
 // find is the hold name, in force or over. mu is held.
@@ -535,13 +553,14 @@ func (i *interceptor) inForce(name string) (*networkHold, error) {
 	case h == nil:
 		return nil, fmt.Errorf("there is no hold named %q", name)
 	case h.ended != "":
-		return nil, fmt.Errorf("the hold %q is over: %s%s", name, h.ended, h.note())
+		return nil, h.overError()
 	}
 	return h, nil
 }
 
 // arm puts h in force, in place of one of its name that holds nothing. When it
-// fails, that one stays in force; with none, h is remembered as over.
+// fails, as it does when h is over by then, that one stays in force; with none, h
+// is remembered as over.
 func (i *interceptor) arm(ctx context.Context, h *networkHold) error {
 	i.log.tellOver(i.watch)
 	named := func(other *networkHold) bool { return other != h && other.name == h.name }
@@ -556,8 +575,8 @@ func (i *interceptor) arm(ctx context.Context, h *networkHold) error {
 		return fmt.Errorf("the hold %q has a request now: release it first, or use another name", h.name)
 	}
 	i.past = slices.DeleteFunc(i.past, named)
-	if old != nil {
-		old.replacing = true
+	if old != nil && old.ended == "" {
+		old.replacing, h.older = true, old
 	}
 	i.holds = append(i.holds, h)
 	frames := i.holdFrames(h.tab)
@@ -568,35 +587,36 @@ func (i *interceptor) arm(ctx context.Context, h *networkHold) error {
 	}
 	i.mu.Lock()
 	defer i.unlock()
+	h.older = nil
 	if i.closing { // what matches the hold is failed
-		return err
+		return errHoldsClosed
 	}
-	i.past = slices.DeleteFunc(i.past, named) // old, if its tab went meanwhile
+	i.past = slices.DeleteFunc(i.past, named) // old, if it ended meanwhile
 	inForce := old != nil && old.ended == ""
+	if h.ended != "" {
+		err = h.overError()
+	}
 	if err == nil {
 		if inForce {
 			i.dropHold(old)
+			old.ended = whyReplaced // a release of it may still run
+			i.wake()                // the waits that found old
 			i.turnOffIdle(old.tab)
 		}
 		return nil
 	}
-	if inForce {
-		old.replacing = false
-	}
-	for _, r := range h.held {
-		if inForce && old.wants(r) {
-			old.missed++
-		}
-		i.letGo(r, holdContinued, i.onward(r))
-	}
+	i.letAllGo(h)
 	switch {
-	case h.ended != "": // its tab is gone
 	case inForce:
-		h.ended = whyNotArmed
+		old.replacing = false
 		i.dropHold(h)
+		if h.ended == "" {
+			h.ended = whyNotArmed
+		}
+		i.past = slices.DeleteFunc(i.past, func(other *networkHold) bool { return other == h })
 		i.giveWaiting()
 		i.turnOffIdle(h.tab)
-	default:
+	case h.ended == "":
 		i.endHold(h, whyNotArmed)
 	}
 	return err
@@ -678,8 +698,7 @@ func (i *interceptor) sessionGone(s *fetchSession) {
 	}
 }
 
-// tabGone ends the holds of a tab that closed or crashed. What they have is sent
-// on, for what Chrome still has of it.
+// tabGone is the end of a tab that closed or crashed.
 func (i *interceptor) tabGone(tab string, why error) {
 	i.mu.Lock()
 	defer i.unlock()
@@ -687,6 +706,12 @@ func (i *interceptor) tabGone(tab string, why error) {
 	if errors.Is(why, errTabCrashed) {
 		ended = whyCrashed
 	}
+	i.endTab(tab, ended)
+}
+
+// endTab ends the holds of a tab that is gone. What they have is sent on, for
+// what Chrome still has of it. mu is held.
+func (i *interceptor) endTab(tab, ended string) {
 	for _, h := range slices.Clone(i.holds) {
 		if h.tab == tab && !i.closing {
 			i.endHold(h, ended)
@@ -714,7 +739,7 @@ func (i *interceptor) frameStarted(s *netSession, url string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	f := i.addSession(s.id, top.target)
-	f.parent, f.frame = s.parent.id, s.target
+	f.parent, f.top, f.frame = s.parent.id, top.id, s.target
 	if url != "" {
 		f.frame = RedactedURL(url)
 	}
@@ -739,11 +764,15 @@ func (i *interceptor) holdFrames(tab string) (calls []*pendingCall) {
 }
 
 // awaitFrames waits for the answers to holdFrames' calls. A frame that goes
-// meanwhile needs none, and one that refuses is named when a wait runs out.
+// meanwhile needs none, and one that refuses is named when a wait runs out. Any
+// other end of a call is the connection's.
 func awaitFrames(ctx context.Context, calls []*pendingCall) error {
 	for _, c := range calls {
 		select {
 		case <-c.done:
+			if refused := (*rodcdp.Error)(nil); c.err != nil && !errors.As(c.err, &refused) && !errors.Is(c.err, context.Canceled) {
+				return fmt.Errorf("failed to enable Fetch domain in a frame: %w", c.err)
+			}
 		case <-ctx.Done():
 			return fmt.Errorf("failed to enable Fetch domain in a frame: %w", ctx.Err())
 		}

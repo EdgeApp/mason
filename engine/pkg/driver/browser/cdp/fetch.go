@@ -159,9 +159,9 @@ func newHeldMark(p *pausedRequest, name string) *heldMark {
 type fetchSession struct {
 	id  string
 	tab string // the tab's target
-	// frame is what errors call the frame, "" on a tab's own session, and parent
-	// the session above it.
-	frame, parent string
+	// frame is what errors call the frame, "" on a tab's own session, parent the
+	// session above it, and top the recorder's on the tab.
+	frame, parent, top string
 	// ctx ends when Chrome says that the session has, and with the
 	// interceptor's: its calls get no answer then.
 	ctx    context.Context
@@ -274,10 +274,16 @@ func (i *interceptor) ended(session string) {
 	i.endSessions(session)
 }
 
-// endSessions is ended, with mu held.
+// endSessions is ended, with mu held. A tab's end is known here before the calls
+// on its frames end, for a holdNetwork that waits for those.
 func (i *interceptor) endSessions(session string) {
 	if s := i.sessions[session]; s != nil {
 		i.sessionGone(s)
+	}
+	for _, s := range i.sessions {
+		if s.frame != "" && s.top == session {
+			i.endTab(s.tab, whyClosed)
+		}
 	}
 	for _, s := range i.sessions {
 		if s.frame != "" && s.parent == session {
