@@ -792,7 +792,7 @@ process.stdout.write(error.code)`
     f.holds(f.first, true)
   })
 
-  it('takes no stop for damage, and keeps the list of tracked files over one', async () => {
+  it('takes no stop for damage', async () => {
     const f = await new Fixture().used()
     // git writes no hash into such an index, so git has to read it.
     git(f.dir, 'config', 'index.skipHash', 'true')
@@ -815,7 +815,12 @@ process.stdout.write(error.code)`
       assert.equal(f.heals, 0, f.text)
       assert.equal(statSync(f.gitDir).ino, ino)
     }
-    for (const ms of [0, 3, 6, 9, 12, 15, 18, 24]) {
+  })
+
+  // Each has git flush what three checkouts write, so each has the time limit
+  // to itself.
+  for (const ms of [0, 3, 6, 9, 12, 15, 18, 24])
+    it(`keeps the list of tracked files over a stop ${ms} ms into a repair`, async () => {
       const g = await new Fixture().used()
       empty(path.join(g.gitDir, 'index'))
       const stop = new AbortController()
@@ -827,9 +832,8 @@ process.stdout.write(error.code)`
       g.logged = (): void => undefined
       await g.checkout(g.second)
       g.holds(g.second, true)
-      assert(!existsSync(path.join(g.dir, 'deleted.txt')), `after ${ms} ms`)
-    }
-  })
+      assert(!existsSync(path.join(g.dir, 'deleted.txt')))
+    })
 
   it('goes on when what was damaged cannot be deleted', async function () {
     if (process.getuid?.() === 0) this.skip()
