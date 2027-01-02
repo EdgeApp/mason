@@ -36,7 +36,7 @@ func twoDevices(t *testing.T) *fakeDialer {
 
 func mustDial(t *testing.T, d dialer, udid string) net.Conn {
 	t.Helper()
-	c, err := dialNamed(context.Background(), d, udid, hub)
+	c, err := dialNamed(context.Background(), d, udid, hub, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestDialNamed_BesideAnOpenConnection(t *testing.T) {
 	defer a.Close()
 	// A device that is not there, asked for twice.
 	for range 2 {
-		if _, err := dialNamed(context.Background(), d, "GONE", hub); !errors.Is(err, errNoTunnel) || !strings.Contains(err.Error(), "no such device") || !strings.Contains(err.Error(), "is device") {
+		if _, err := dialNamed(context.Background(), d, "GONE", hub, true); !errors.Is(err, errNoTunnel) || !strings.Contains(err.Error(), "no such device") || !strings.Contains(err.Error(), "is device") {
 			t.Fatalf("gone: %v", err)
 		}
 	}
@@ -67,7 +67,7 @@ func TestDialNamed_BesideAnOpenConnection(t *testing.T) {
 	_ = b.Close()
 	d.on("["+tunnelB+"]:50001", nil)
 	for range 5 {
-		if _, err := dialNamed(context.Background(), d, otherUDID, hub); err == nil {
+		if _, err := dialNamed(context.Background(), d, otherUDID, hub, true); err == nil {
 			t.Fatal("dialed a refusing service")
 		}
 	}
@@ -84,7 +84,7 @@ func TestDialNamed_FirstDialsAtOnce(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				c, err := dialNamed(context.Background(), d, udid, hub)
+				c, err := dialNamed(context.Background(), d, udid, hub, true)
 				if err != nil {
 					t.Error(err)
 					return
@@ -129,7 +129,7 @@ func TestDialNamed_ServiceAppears(t *testing.T) {
 	delete(bare.Body["Services"].(map[string]any), hub)
 	serveDirectory(t, d, dirA, bare)
 	for range 2 {
-		if _, err := dialNamed(context.Background(), d, fakeUDID, hub); err == nil || !strings.Contains(err.Error(), "Developer Mode") {
+		if _, err := dialNamed(context.Background(), d, fakeUDID, hub, true); err == nil || !strings.Contains(err.Error(), "Developer Mode") {
 			t.Fatalf("%v", err)
 		}
 	}
@@ -150,6 +150,9 @@ func TestDialNamed_BringsUpTheTunnel(t *testing.T) {
 		return []netip.AddrPort{netip.MustParseAddrPort(dirA)}, nil
 	})
 	stub(t, &bringUpTunnel, func(context.Context, string) error { up++; return nil })
+	if _, err := dialNamed(context.Background(), d, fakeUDID, hub, false); !errors.Is(err, errNoTunnel) || up != 0 {
+		t.Fatalf("a dial that may not bring it up: %v", err)
+	}
 	mustDial(t, d, fakeUDID).Close()
 	mustDial(t, d, fakeUDID).Close()
 	if up != 1 {
@@ -164,7 +167,7 @@ func TestDirectoryOf_WaitEndsWithTheContext(t *testing.T) {
 	tn.reading <- struct{}{}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	if _, err := dialNamed(ctx, d, fakeUDID, hub); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := dialNamed(ctx, d, fakeUDID, hub, true); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("%v", err)
 	}
 	<-tn.reading
@@ -186,11 +189,11 @@ func TestDialNamed_ListingFails(t *testing.T) {
 	stub(t, &listEndpoints, func(context.Context) ([]netip.AddrPort, error) { return nil, errors.New("nettop: signal: killed") })
 	mustDial(t, d, fakeUDID).Close()
 	mustDial(t, d, otherUDID).Close()
-	if _, err := dialNamed(context.Background(), d, "GONE", hub); !errors.Is(err, errNoTunnel) || !strings.Contains(err.Error(), "nettop") {
+	if _, err := dialNamed(context.Background(), d, "GONE", hub, true); !errors.Is(err, errNoTunnel) || !strings.Contains(err.Error(), "nettop") {
 		t.Fatalf("%v", err)
 	}
 	stub(t, &listEndpoints, endpoints())
-	if _, err := dialNamed(context.Background(), d, fakeUDID, hub); !errors.Is(err, errNoTunnel) {
+	if _, err := dialNamed(context.Background(), d, fakeUDID, hub, true); !errors.Is(err, errNoTunnel) {
 		t.Fatalf("%v", err)
 	}
 	stub(t, &listEndpoints, endpoints(dirB, dirA))

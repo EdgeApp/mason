@@ -340,7 +340,8 @@ func (s *Server) Idempotent(h http.HandlerFunc) http.HandlerFunc {
 			e.replay(w)
 			return
 		}
-		e.rerun = strings.HasSuffix(r.URL.Path, "/commands/getNetworkLog") // maestro-d: it only reads
+		// maestro-d: these only read
+		e.rerun = strings.HasSuffix(r.URL.Path, "/commands/getNetworkLog") || strings.HasSuffix(r.URL.Path, "/commands/getMemorySamples")
 		caller := CallerFrom(r.Context())
 		logger.Info("request %s %s %s: executing (caller %s)", id, r.Method, r.URL.Path, DescribeCaller(caller))
 		tw := &teeWriter{w: w, status: http.StatusOK}

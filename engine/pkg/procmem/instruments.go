@@ -43,6 +43,9 @@ var (
 	// it just started, which takes about a second. Now and then the service
 	// accepts the start and sends nothing, on that connection only.
 	firstValuesWait = 5 * time.Second
+	// firstRetry and lastRetry bound the wait before a sustained source
+	// connects again, which doubles with every failure in turn.
+	firstRetry, lastRetry = time.Second, 30 * time.Second
 	// listEvery is the least time between two lists of the apps.
 	listEvery = 5 * time.Second
 )
@@ -66,7 +69,17 @@ type iosProc struct {
 // instruments reads an iOS or tvOS device's processes from one connection,
 // which it opens at the first reading and again after it was lost.
 type instruments struct {
-	dial func(context.Context) (net.Conn, error)
+	// dial connects to the service; the first time it may bring the tunnel up.
+	dial func(ctx context.Context, first bool) (net.Conn, error)
+	// hold keeps the tunnel up until the function it returns is called.
+	hold func() (release func())
+
+	sustained bool
+	release   func()        // of hold, once it was called
+	dialed    bool          // dial was called before
+	lost      error         // why the last reading failed, when sustained
+	retryAt   time.Time     // when to connect again after that
+	retryIn   time.Duration // the wait before it
 
 	// Of Read, which one caller at a time calls.
 	conn     *dtxConn
@@ -104,39 +117,62 @@ func ForApple(info *core.PlatformInfo, udid string) (Source, error) {
 // NewInstruments is the source of an iOS or tvOS device, version 17 or
 // later. Nothing is opened until Read.
 func NewInstruments(udid string) Source {
-	return newInstruments(func(ctx context.Context) (net.Conn, error) {
-		return coredevice.DialDeviceService(ctx, udid, instrumentsService)
-	})
+	return newInstruments(func(ctx context.Context, first bool) (net.Conn, error) {
+		return coredevice.DialDeviceService(ctx, udid, instrumentsService, first)
+	}, func() func() { return coredevice.HoldTunnel(udid) })
 }
 
-func newInstruments(dial func(context.Context) (net.Conn, error)) *instruments {
-	return &instruments{dial: dial, names: map[string]string{}}
+func newInstruments(dial func(context.Context, bool) (net.Conn, error), hold func() func()) *instruments {
+	return &instruments{dial: dial, hold: hold, names: map[string]string{}}
 }
 
 func (s *instruments) Measure() string { return MeasureFootprint }
 
+// Sustain makes the source hold the device's tunnel from its first reading
+// to Close, and wait between its tries to connect again after a loss.
+func (s *instruments) Sustain() { s.sustained = true }
+
 func (s *instruments) Close() error {
+	s.disconnect()
+	if s.release != nil {
+		s.release()
+		s.release = nil
+	}
+	return nil
+}
+
+func (s *instruments) disconnect() {
 	if s.conn != nil {
 		_ = s.conn.send(sysmonChannel, "stop") // the connection's end stops it too
 		_ = s.conn.conn.Close()
 		<-s.ended
 		s.conn = nil
 	}
-	return nil
 }
 
 func (s *instruments) Read(ctx context.Context, targets []Target) (Reading, error) {
 	start := now()
+	if s.sustained && s.release == nil {
+		s.release = s.hold()
+	}
+	if s.conn == nil && start.Before(s.retryAt) {
+		return Reading{}, fmt.Errorf("%w; connecting again in %d s", s.lost, int(s.retryAt.Sub(start).Seconds())+1)
+	}
 	fresh := s.conn == nil
 	r, err := s.read(ctx, targets)
 	if fresh && errors.Is(err, errNoValues) {
-		_ = s.Close()
+		s.disconnect()
 		r, err = s.read(ctx, targets)
 	}
 	if err != nil {
-		_ = s.Close() // the next reading starts afresh
+		s.disconnect() // the next reading starts afresh
+		if s.sustained {
+			s.retryIn = min(max(2*s.retryIn, firstRetry), lastRetry)
+			s.lost, s.retryAt = err, now().Add(s.retryIn)
+		}
 		return Reading{}, err
 	}
+	s.retryIn = 0
 	r.Took = now().Sub(start)
 	return r, nil
 }
@@ -173,7 +209,9 @@ func (s *instruments) read(ctx context.Context, targets []Target) (Reading, erro
 
 // start connects and asks for the stream.
 func (s *instruments) start(ctx context.Context) error {
-	c, err := s.dial(ctx)
+	first := !s.dialed
+	s.dialed = true
+	c, err := s.dial(ctx, first)
 	if err != nil {
 		return err
 	}

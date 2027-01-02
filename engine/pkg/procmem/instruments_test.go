@@ -109,7 +109,7 @@ type fakePhone struct {
 
 func newFakePhone(t *testing.T) (*fakePhone, *instruments) {
 	p := &fakePhone{t: t, started: make(chan struct{}, 10)}
-	s := newInstruments(func(context.Context) (net.Conn, error) {
+	s := newInstruments(func(context.Context, bool) (net.Conn, error) {
 		mine, theirs := net.Pipe()
 		p.mu.Lock()
 		p.conn = theirs
@@ -117,6 +117,9 @@ func newFakePhone(t *testing.T) (*fakePhone, *instruments) {
 		p.mu.Unlock()
 		go p.serve(theirs)
 		return mine, nil
+	}, func() func() {
+		p.note("hold")
+		return func() { p.note("release") }
 	})
 	t.Cleanup(func() { _ = s.Close() })
 	return p, s
@@ -373,7 +376,7 @@ func TestInstruments_Refusals(t *testing.T) {
 		cancel()
 	}
 	_, s := newFakePhone(t)
-	s.dial = func(context.Context) (net.Conn, error) { return nil, errors.New("no tunnel") }
+	s.dial = func(context.Context, bool) (net.Conn, error) { return nil, errors.New("no tunnel") }
 	if _, err := s.Read(context.Background(), nil); err == nil || err.Error() != "no tunnel" {
 		t.Errorf("dial: %v", err)
 	}

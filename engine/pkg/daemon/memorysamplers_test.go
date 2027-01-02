@@ -1,0 +1,113 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/procmem"
+)
+
+var memoryTargets = map[string]any{"targets": []any{map[string]any{"appId": "com.example"}}}
+
+// memoryCommand runs a command that must work and decodes its data.
+func memoryCommand(t *testing.T, env *testEnv, name string, value, data any) {
+	t.Helper()
+	res, err := env.c.Command(context.Background(), "mock-1", name, value, true)
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	raw, _ := json.Marshal(res.Data)
+	if data != nil {
+		if err := json.Unmarshal(raw, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func holds(s *Server) int {
+	s.idle.mu.Lock()
+	defer s.idle.mu.Unlock()
+	return s.idle.holds
+}
+
+// The sampler goes on through a detach and an attach, holds the daemon's
+// idle exit while it runs, and ends with the device's stop.
+func TestMemorySampler_SurvivesAReattach(t *testing.T) {
+	env := newTestEnv(t, 0)
+	env.attach("mock-1")
+	memoryCommand(t, env, "startMemorySampler", memoryTargets, nil)
+	if n := holds(env.s); n != 1 {
+		t.Errorf("%d idle holds", n)
+	}
+	before := env.s.memorySlots["mock-1"].Sampler()
+	if err := env.c.Detach(context.Background(), "mock-1"); err != nil {
+		t.Fatal(err)
+	}
+	if env.s.getAttached("mock-1") != nil || !before.Summary().Running {
+		t.Fatal("the detach ended the sampler")
+	}
+	env.attach("mock-1")
+	var page procmem.SamplePage
+	waitFor(t, func() bool {
+		memoryCommand(t, env, "getMemorySamples", nil, &page)
+		return len(page.Samples) >= 2
+	})
+	if !page.Running || env.s.memorySlots["mock-1"].Sampler() != before {
+		t.Errorf("another sampler: %+v", page)
+	}
+	env.s.DetachForStop("mock-1")
+	if before.Summary().Running || len(env.s.memorySlots) != 0 || holds(env.s) != 0 {
+		t.Errorf("after the device's stop: running %v, %d holds", before.Summary().Running, holds(env.s))
+	}
+	env.attach("mock-1")
+	memoryCommand(t, env, "startMemorySampler", memoryTargets, nil)
+	last := env.s.memorySlots["mock-1"].Sampler()
+	env.s.endMemorySamplers()
+	if last.Summary().Running || len(env.s.memorySlots) != 0 {
+		t.Error("the daemon's stop left a sampler")
+	}
+}
+
+// Under a lease the sampler ends with it, attached or not, and another
+// lease never sees it.
+func TestMemorySampler_EndsWithItsLease(t *testing.T) {
+	env := newTestEnv(t, 0)
+	open := func() (procmem.Source, error) { return leasedSource{}, nil }
+	targets := []procmem.LabeledTarget{{Target: procmem.Target{AppID: "a"}, Label: "a"}}
+	first, second := make(chan struct{}), make(chan struct{})
+	a := memoryView{env.s, "mock-1", first}
+	if a.Sampler() != nil {
+		t.Error("a sampler before the first")
+	}
+	one, err := a.Start(open, targets, time.Hour)
+	if err != nil || a.Sampler() != one {
+		t.Fatal(err)
+	}
+	b := memoryView{env.s, "mock-1", second}
+	if b.Sampler() != nil {
+		t.Error("another lease sees the sampler")
+	}
+	// The next lease starts before the first one's end was noticed.
+	two, err := b.Start(open, targets, time.Hour)
+	if err != nil || one.Summary().Running || a.Sampler() != nil {
+		t.Fatalf("%v, running %v", err, one.Summary().Running)
+	}
+	close(first)
+	time.Sleep(20 * time.Millisecond)
+	if !two.Summary().Running || b.Sampler() != two {
+		t.Error("the first lease's end reached the second's sampler")
+	}
+	close(second)
+	waitFor(t, func() bool { return b.Sampler() == nil && !two.Summary().Running })
+	waitFor(t, func() bool { return holds(env.s) == 0 })
+}
+
+type leasedSource struct{}
+
+func (leasedSource) Measure() string { return procmem.MeasurePSS }
+func (leasedSource) Close() error    { return nil }
+func (leasedSource) Read(context.Context, []procmem.Target) (procmem.Reading, error) {
+	return procmem.Reading{At: time.Now(), Usages: []procmem.Usage{{}}}, nil
+}

@@ -7,9 +7,9 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 )
 
-// A bare getMemory reads the session's app: it needs no value.
+// These need no value: the session's app, the oldest readings, and nothing.
 func TestBareMemoryCommands(t *testing.T) {
-	for _, name := range []string{"getMemory"} {
+	for _, name := range []string{"getMemory", "getMemorySamples", "stopMemorySampler"} {
 		if v, err := buildStepValue(daemon.CommandSpecs[name], &common.ParsedArgs{}); v != nil || err != nil {
 			t.Errorf("%s: %v %v", name, v, err)
 		}

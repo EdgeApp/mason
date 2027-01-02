@@ -192,6 +192,10 @@ type Server struct {
 	// idemGrace: how long a dropped TCP request waits for its retry.
 	idemGrace time.Duration
 
+	// memorySlots holds the devices' memory samplers (memorysamplers.go).
+	memoryMu    sync.Mutex
+	memorySlots map[string]*memorySlot
+
 	mu       sync.Mutex
 	attached map[string]*attached
 	// reportUsers counts attached sessions per report directory, so detach
@@ -611,6 +615,7 @@ func (s *Server) shutdown(reason string, mode shutdownMode) error {
 		}
 		s.events.Publish(Event{Type: "daemon.shutdown", Message: reason})
 		s.detachAll()
+		s.endMemorySamplers()
 		s.releaseAllRemote("daemon-exit")
 		s.registry.ShutdownOwned()
 		_ = os.Remove(s.info.SocketPath)
@@ -1019,6 +1024,7 @@ func (s *Server) handleStopDevice(w http.ResponseWriter, r *http.Request) {
 // DetachForStop closes the driver on a device about to be stopped or
 // deleted, if this daemon holds one.
 func (s *Server) DetachForStop(id string) {
+	s.endMemorySampler(id, nil)
 	if a := s.takeAttached(id); a != nil {
 		s.closeAttachment(a)
 	}

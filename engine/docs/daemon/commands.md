@@ -50,6 +50,7 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`getCookies`](#getcookies) | `output` | Retrieves browser cookies and stores them as JSON. |
 | [`getDeviceEmulation`](#getdeviceemulation) | _none_ | Answers the emulation this session has in force: mediaFeatures always ({} when none is set), and timezone, locale, media, touch and safeAreaInsets while set. {mediaFeatures: {}} means the device is as the session found it. |
 | [`getMemory`](#getmemory) | `appId` | Reads the memory of an app's or a named process's processes once, without restarting or stopping them, and answers {platform, measure, at, readMs, running, bytes, processes: [{pid, name, appId, bytes, foreground, breakdown}]}: the footprint on iOS and tvOS and their simulators, PSS with its breakdown on Android. appId alone is every process of the app, process alone every process with that name, both the app's processes with that name; with neither, the session's app. A target that is not running answers running false. |
+| [`getMemorySamples`](#getmemorysamples) | — | Answers the memory sampler's readings after since, oldest first, as {samples: [{seq, at, readMs, targets: {label: {bytes, processes}}} or {seq, at, error}], next, more, running, dropped}, while it goes on and after it stopped. next is the since that reads on from here. |
 | [`getNetworkLog`](#getnetworklog) | `output` | Answers the browser session's network log as data {entries, nextSeq, dropped, more?}: every request, response, failure and WebSocket event of its tabs, frames and workers, oldest first. nextSeq is the since that reads on from here; dropped counts entries the log no longer holds. One read answers at most 8 MB, then more is true. entries: false answers a mark: nextSeq one past the newest entry, and no entries. The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED. |
 | [`grantPermissions`](#grantpermissions) | — | Grants browser permissions to the current page's origin (or origin:), all origins on a page without one such as about:blank. Takes Maestro and Permissions API names: clipboard-read (CDP clipboardReadWrite), clipboard-write (clipboardSanitizedWrite), camera (videoCapture), microphone (audioCapture), location (geolocation), notifications, persistent-storage (durableStorage), screen-wake-lock, accelerometer and the other sensors (sensors), and any CDP Browser.PermissionType by its own name; case, '-' and '_' do not matter. A clipboard grant also emulates focus on the page, which the Clipboard API needs. An unknown name fails, listing the known ones. |
 | [`hideKeyboard`](#hidekeyboard) | _none_ | Hides the keyboard. |
@@ -112,9 +113,11 @@ accepted by every command and passed as CLI flags / JS `opts`.
 | [`setTextSize`](#settextsize) | `size` | Sets iOS Dynamic Type until resetTextSize or the end of the session: on a simulator for the whole simulator (simctl ui content_size), on a physical iPhone for the app under test, which is relaunched with -UIPreferredContentSizeCategoryName. It answers {size, previous, scope, appId?}, scope simulator or app. Android, the browser, the computer device and tvOS answer UNSUPPORTED. |
 | [`setTrafficShape`](#settrafficshape) | — | Sets the device's whole network shape through the call its host's config.json configures for it. |
 | [`setViewport`](#setviewport) | — | Resizes the browser's pages: the current tab at once, every tab openTab makes after it, and the tabs the session already sized when they are next used, across navigations, until the next setViewport or setOrientation or the end of the session. A tab or window the page opens itself (a target=_blank link) keeps its own size until setViewport or setOrientation runs on it. Each call states the whole viewport: deviceScaleFactor and mobile go back to their defaults when left out. Points, screenshots, and recordings and streams started after it have the new size. Browser only: any other device answers UNSUPPORTED. |
+| [`startMemorySampler`](#startmemorysampler) | — | Reads the memory of 1 to 16 targets at an interval, as getMemory does, until stopMemorySampler, and answers {platform, measure, intervalMs, startedAt, targets}. The sampler belongs to the device and its lease, not to the driver session: it goes on through a detach and an attach, and ends with the lease. One runs per device; a start replaces a stopped one and its readings. In a flow of `test` it ends with the flow. |
 | [`startRecording`](#startrecording) | `path` | Starts recording the screen into the session's recordings/<name>.mp4 on the device's host, path naming the file (its directory is dropped). Android and physical iPhones record their screen capture; the browser records its screencast, encoded with FFmpeg. Its data is the file's path relative to the report. |
 | [`startSampler`](#startsampler) | `kind` | Starts sampling the app's cpu (percent), memory (bytes) or frames (fps) in the background until stopSampler, answering {kind, appId, intervalMs}: all three on Android, cpu and memory on an iOS simulator; anything else answers UNSUPPORTED. |
 | [`stopApp`](#stopapp) | `appId` | Stops an app. |
+| [`stopMemorySampler`](#stopmemorysampler) | — | Ends the memory sampler and answers its summary: {measure, startedAt, intervalMs, running, endedBy, readings, failed, dropped, longestGapMs, targets: {label: {count, absent, restarts, min, max, mean, first, last}}}. The readings stay readable with getMemorySamples until the next start or the lease's end, and stopping again answers the same. |
 | [`stopRecording`](#stoprecording) | `path` | Stops the running recording and saves it; path is ignored. Its data is the file's path relative to the report; on the browser it is {path, durationMs, frames}. |
 | [`stopSampler`](#stopsampler) | `kind` | Stops a sampler startSampler started and answers {kind, unit, appId, intervalMs, durationMs, count, min, max, mean, samples: [{atMs, value}]}, the same fields on every platform. |
 | [`swipe`](#swipe) | `direction` |  |
@@ -1062,6 +1065,26 @@ await m.getMemory({ appId: '<appId>', … })
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 | `appId` | `string` | Bundle id or package (default, when process is not given either: the session's app) |
 | `process` | `string` | Exact process name, e.g. com.apple.WebKit.WebContent |
+
+## `getMemorySamples`
+
+Answers the memory sampler's readings after since, oldest first, as {samples: [{seq, at, readMs, targets: {label: {bytes, processes}}} or {seq, at, error}], next, more, running, dropped}, while it goes on and after it stopped. next is the since that reads on from here.
+
+```sh
+maestro-d getMemorySamples --key value […]
+```
+```js
+await m.getMemorySamples({ … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `since` | `number` | Answer the readings after this sequence number (default 0: from the oldest kept) |
+| `limit` | `number` | At most this many readings (default 500, at most 5000) |
 
 ## `getNetworkLog`
 
@@ -2546,6 +2569,26 @@ await m.setViewport({ … })
 | `deviceScaleFactor` | `number` | Device pixels per CSS pixel, above 0 and at most 5 (default: the browser's own) |
 | `mobile` | `boolean` | Lay pages out as a phone's browser does: the viewport meta tag and overlay scrollbars (default false); touch is setDeviceEmulation's |
 
+## `startMemorySampler`
+
+Reads the memory of 1 to 16 targets at an interval, as getMemory does, until stopMemorySampler, and answers {platform, measure, intervalMs, startedAt, targets}. The sampler belongs to the device and its lease, not to the driver session: it goes on through a detach and an attach, and ends with the lease. One runs per device; a start replaces a stopped one and its readings. In a flow of `test` it ends with the flow.
+
+```sh
+maestro-d startMemorySampler --key value […]
+```
+```js
+await m.startMemorySampler({ … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
+| `targets` | `unknown` | What to read: 1 to 16 of {appId, process, label} |
+| `intervalMs` | `number` | Milliseconds from one reading to the next (default 1000, 1000 to 60000) |
+
 ## `startRecording`
 
 Starts recording the screen into the session's recordings/<name>.mp4 on the device's host, path naming the file (its directory is dropped). Android and physical iPhones record their screen capture; the browser records its screencast, encoded with FFmpeg. Its data is the file's path relative to the report.
@@ -2610,6 +2653,24 @@ await m.stopApp({ appId: '<appId>', … })
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 | `appId` | `string` |  |
+
+## `stopMemorySampler`
+
+Ends the memory sampler and answers its summary: {measure, startedAt, intervalMs, running, endedBy, readings, failed, dropped, longestGapMs, targets: {label: {count, absent, restarts, min, max, mean, first, last}}}. The readings stay readable with getMemorySamples until the next start or the lease's end, and stopping again answers the same.
+
+```sh
+maestro-d stopMemorySampler --key value […]
+```
+```js
+await m.stopMemorySampler({ … })
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `optional` | `boolean` |  |
+| `label` | `string` |  |
+| `timeout` | `number` |  |
+| `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
 
 ## `stopRecording`
 

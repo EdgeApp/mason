@@ -838,6 +838,11 @@ func (se *ScriptEngine) ExpandStep(step flow.Step) {
 	case *flow.StartSamplerStep: // maestro-d
 		s.Kind = se.ExpandVariables(s.Kind)
 		s.AppID = se.ExpandVariables(s.AppID)
+	case *flow.StartMemorySamplerStep: // maestro-d
+		for i := range s.Targets {
+			t := &s.Targets[i]
+			t.AppID, t.Process, t.Label = se.ExpandVariables(t.AppID), se.ExpandVariables(t.Process), se.ExpandVariables(t.Label)
+		}
 	case *flow.GetMemoryStep: // maestro-d
 		s.AppID = se.ExpandVariables(s.AppID)
 		s.Process = se.ExpandVariables(s.Process)

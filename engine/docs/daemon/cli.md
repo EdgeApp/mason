@@ -36,6 +36,9 @@ maestro-d switchFrame 'https://pay.example/card*'    # the browser: later steps 
 maestro-d keyboardVisible --json | jq .data.visible
 maestro-d getMemory com.example.app --json | jq .data.bytes
 maestro-d getMemory --process com.apple.WebKit.WebContent --appId com.apple.mobilesafari --json   # the page in front comes first
+echo '{targets: [{appId: com.apple.mobilesafari}, {process: com.apple.WebKit.WebContent, label: page}]}' | maestro-d startMemorySampler --yaml -
+maestro-d getMemorySamples --since 0 --json   # goes on through a detach and an attach
+maestro-d stopMemorySampler --json            # the summary
 maestro-d startSampler memory --appId com.example.app --intervalMs 500
 maestro-d stopSampler memory --json | jq .data.mean
 maestro-d assertWithAI "A sign-in form with an email field is on screen" --json | jq .data.verdict

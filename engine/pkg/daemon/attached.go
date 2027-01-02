@@ -219,6 +219,7 @@ func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) 
 		ImportEnv:      s.importsEnv(),
 		PassEnv:        s.cfg.PassEnv,
 		TrafficShaper:  shaper,
+		MemorySamplers: memoryView{s, id, leaseEnded(ctx)},
 		AI:             s.aiChecker(attachAI),
 		// A remote caller without shell permission: the session's
 		// JavaScript http reaches none of the host's own addresses.
