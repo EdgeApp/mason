@@ -602,7 +602,14 @@ func TestNetworkWaitsThatRunOutKeepEvidence(t *testing.T) {
 	g, d := waitRig(t, NetworkLogConfig{}, nil)
 	g.fetch("running")
 	request := &flow.WaitForRequestStep{BaseStep: flow.BaseStep{TimeoutMs: 20}, URL: "*/none", Since: "1"}
+	d.fetch = startInterceptor(newRecordingClient(&recordTransport{events: make(chan *rodcdp.Event)}), g.l)
+	if err := d.fetch.arm(context.Background(), &networkHold{name: "h", tab: "T1", session: "s1", url: "*"}); err != nil {
+		t.Fatal(err)
+	}
 	steps := map[string]func() *core.CommandResult{
+		"waitForHeldRequest": func() *core.CommandResult {
+			return d.WaitForHeldRequest(&flow.WaitForHeldRequestStep{BaseStep: flow.BaseStep{TimeoutMs: 20}, Name: "h"}, core.MaxNetworkData)
+		},
 		"waitForRequest":            func() *core.CommandResult { return d.waitForRequest(request) },
 		"waitForResponse":           func() *core.CommandResult { return d.waitForResponse(response("*/none", 20), core.MaxNetworkData) },
 		"waitForNetworkIdle":        func() *core.CommandResult { return d.waitForNetworkIdle(idleStep(10, 20)) },
@@ -613,6 +620,7 @@ func TestNetworkWaitsThatRunOutKeepEvidence(t *testing.T) {
 			t.Errorf("%s: %v keeps no evidence", name, r.Error)
 		}
 	}
+	d.fetch.close()
 	g.l.close()
 	for name, run := range steps {
 		if r := run(); r.Success || d.keepRunOut(r) {
@@ -639,6 +647,9 @@ func TestNetworkStepsWithoutARecorder(t *testing.T) {
 		"waitForNetworkIdle":   d.WaitForNetworkIdle(idleStep(0, 5000)),
 		"waitForRequest": d.waitForRequest(&flow.WaitForRequestStep{
 			BaseStep: flow.BaseStep{StepType: flow.StepWaitForRequest, TimeoutMs: 5000}, URL: "a", Since: "1"}),
+		"holdNetwork":        d.HoldNetwork(&flow.HoldNetworkStep{BaseStep: flow.BaseStep{StepType: flow.StepHoldNetwork}, Name: "h", URL: "a"}),
+		"waitForHeldRequest": d.WaitForHeldRequest(&flow.WaitForHeldRequestStep{BaseStep: flow.BaseStep{StepType: flow.StepWaitForHeldRequest}, Name: "h"}, core.MaxNetworkData),
+		"releaseNetwork":     d.ReleaseNetwork(&flow.ReleaseNetworkStep{BaseStep: flow.BaseStep{StepType: flow.StepReleaseNetwork}, Name: "h"}),
 	} {
 		if r.Success || !strings.Contains(r.Error.Error(), "could not be started: Target.setAutoAttach: refused") {
 			t.Errorf("%s: %+v", name, r)

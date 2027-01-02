@@ -43,6 +43,22 @@ func (netDriver) WaitForNetworkIdle(*flow.WaitForNetworkIdleStep) *core.CommandR
 
 func (netDriver) KeepsNetworkBodies() bool { return true }
 
+func (netDriver) HoldNetwork(*flow.HoldNetworkStep) *core.CommandResult {
+	return &core.CommandResult{Success: true}
+}
+
+func (netDriver) WaitForHeldRequest(*flow.WaitForHeldRequestStep, int) *core.CommandResult {
+	body := netBody
+	return &core.CommandResult{Success: true, Message: "Held", Data: &core.HeldRequest{
+		URL: "https://example.test/?token=" + netToken, Method: "POST", Headers: map[string]string{"Cookie": netCookie}, PostData: &body}}
+}
+
+func (netDriver) EndHolds() {}
+
+func (netDriver) ReleaseNetwork(*flow.ReleaseNetworkStep) *core.CommandResult {
+	return &core.CommandResult{Success: true, Data: &core.NetworkReleaseResult{Released: 1}}
+}
+
 // S9: an entry's credentials are in the answer, and in no audit record and
 // no log line.
 func TestNetworkLogStaysWithTheCaller(t *testing.T) {
@@ -59,14 +75,23 @@ func TestNetworkLogStaysWithTheCaller(t *testing.T) {
 	defer log.SetOutput(prev)
 	env.attach("mock-1")
 	for step, args := range map[string]map[string]any{
-		"getNetworkLog":   {"output": "LOG"},
-		"waitForResponse": {"url": "*", "output": "RES"},
+		"getNetworkLog":      {"output": "LOG"},
+		"waitForResponse":    {"url": "*", "output": "RES"},
+		"waitForHeldRequest": {"name": "save", "output": "REQ"},
 	} {
 		a := env.fdo(http.MethodPost, "/v1/devices/mock-1/commands/"+step, args)
 		for _, secret := range []string{netCookie, netToken, netBody} {
 			if a.status != http.StatusOK || !strings.Contains(string(a.body), secret) {
 				t.Fatalf("%s's answer lacks %s: %d %s", step, secret, a.status, a.body)
 			}
+		}
+	}
+	for step, args := range map[string]map[string]any{
+		"holdNetwork":    {"name": "save", "url": "*/save", "count": 1},
+		"releaseNetwork": {"name": "save", "action": "fulfill", "response": map[string]any{"status": 503}},
+	} {
+		if a := env.fdo(http.MethodPost, "/v1/devices/mock-1/commands/"+step, args); a.status != http.StatusOK {
+			t.Fatalf("%s: %d %s", step, a.status, a.body)
 		}
 	}
 	recs, _ := json.Marshal(sink.all())

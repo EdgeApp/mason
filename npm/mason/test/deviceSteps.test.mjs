@@ -641,4 +641,47 @@ describe('Network log', () => {
     })
     md.close()
   })
+
+  test('the steps that hold requests send their options and return data as an object', async () => {
+    const md = await connect()
+    const dev = await md.attach({ device: 'mock-1' })
+    const held = {
+      url: 'https://app.example.test/save',
+      method: 'POST',
+      headers: { 'X-A': 'b' },
+      postData: '{}',
+    }
+    answers.waitForHeldRequest = { data: held }
+    answers.releaseNetwork = { data: { released: 2 } }
+    const hold = {
+      name: 'save',
+      url: '*/save',
+      method: 'POST',
+      count: 1,
+      holdTimeoutMs: 5000,
+    }
+    const release = {
+      name: 'save',
+      action: 'fulfill',
+      count: 'all',
+      response: { status: 503, headers: { 'X-A': 'b' }, body: 'no' },
+    }
+    await dev.holdNetwork(hold)
+    assert.deepEqual(
+      (await dev.waitForHeldRequest({ name: 'save', index: 1, timeout: 700 }))
+        .data,
+      held,
+    )
+    assert.deepEqual((await dev.releaseNetwork(release)).data, { released: 2 })
+    const sent = (name) =>
+      requests
+        .filter((r) => r.url.endsWith(`/commands/${name}`))
+        .map((r) => r.body)
+    assert.deepEqual(sent('holdNetwork'), [hold])
+    assert.deepEqual(sent('waitForHeldRequest'), [
+      { name: 'save', index: 1, timeout: 700 },
+    ])
+    assert.deepEqual(sent('releaseNetwork'), [release])
+    md.close()
+  })
 })

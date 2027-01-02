@@ -7,6 +7,7 @@ package executor
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -58,6 +59,38 @@ func (fr *FlowRunner) executeNetworkLogStep(step flow.Step) *core.CommandResult 
 	return unsupportedResult(fmt.Sprintf("%s is not a network log step", step.Describe()))
 }
 
+// executeNetworkHoldStep runs the steps that hold requests, for a driver that
+// can (core.NetworkHolder: the browser).
+func (fr *FlowRunner) executeNetworkHoldStep(step flow.Step) *core.CommandResult {
+	h, ok := core.Unwrap(fr.driver).(core.NetworkHolder)
+	if !ok {
+		return unsupportedResult(fmt.Sprintf("%s: the %s driver cannot hold requests; only the browser can", step.Type(), driverPlatform(fr.driver)))
+	}
+	switch s := step.(type) {
+	case *flow.HoldNetworkStep:
+		if err := flow.ValidateHoldNetwork(s, true); err != nil {
+			return errorResult(&UsageError{Err: err})
+		}
+		return h.HoldNetwork(s)
+	case *flow.WaitForHeldRequestStep:
+		if err := flow.ValidateWaitForHeldRequest(s); err != nil {
+			return errorResult(&UsageError{Err: err})
+		}
+		res := h.WaitForHeldRequest(s, fr.networkDataLeft())
+		if data, ok := res.Data.(*core.HeldRequest); ok && res.Success {
+			fr.tookNetworkData(data.Size())
+			fr.setNetworkOutput(s.Output, data)
+		}
+		return res
+	case *flow.ReleaseNetworkStep:
+		if err := flow.ValidateReleaseNetwork(s, true); err != nil {
+			return errorResult(&UsageError{Err: err})
+		}
+		return h.ReleaseNetwork(s)
+	}
+	return unsupportedResult(fmt.Sprintf("%s holds no request", step.Describe()))
+}
+
 // expandedNetworkStep is a copy of a nested network step with its variables
 // expanded. A loop runs the same step again, and its since must then read
 // that pass's mark, so the step itself keeps its ${...}.
@@ -76,6 +109,20 @@ func (se *ScriptEngine) expandedNetworkStep(step flow.Step) flow.Step {
 	case *flow.WaitForNetworkIdleStep:
 		c := *s
 		c.Ignore = slices.Clone(s.Ignore)
+		step = &c
+	case *flow.HoldNetworkStep:
+		c := *s
+		step = &c
+	case *flow.WaitForHeldRequestStep:
+		c := *s
+		step = &c
+	case *flow.ReleaseNetworkStep:
+		c := *s
+		if s.Response != nil {
+			r := *s.Response
+			r.Headers = maps.Clone(r.Headers)
+			c.Response = &r
+		}
 		step = &c
 	}
 	se.ExpandStep(step)

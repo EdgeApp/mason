@@ -49,6 +49,8 @@ func (f *recordTransport) post(ctx context.Context, session, method string, para
 
 func (f *recordTransport) load() *callLoad { return &f.weight }
 
+func (f *recordTransport) eventsRead() int64 { return 0 }
+
 func (f *recordTransport) record(session, method string, params any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -814,12 +816,12 @@ func TestNetworkRecorderPasses(t *testing.T) {
 	<-entered
 	// A mocked request does not wait for the pass.
 	d.fetch = startInterceptor(&recordingClient{postingClient: f}, d.netlog)
-	if err := d.fetch.mock(context.Background(), "s", &networkMock{pattern: "/m"}); err != nil {
+	if err := d.fetch.mock(context.Background(), "s", "T", &networkMock{pattern: "/m"}); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
 	go func() {
-		d.fetch.take(&rodcdp.Event{SessionID: "s", Method: "Fetch.requestPaused", Params: []byte(`{"requestId":"1","networkId":"n","request":{"url":"http://x/m"}}`)})
+		d.fetch.take(&rodcdp.Event{SessionID: "s", Method: "Fetch.requestPaused", Params: []byte(`{"requestId":"1","networkId":"n","request":{"url":"http://x/m"}}`)}, 1)
 		close(done)
 	}()
 	select {

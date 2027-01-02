@@ -229,3 +229,201 @@ func ValidateWaitForNetworkIdle(s *WaitForNetworkIdleStep) error {
 	}
 	return nil
 }
+
+// ---- holding requests ----
+
+// How many requests a hold takes, or a release settles.
+const (
+	HoldOne = "1"
+	HoldAll = "all"
+)
+
+// What releaseNetwork does with the requests it settles.
+const (
+	ReleaseContinue = "continue"
+	ReleaseFulfill  = "fulfill"
+	ReleaseFail     = "fail"
+)
+
+// DefaultHoldTimeoutMs is how long a request is held when the step names no holdTimeoutMs, and MaxHoldTimeoutMs the longest it may be.
+const (
+	DefaultHoldTimeoutMs = 60_000
+	MaxHoldTimeoutMs     = 600_000
+)
+
+// NetworkErrorReasons lists the errors releaseNetwork's reason takes: Chrome's Network.ErrorReason.
+var NetworkErrorReasons = []string{"Failed", "Aborted", "TimedOut", "AccessDenied", "ConnectionClosed", "ConnectionReset",
+	"ConnectionRefused", "ConnectionAborted", "ConnectionFailed", "NameNotResolved", "InternetDisconnected",
+	"AddressUnreachable", "BlockedByClient", "BlockedByResponse"}
+
+// HoldNetworkStep holds the requests of the current browser tab, its frames and dedicated workers that match url and method: each waits, unsent, until releaseNetwork settles it. A request held for holdTimeoutMs goes on by itself, and none is left held by clearNetworkMocks or the end of the session. Of two holds that match a request the older takes it; a hold comes before blockNetwork and mockNetwork, which then meet a request that goes on. A WebSocket cannot be held. The browser (cdp) only; other drivers answer UNSUPPORTED.
+type HoldNetworkStep struct {
+	BaseStep      `yaml:",inline"`
+	Name          string `yaml:"name"`          // The name waitForHeldRequest and releaseNetwork use
+	URL           string `yaml:"url"`           // The request's URL pattern, as mockNetwork's url
+	Method        string `yaml:"method"`        // Only this HTTP method; a CORS preflight is held only for OPTIONS
+	Count         string `yaml:"count"`         // 1 (the default) holds one request, all every one until releaseNetwork
+	HoldTimeoutMs *int   `yaml:"holdTimeoutMs"` // How long a request is held at most, in ms: 1 to 600000 (default 60000)
+}
+
+// Describe names the hold.
+func (s *HoldNetworkStep) Describe() string { return "holdNetwork: " + s.Name }
+
+// EffectiveHoldTimeoutMs is how long a request is held at most.
+func (s *HoldNetworkStep) EffectiveHoldTimeoutMs() int {
+	if s.HoldTimeoutMs != nil {
+		return *s.HoldTimeoutMs
+	}
+	return DefaultHoldTimeoutMs
+}
+
+// WaitForHeldRequestStep waits until the hold has a request, and answers {url, method, headers, postData, postDataTruncated} of the oldest one it has now, or the one index names. It changes nothing, so it can be repeated. It fails at the timeout (default 30000 ms), and at once when the hold has ended. The data holds credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED.
+type WaitForHeldRequestStep struct {
+	BaseStep `yaml:",inline"`
+	Name     string `yaml:"name"`   // The hold's name
+	Index    int    `yaml:"index"`  // Which of the requests held now, 0 (the default) being the oldest
+	Output   string `yaml:"output"` // Variable that receives the data as JSON
+}
+
+// Describe names the hold.
+func (s *WaitForHeldRequestStep) Describe() string { return "waitForHeldRequest: " + s.Name }
+
+// EffectiveTimeoutMs is how long the step waits.
+func (s *WaitForHeldRequestStep) EffectiveTimeoutMs() int { return networkWaitMs(s.TimeoutMs) }
+
+// ReleaseNetworkStep settles the requests a hold has now, and answers {released}, how many it settled: continue sends them on, fulfill answers them with response, fail fails them with reason. With count all, the default, the hold ends too. It fails when the hold has no request, and says why. The browser (cdp) only; other drivers answer UNSUPPORTED.
+type ReleaseNetworkStep struct {
+	BaseStep `yaml:",inline"`
+	Name     string               `yaml:"name"`     // The hold's name
+	Action   string               `yaml:"action"`   // continue (the default), fulfill or fail
+	Count    string               `yaml:"count"`    // all (the default), or 1 for the oldest request
+	Response *NetworkResponseSpec `yaml:"response"` // With fulfill: the answer {status, headers, body}; status 200 to 599 (default 200)
+	Reason   string               `yaml:"reason"`   // With fail: Chrome's Network.ErrorReason, such as ConnectionRefused (default Failed)
+}
+
+// Describe names the hold.
+func (s *ReleaseNetworkStep) Describe() string { return "releaseNetwork: " + s.Name }
+
+// All reports whether the step settles all that the hold has.
+func (s *ReleaseNetworkStep) All() bool { return s.Count != HoldOne }
+
+// NetworkResponseSpec is an answer given in the server's place.
+type NetworkResponseSpec struct {
+	Status  *int              `yaml:"status"`
+	Headers map[string]string `yaml:"headers"`
+	Body    string            `yaml:"body"`
+}
+
+// Mock is the answer as mockNetwork has it. A nil r is an empty 200.
+func (r *NetworkResponseSpec) Mock() MockResponseSpec {
+	if r == nil {
+		return MockResponseSpec{}
+	}
+	m := MockResponseSpec{Headers: r.Headers, Body: r.Body}
+	if r.Status != nil {
+		m.Status = *r.Status
+	}
+	return m
+}
+
+func checkHoldName(step, name string) error {
+	if name == "" {
+		return fmt.Errorf("%s needs a name", step)
+	}
+	return checkFilter(step, "name", name)
+}
+
+// checkOneOf refuses a value that is none of allowed. "" is the default.
+func checkOneOf(step, field, v string, allowed []string, expanded bool) error {
+	if v == "" || holdsVariable(v, expanded) || slices.Contains(allowed, v) {
+		return nil
+	}
+	return fmt.Errorf("%s %s must be %s or %s, got %q", step, field,
+		strings.Join(allowed[:len(allowed)-1], ", "), allowed[len(allowed)-1], v)
+}
+
+// ValidateHoldNetwork checks the step's fields; expanded is as
+// ValidateGetNetworkLog's.
+func ValidateHoldNetwork(s *HoldNetworkStep, expanded bool) error {
+	if err := checkHoldName("holdNetwork", s.Name); err != nil {
+		return err
+	}
+	if s.URL == "" {
+		return fmt.Errorf("holdNetwork needs a url")
+	}
+	if err := checkURLAndMethod("holdNetwork", s.URL, s.Method); err != nil {
+		return err
+	}
+	if scheme, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(s.URL)), ":"); scheme == "ws" || scheme == "wss" {
+		return fmt.Errorf("holdNetwork cannot hold a WebSocket: the browser does not pause its handshake")
+	}
+	if err := checkOneOf("holdNetwork", "count", s.Count, []string{HoldOne, HoldAll}, expanded); err != nil {
+		return err
+	}
+	if ms := s.EffectiveHoldTimeoutMs(); ms < 1 || ms > MaxHoldTimeoutMs {
+		return fmt.Errorf("holdNetwork holdTimeoutMs must be from 1 to %d, got %d", MaxHoldTimeoutMs, ms)
+	}
+	return nil
+}
+
+// ValidateWaitForHeldRequest checks the step's fields.
+func ValidateWaitForHeldRequest(s *WaitForHeldRequestStep) error {
+	if err := checkHoldName("waitForHeldRequest", s.Name); err != nil {
+		return err
+	}
+	if s.Index < 0 {
+		return fmt.Errorf("waitForHeldRequest index must be 0 or more, got %d", s.Index)
+	}
+	return nil
+}
+
+// ValidateReleaseNetwork checks the step's fields; expanded is as
+// ValidateGetNetworkLog's. No error names a header or a value of one.
+func ValidateReleaseNetwork(s *ReleaseNetworkStep, expanded bool) error {
+	const step = "releaseNetwork"
+	if err := checkHoldName(step, s.Name); err != nil {
+		return err
+	}
+	if err := checkOneOf(step, "action", s.Action, []string{ReleaseContinue, ReleaseFulfill, ReleaseFail}, expanded); err != nil {
+		return err
+	}
+	if err := checkOneOf(step, "count", s.Count, []string{HoldOne, HoldAll}, expanded); err != nil {
+		return err
+	}
+	if err := checkOneOf(step, "reason", s.Reason, NetworkErrorReasons, expanded); err != nil {
+		return err
+	}
+	if !holdsVariable(s.Action, expanded) {
+		if s.Response != nil && s.Action != ReleaseFulfill {
+			return fmt.Errorf("%s takes a response only with action: fulfill", step)
+		}
+		if s.Reason != "" && s.Action != ReleaseFail {
+			return fmt.Errorf("%s takes a reason only with action: fail", step)
+		}
+	}
+	if s.Response == nil {
+		return nil
+	}
+	if status := s.Response.Status; status != nil && (*status < 200 || *status > 599) {
+		return fmt.Errorf("%s response status must be from 200 to 599, got %d", step, *status)
+	}
+	for name, value := range s.Response.Headers {
+		if !isHTTPToken(name) {
+			return fmt.Errorf("%s response has a header whose name is not an HTTP token", step)
+		}
+		if strings.ContainsAny(value, "\r\n\x00") {
+			return fmt.Errorf("%s response has a header whose value holds a line break or a NUL", step)
+		}
+	}
+	return nil
+}
+
+// isHTTPToken reports whether s can be a header's name (RFC 9110).
+func isHTTPToken(s string) bool {
+	for _, c := range s {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && !strings.ContainsRune("!#$%&'*+-.^_`|~", c) {
+			return false
+		}
+	}
+	return s != ""
+}

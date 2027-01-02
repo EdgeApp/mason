@@ -2691,7 +2691,7 @@ func (d *Driver) mockNetwork(step *flow.MockNetworkStep) *core.CommandResult {
 
 	// maestro-d: fetch.go
 	mock := &networkMock{pattern: step.URL, method: step.Method, answer: newCannedAnswer(step.Response)}
-	if err := d.fetch.mock(d.page.GetContext(), string(d.page.SessionID), mock); err != nil {
+	if err := d.fetch.mock(d.page.GetContext(), string(d.page.SessionID), string(d.page.TargetID), mock); err != nil {
 		return errorResult(fmt.Errorf("mockNetwork: %w", err), "")
 	}
 
@@ -2706,7 +2706,7 @@ func (d *Driver) blockNetwork(step *flow.BlockNetworkStep) *core.CommandResult {
 	}
 
 	// maestro-d: fetch.go
-	if err := d.fetch.block(d.page.GetContext(), string(d.page.SessionID), &networkBlock{patterns: step.Patterns}); err != nil {
+	if err := d.fetch.block(d.page.GetContext(), string(d.page.SessionID), string(d.page.TargetID), &networkBlock{patterns: step.Patterns}); err != nil {
 		return errorResult(fmt.Errorf("blockNetwork: %w", err), "")
 	}
 
@@ -2799,8 +2799,9 @@ func (d *Driver) waitForRequest(step *flow.WaitForRequestStep) (result *core.Com
 	}
 }
 
-// clearNetworkMocks clears all mocks and blocks, turns interception off in
-// every tab, and resets the network conditions.
+// clearNetworkMocks lets go of the held requests, clears all holds, mocks and
+// blocks, turns interception off in every tab, and resets the network
+// conditions.
 func (d *Driver) clearNetworkMocks() *core.CommandResult {
 	d.fetch.clear(d.page.GetContext()) // maestro-d: fetch.go
 

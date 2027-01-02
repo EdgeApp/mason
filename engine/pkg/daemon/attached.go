@@ -263,6 +263,9 @@ func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) 
 		reportDir: reportDir, attachedAt: time.Now(), base: base, cancel: cancel}
 	daemonOwned, discard := cfg.OutputDir == "", cfg.DiscardReports
 	a.release = func() { s.releaseReportDir(reportKey, blobDir, daemonOwned && discard) }
+	if a.lease != nil {
+		go a.endHoldsWithLease()
+	}
 	s.registry.MarkAttached(info)
 	s.events.Publish(Event{Type: "device.attached", Device: id, Message: reportDir})
 	a.stopCapture = s.watchCapture(id, driver)
@@ -313,9 +316,29 @@ func discardDriver(id string, cleanup func()) {
 // baseCtx is cancelled on detach/shutdown.
 func (a *attached) baseCtx() context.Context { return a.base }
 
+// endHolds has a browser fail the requests it holds, so that no hold's timeout
+// sends one on. It comes before all else of a session's end, which can wait for a
+// step and encode a recording.
+func (a *attached) endHolds() {
+	if h, ok := core.Unwrap(a.session.Driver()).(core.NetworkHolder); ok {
+		h.EndHolds()
+	}
+}
+
+// endHoldsWithLease ends the holds at once with the lease: its teardown waits for
+// a step that cannot be cancelled before it detaches the device.
+func (a *attached) endHoldsWithLease() {
+	select {
+	case <-a.base.Done():
+	case <-a.lease:
+		a.endHolds()
+	}
+}
+
 // close ends the session, tears the driver down and ends the session's
 // use of its report directory.
 func (a *attached) close() {
+	a.endHolds()
 	if a.stopCapture != nil {
 		a.stopCapture()
 	}

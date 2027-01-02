@@ -116,6 +116,9 @@ const (
 	StepClearNetworkLog    StepType = "clearNetworkLog"
 	StepWaitForResponse    StepType = "waitForResponse"
 	StepWaitForNetworkIdle StepType = "waitForNetworkIdle"
+	StepHoldNetwork        StepType = "holdNetwork"
+	StepWaitForHeldRequest StepType = "waitForHeldRequest"
+	StepReleaseNetwork     StepType = "releaseNetwork"
 
 	// Scripts the browser runs before every document (web-only, maestro-d: initscript_steps.go)
 	StepAddInitScript    StepType = "addInitScript"
@@ -1017,7 +1020,7 @@ type WaitForRequestStep struct {
 	Since string `yaml:"since"` // A request already in the network log from this seq (getNetworkLog's nextSeq) on counts too, with its body cut as the log's is
 }
 
-// ClearNetworkMocksStep clears all network mocks and blocks.
+// ClearNetworkMocksStep clears all network mocks, blocks and holds; what is held goes on to its server.
 type ClearNetworkMocksStep struct {
 	BaseStep `yaml:",inline"`
 }

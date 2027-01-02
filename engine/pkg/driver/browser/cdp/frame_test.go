@@ -102,7 +102,7 @@ func TestUsesFrame(t *testing.T) {
 		setDisplayDensity resetDisplayDensity setTextSize resetTextSize setDeviceEmulation resetDeviceEmulation
 		getDeviceEmulation dragPath pointerDown pointerMove pointerUp keyDown keyUp moveMouse clickOn scrollAt
 		javascriptDialog answerJavascriptDialog switchFrame setViewport getNetworkLog clearNetworkLog waitForResponse
-		waitForNetworkIdle addInitScript removeInitScript`)
+		waitForNetworkIdle addInitScript removeInitScript holdNetwork waitForHeldRequest releaseNetwork`)
 	either := strings.Fields(`tapOn doubleTapOn longPressOn hoverOn holdOn inputText dragAndDrop swipe assertVisible
 		assertNotVisible extendedWaitUntil waitUntil copyTextFrom waitForAnimationToEnd uploadFile scroll
 		scrollUntilVisible evalBrowserScript runBrowserScript`)

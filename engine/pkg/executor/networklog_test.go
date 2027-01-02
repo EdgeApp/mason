@@ -28,6 +28,27 @@ type logDriver struct {
 	responses []flow.WaitForResponseStep
 	idles     []flow.WaitForNetworkIdleStep
 	requests  []flow.WaitForRequestStep
+
+	holds    []flow.HoldNetworkStep
+	helds    []flow.WaitForHeldRequestStep
+	releases []flow.ReleaseNetworkStep
+}
+
+func (h *logDriver) HoldNetwork(s *flow.HoldNetworkStep) *core.CommandResult {
+	h.holds = append(h.holds, *s)
+	return &core.CommandResult{Success: true}
+}
+
+func (h *logDriver) WaitForHeldRequest(s *flow.WaitForHeldRequestStep, limit int) *core.CommandResult {
+	h.helds, h.limits = append(h.helds, *s), append(h.limits, limit)
+	return &core.CommandResult{Success: true, Message: "Held", Data: &core.HeldRequest{URL: "u", Method: "POST", Headers: map[string]string{"Cookie": netSecret}, PostData: &h.entry}}
+}
+
+func (h *logDriver) EndHolds() {}
+
+func (h *logDriver) ReleaseNetwork(s *flow.ReleaseNetworkStep) *core.CommandResult {
+	h.releases = append(h.releases, *s)
+	return &core.CommandResult{Success: true, Data: &core.NetworkReleaseResult{Released: 1}}
 }
 
 func (h *logDriver) KeepsNetworkBodies() bool { return h.bodies }
@@ -106,7 +127,8 @@ func TestNetworkLog_Output(t *testing.T) {
 // S7
 func TestNetworkLog_Unsupported(t *testing.T) {
 	s := deviceSession(t, &mockDriver{platformFunc: platform("android", false)}, SessionConfig{})
-	for _, y := range []string{"getNetworkLog", "clearNetworkLog", "waitForResponse: a", "waitForNetworkIdle"} {
+	for _, y := range []string{"getNetworkLog", "clearNetworkLog", "waitForResponse: a", "waitForNetworkIdle",
+		"holdNetwork: {name: a, url: b}", "waitForHeldRequest: a", "releaseNetwork: a"} {
 		out := s.Execute(context.Background(), mustStep(t, y))
 		if out.Success || out.Error == nil || !strings.Contains(out.Error.Message, "only the browser") {
 			t.Errorf("%s: %+v", y, out.Error)
@@ -511,5 +533,115 @@ func TestNetworkLog_StepsOutsideTheAnswerAreNotCharged(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The steps that hold requests expand at the top level, nested and in a loop,
+// and what they expand to is checked before the driver is asked.
+func TestNetworkHold_Variables(t *testing.T) {
+	h := newLogDriver("body", 1)
+	s := deviceSession(t, wrappedDriver{h}, SessionConfig{Env: map[string]string{"NAME": "save", "API": "*/api", "M": "POST", "N": "all", "HOW": "fulfill", "WHY": "Aborted", "BODY": "b", "BAD": "a\nb"}})
+	for _, y := range []string{
+		"holdNetwork: {name: '${NAME}', url: '${API}', method: $M, count: '${N}'}",
+		"waitForHeldRequest: {name: '${NAME}', output: REQ}",
+		"releaseNetwork: {name: $NAME, action: '${HOW}', count: '${N}', response: {headers: {X-A: '${BODY}'}, body: '<${BODY}>'}}",
+		"releaseNetwork: {name: a, action: fail, reason: '${WHY}'}",
+	} {
+		mustRun(t, s, y)
+		mustRun(t, s, "runFlow:\n  commands:\n    - "+y)
+	}
+	if len(h.holds) != 2 || len(h.helds) != 2 || len(h.releases) != 4 {
+		t.Fatalf("%d, %d and %d steps", len(h.holds), len(h.helds), len(h.releases))
+	}
+	for i := range 2 {
+		if g := h.holds[i]; g.Name != "save" || g.URL != "*/api" || g.Method != "POST" || g.Count != "all" {
+			t.Errorf("holdNetwork %d: %+v", i, g)
+		}
+		if g := h.helds[i]; g.Name != "save" {
+			t.Errorf("waitForHeldRequest %d: %+v", i, g)
+		}
+		if g := h.releases[i]; g.Name != "save" || g.Action != "fulfill" || g.Count != "all" || g.Response.Headers["X-A"] != "b" || g.Response.Body != "<b>" {
+			t.Errorf("releaseNetwork %d: %+v", i, g)
+		}
+		if g := h.releases[2+i]; g.Reason != "Aborted" {
+			t.Errorf("releaseNetwork %d: %+v", 2+i, g)
+		}
+	}
+	mustRun(t, s, "assertTrue: ${json(REQ).postData === 'body'}")
+	mustRun(t, s, "runShell:\n  command: echo \"[${#REQ}]\"\n  output: SEEN")
+	if got := s.fr.script.GetVariable("SEEN"); got != "[0]" {
+		t.Errorf("the shell sees REQ: %s", got)
+	}
+
+	for y, want := range map[string]string{
+		"holdNetwork: {name: '${UNSET}', url: a}":                                          "holdNetwork name is blank",
+		"holdNetwork: {name: a, url: '*${UNSET}*'}":                                        "holdNetwork url is blank",
+		"holdNetwork: {name: a, url: a, method: '${UNSET}'}":                               "holdNetwork method is blank",
+		"holdNetwork: {name: a, url: a, count: '${UNSET}'}":                                "holdNetwork count must be",
+		"waitForHeldRequest: '${UNSET}'":                                                   "waitForHeldRequest name is blank",
+		"releaseNetwork: '${UNSET}'":                                                       "releaseNetwork name is blank",
+		"releaseNetwork: {name: a, action: '${UNSET}'}":                                    "releaseNetwork action must be",
+		"releaseNetwork: {name: a, count: '${UNSET}'}":                                     "releaseNetwork count must be",
+		"releaseNetwork: {name: a, action: fail, reason: '${UNSET}'}":                      "releaseNetwork reason must be",
+		"releaseNetwork: {name: a, action: '${HOW}', reason: Failed}":                      "a reason only with",
+		"releaseNetwork: {name: a, action: fulfill, response: {headers: {X-A: '${BAD}'}}}": "line break",
+	} {
+		out := s.Execute(context.Background(), mustStep(t, y))
+		if out.Success || out.Code != codeUsage || !strings.Contains(out.Error.Message, want) {
+			t.Errorf("%s: %s %+v", y, out.Code, out.Error)
+		}
+		if out := s.Execute(context.Background(), mustStep(t, "runFlow:\n  commands:\n    - "+y)); out.Success {
+			t.Errorf("%s ran in a nested flow", y)
+		}
+	}
+	if len(h.holds)+len(h.helds)+len(h.releases) != 8 {
+		t.Error("a refused step reached the driver")
+	}
+
+	mustRun(t, s, `repeat:
+  times: 2
+  commands:
+    - evalScript: ${output.n = (output.n || 0) + 1}
+    - holdNetwork: {name: "h${output.n}", url: "*/${output.n}"}
+    - waitForHeldRequest: "h${output.n}"
+    - releaseNetwork: {name: "h${output.n}", action: fulfill, response: {headers: {X-N: "${output.n}"}, body: "${output.n}"}}`)
+	for i, n := range []string{"1", "2"} {
+		if g := h.holds[2+i]; g.Name != "h"+n || g.URL != "*/"+n {
+			t.Errorf("holdNetwork in pass %s: %+v", n, g)
+		}
+		if g := h.helds[2+i]; g.Name != "h"+n {
+			t.Errorf("waitForHeldRequest in pass %s: %+v", n, g)
+		}
+		if g := h.releases[4+i]; g.Name != "h"+n || g.Response.Headers["X-N"] != n || g.Response.Body != n {
+			t.Errorf("releaseNetwork in pass %s: %+v", n, g)
+		}
+	}
+}
+
+// waitForHeldRequest takes from the call's share of network data, and what it
+// answers stays out of the report.
+func TestNetworkHold_Data(t *testing.T) {
+	h := newLogDriver(strings.Repeat("x", 1000)+netSecret, 1)
+	s := deviceSession(t, h, SessionConfig{})
+	step := mustStep(t, "waitForHeldRequest: {name: a, output: REQ}")
+	outs := s.ExecuteAll(context.Background(), []flow.Step{step, step}, false)
+	size := outs[0].Data.(*core.HeldRequest).Size()
+	if size < 1000 || len(h.limits) != 2 || h.limits[0] != core.MaxNetworkData || h.limits[1] != core.MaxNetworkData-size {
+		t.Errorf("limits %v, size %d", h.limits, size)
+	}
+	files := 0
+	err := filepath.WalkDir(s.OutputDir(), func(path string, e os.DirEntry, err error) error {
+		if err != nil || e.IsDir() {
+			return err
+		}
+		files++
+		data, err := os.ReadFile(path)
+		if strings.Contains(string(data), netSecret) {
+			t.Errorf("%s holds the secret", path)
+		}
+		return err
+	})
+	if err != nil || files == 0 {
+		t.Fatalf("%d report files, %v", files, err)
 	}
 }

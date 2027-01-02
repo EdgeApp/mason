@@ -290,6 +290,7 @@ func isStepType(key string) bool {
 		StepMoveMouse, StepClickOn, StepScrollAt, // maestro-d
 		StepJavascriptDialog, StepAnswerJavascriptDialog, // maestro-d
 		StepGetNetworkLog, StepClearNetworkLog, StepWaitForResponse, StepWaitForNetworkIdle, // maestro-d
+		StepHoldNetwork, StepWaitForHeldRequest, StepReleaseNetwork, // maestro-d
 		StepAddInitScript, StepRemoveInitScript, // maestro-d
 		StepSwitchFrame: // maestro-d
 		return true
@@ -926,6 +927,43 @@ func decodeStep(stepType StepType, valueNode *yaml.Node, sourcePath string) (Ste
 			return nil, wrapParseError(sourcePath, valueNode.Line, err)
 		}
 		if err := ValidateWaitForNetworkIdle(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
+
+	case StepHoldNetwork: // maestro-d (network_steps.go)
+		var s HoldNetworkStep
+		if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		if err := ValidateHoldNetwork(&s, false); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
+
+	case StepWaitForHeldRequest: // maestro-d (network_steps.go)
+		var s WaitForHeldRequestStep
+		if valueNode.Kind == yaml.ScalarNode {
+			s.Name = valueNode.Value
+		} else if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		if err := ValidateWaitForHeldRequest(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
+
+	case StepReleaseNetwork: // maestro-d (network_steps.go)
+		var s ReleaseNetworkStep
+		if valueNode.Kind == yaml.ScalarNode {
+			s.Name = valueNode.Value
+		} else if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		if err := ValidateReleaseNetwork(&s, false); err != nil {
 			return nil, wrapParseError(sourcePath, valueNode.Line, err)
 		}
 		s.StepType = stepType

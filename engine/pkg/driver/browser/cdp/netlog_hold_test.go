@@ -38,6 +38,16 @@ func (g *holdRig) mark(id, url string, redirected bool) *heldMark {
 	return newHeldMark(p, "h")
 }
 
+// setHold puts m in state and has the log show it. It says whether the request
+// is already over.
+func (i *interceptor) setHold(m *heldMark, state string) (over bool) {
+	i.mu.Lock()
+	i.setState(m, state)
+	i.mu.Unlock()
+	over, _ = i.tellLog(m)
+	return over
+}
+
 // hold has the hold "h" take a request that is not over.
 func (g *holdRig) hold(id, url string, redirected bool) *heldMark {
 	g.t.Helper()
