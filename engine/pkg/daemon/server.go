@@ -1006,12 +1006,14 @@ func (s *Server) handleStopDevice(w http.ResponseWriter, r *http.Request) {
 		s.handleDeleteDevice(w, r, id, req.Force)
 		return
 	}
-	// Detach first if we hold it.
-	s.DetachForStop(id)
+	// Detach first if we hold it. The memory sampler ends only once the
+	// device has stopped: a refused stop leaves it its readings.
+	s.detachDriver(id)
 	if err := s.registry.Stop(id, req.Force); err != nil {
 		WriteError(w, WrapErr(CodeDeviceError, err))
 		return
 	}
+	s.endMemorySampler(id, nil)
 	// On a hub, stopping the device ends its lease.
 	if err := s.deviceStopped(r.Context(), false, id); err != nil {
 		WriteError(w, err)
@@ -1021,10 +1023,14 @@ func (s *Server) handleStopDevice(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, Envelope{OK: true})
 }
 
-// DetachForStop closes the driver on a device about to be stopped or
-// deleted, if this daemon holds one.
+// DetachForStop ends the memory sampler and closes the driver on a device
+// about to be stopped or deleted, if this daemon holds them.
 func (s *Server) DetachForStop(id string) {
 	s.endMemorySampler(id, nil)
+	s.detachDriver(id)
+}
+
+func (s *Server) detachDriver(id string) {
 	if a := s.takeAttached(id); a != nil {
 		s.closeAttachment(a)
 	}

@@ -53,10 +53,10 @@ func (fr *FlowRunner) executeGetMemory(s *flow.GetMemoryStep) *core.CommandResul
 	fr.script.ExpandStep(s)
 	target := procmem.Target{AppID: s.AppID, Process: s.Process}
 	if target == (procmem.Target{}) {
-		target.AppID = fr.flow.Config.EffectiveAppID()
+		target.AppID = fr.openLinkAppID() // the sub-flow's own, the flow's, the session's
 	}
 	if target == (procmem.Target{}) {
-		return errorResult(&UsageError{Err: errors.New("getMemory: no appId or process, and the session has no app")})
+		return errorResult(&UsageError{Err: errors.New("getMemory: no appId or process, and neither the flow nor the session has an app")})
 	}
 	src, failed := fr.memorySource("getMemory")
 	if failed != nil {

@@ -74,6 +74,29 @@ func TestMemorySampler_SurvivesAReattach(t *testing.T) {
 	}
 }
 
+// A device stop that is refused leaves the sampler and its readings; one
+// that stops the device ends it.
+func TestMemorySampler_RefusedDeviceStop(t *testing.T) {
+	env := newTestEnv(t, 0)
+	env.attach("mock-1")
+	memoryCommand(t, env, "startMemorySampler", memoryTargets, nil)
+	sampler := env.s.memorySlots["mock-1"].Sampler()
+	if err := env.c.StopDevice(context.Background(), "mock-1", false); err == nil {
+		t.Fatal("the stop of a device that this daemon did not start was not refused")
+	}
+	env.attach("mock-1")
+	memoryCommand(t, env, "getMemorySamples", nil, nil)
+	if slot := env.s.memorySlots["mock-1"]; slot == nil || slot.Sampler() != sampler || !sampler.Summary().Running {
+		t.Error("the refused stop ended the sampler")
+	}
+	if err := env.c.StopDevice(context.Background(), "mock-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if sampler.Summary().Running || len(env.s.memorySlots) != 0 {
+		t.Error("the sampler outlived its device")
+	}
+}
+
 // A getMemorySamples sent again under the same request id, as a client whose
 // connection broke does, gets the kept answer, and reads again once that was
 // dropped for room: a command that acts would fail then.

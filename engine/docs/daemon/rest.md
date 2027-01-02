@@ -1320,7 +1320,8 @@ restarts and stops nothing:
 
 - `appId` alone is every process of the app, `process` alone every process
   with exactly that name, both the app's processes with that name; with
-  neither, the session's app (`USAGE` without one).
+  neither, the app of the flow file the step stands in, else the session's
+  (`USAGE` without one).
 - `bytes` is the sum over `processes`, which come foreground first, then the
   largest. A target that is not running is no error: `running` is false and
   `bytes` 0. One reading measures at most 32 processes, on Android
@@ -1373,6 +1374,10 @@ with the flow. One runs per device; a second start is `USAGE`.
   `absent`, `restarts`, `min`, `max`, `mean`, `first` and `last`. Stopping
   again answers the same. The readings stay until the next start or the
   lease's end; another lease never sees them.
+- A flow of `maestro-d test` can start and read a sampler, but the values
+  these steps and `getMemory` answer go to the caller of the daemon only:
+  a `test` run shows them neither on the console nor in its report. Send the
+  steps as commands of their own (command line, REST or a client) for them.
 - It keeps the newest 20000 readings (5.5 hours at one a second) and 16 MB,
   and stops after 12 hours (`endedBy: "limit"`).
 - Its cost: Android runs `ps`, about 0.3 s, and then `dumpsys meminfo`,

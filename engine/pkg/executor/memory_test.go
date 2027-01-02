@@ -33,6 +33,40 @@ func TestGetMemory_OnTheMock(t *testing.T) {
 	}
 }
 
+// Without arguments it reads the app of the flow file it stands in, as
+// launchApp does, and the session's outside one.
+func TestGetMemory_TheFlowsOwnApp(t *testing.T) {
+	var got []string
+	d := &readingDriver{read: func(ts []procmem.Target) { got = append(got, ts[0].AppID) }}
+	s := deviceSession(t, d, SessionConfig{AppID: "com.session"})
+	child := mustFlow(t, "appId: com.child\n---\n- getMemory\n- runFlow: {commands: [getMemory]}\n- getMemory: com.other\n")
+	if out := s.RunFlow(context.Background(), child); !out.Success {
+		t.Fatalf("%+v", out)
+	}
+	s.Execute(context.Background(), mustStep(t, "getMemory"))
+	for _, y := range []string{"appId: com.case\n---\n- getMemory\n", "name: no app\n---\n- getMemory\n"} {
+		if out := s.RunTestFlow(context.Background(), mustFlow(t, y), TestFlowOptions{Artifacts: ArtifactNever}); !out.Success {
+			t.Fatalf("%q: %+v", y, out)
+		}
+	}
+	if want := "com.child com.child com.other com.session com.case com.session"; strings.Join(got, " ") != want {
+		t.Errorf("read %q, want %s", got, want)
+	}
+}
+
+// readingDriver is the test mock with a source that tells what it reads.
+type readingDriver struct {
+	mockDriver
+	read func([]procmem.Target)
+}
+
+func (d *readingDriver) MemorySource() (procmem.Source, error) {
+	return sourceFunc(func(ts []procmem.Target) (procmem.Reading, error) {
+		d.read(ts)
+		return procmem.Reading{Usages: make([]procmem.Usage, len(ts))}, nil
+	}), nil
+}
+
 // sourceDriver is the test mock with a MemorySource.
 type sourceDriver struct {
 	mockDriver
@@ -48,7 +82,7 @@ func TestGetMemory_Refusals(t *testing.T) {
 		code   string
 		want   string
 	}{
-		{mock.New(mock.Config{}), "", codeUsage, "the session has no app"},
+		{mock.New(mock.Config{}), "", codeUsage, "neither the flow nor the session has an app"},
 		{&mockDriver{platformFunc: platform("web", false)}, "a", codeUnsupported, "the web driver cannot read"},
 		{&sourceDriver{err: &core.UnsupportedError{Msg: "not on this device"}}, "a", codeUnsupported, "getMemory: not on this device"},
 		{&sourceDriver{err: errors.New("boom")}, "a", "", "getMemory: boom"},
