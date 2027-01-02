@@ -165,6 +165,41 @@ func (s *GetMemoryStep) Describe() string {
 	return strings.TrimSuffix("getMemory: "+strings.TrimSpace(s.AppID+" "+s.Process), ": ")
 }
 
+// MemoryTarget is one target of startMemorySampler.
+type MemoryTarget struct {
+	AppID   string `yaml:"appId"`   // Bundle id or package: every process of the app
+	Process string `yaml:"process"` // Exact process name; with appId, the app's processes with that name
+	Label   string `yaml:"label"`   // The target's name in the samples (default: process, else appId)
+}
+
+// StartMemorySamplerStep reads the memory of 1 to 16 targets at an interval, as getMemory does, until stopMemorySampler, and answers {platform, measure, intervalMs, startedAt, targets}. The sampler belongs to the device and its lease, not to the driver session: it goes on through a detach and an attach, and ends with the lease. One runs per device; a start replaces a stopped one and its readings. One that a flow of `test` starts ends with that flow.
+type StartMemorySamplerStep struct {
+	BaseStep   `yaml:",inline"`
+	Targets    []MemoryTarget `yaml:"targets"`    // What to read: 1 to 16 of {appId, process, label}
+	IntervalMs int            `yaml:"intervalMs"` // Milliseconds from one reading to the next (default 1000, 1000 to 60000)
+}
+
+// DefaultMemoryIntervalMs is startMemorySampler's interval.
+const DefaultMemoryIntervalMs = 1000
+
+// GetMemorySamplesStep answers the memory sampler's readings after since, oldest first, as {samples: [{seq, at, readMs, targets: {label: {bytes, processes}}} or {seq, at, error}], next, more, running, dropped}, while it goes on and after it stopped. next is the since that reads on from here.
+type GetMemorySamplesStep struct {
+	BaseStep `yaml:",inline"`
+	Since    int64 `yaml:"since"` // Answer the readings after this sequence number (default 0: from the oldest kept)
+	Limit    int   `yaml:"limit"` // At most this many readings (default 500, at most 5000)
+}
+
+// Bounds of getMemorySamples' limit.
+const (
+	DefaultMemorySamples = 500
+	MaxMemorySamples     = 5000
+)
+
+// StopMemorySamplerStep ends the memory sampler and answers its summary: {measure, startedAt, intervalMs, running, endedBy, readings, failed, dropped, longestGapMs, targets: {label: {count, partial, absent, restarts, min, max, mean, first, last}}}. The readings stay readable with getMemorySamples until the next start or the lease's end, and stopping again answers the same.
+type StopMemorySamplerStep struct {
+	BaseStep `yaml:",inline"`
+}
+
 // SetDisplayDensityStep sets an Android device's display density (wm density), in dots per inch, until resetDisplayDensity or the end of the session, which resets it. Both Android drivers (uiautomator2 and devicelab) run it over adb; iOS, the browser, the computer device and Appium answer UNSUPPORTED.
 type SetDisplayDensityStep struct {
 	BaseStep `yaml:",inline"`

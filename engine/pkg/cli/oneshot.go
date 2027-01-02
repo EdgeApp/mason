@@ -73,6 +73,8 @@ var valueOptional = map[string]bool{
 	"getNetworkLog":         true, // maestro-d: the whole log
 	"clearNetworkLog":       true, // maestro-d: only the fields every step has
 	"getMemory":             true, // maestro-d: the session's app
+	"stopMemorySampler":     true, // maestro-d: only the fields every step has
+	"getMemorySamples":      true, // maestro-d: from the oldest reading kept
 	"waitForNetworkIdle":    true, // maestro-d: every field defaults
 	"pointerUp":             true, // maestro-d: releases the held pointer where it is
 }

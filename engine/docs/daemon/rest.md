@@ -1352,6 +1352,58 @@ restarts and stops nothing:
 - The browser, the computer device, cloud devices, Android 7 and older
   and iOS and tvOS 16 and older answer `UNSUPPORTED`.
 
+**Memory over time.** `startMemorySampler` (`{"targets": [{"appId",
+"process", "label"}], "intervalMs"}`) reads 1 to 16 targets as `getMemory`
+does, every 1000 to 60000 ms (default 1000). The sampler belongs to the
+device and its lease, not to the driver session: a detach, an attach or a
+lost driver leaves it running, and it ends with the lease, when the device
+is stopped and when the daemon stops. One that a flow of `maestro-d test`
+starts ends with that flow. One runs per device; a second start is `USAGE`.
+
+`getMemorySamples` (`{"since": 0, "limit": 500}`) answers the readings after
+`since`, oldest first, while it goes on and after it stopped:
+
+```json
+{ "samples": [ { "seq": 1, "at": "2027-01-02T09:30:01.010Z", "readMs": 12,
+      "targets": { "page": { "bytes": 96207960, "processes": [ { "pid": 360, "bytes": 96207960, "foreground": true } ] } } },
+    { "seq": 2, "at": "2027-01-02T09:30:04.512Z", "error": "no new values from the device" } ],
+  "next": 2, "more": false, "running": true, "dropped": 0 }
+```
+
+- Pass `next` as the next `since`. One answer holds at most `limit` readings
+  (most 5000) and 4 MB, and the steps of one call 8 MB together; `more` says
+  that there are more already. Each call is a step in the session's report,
+  which is written again with every step: read every minute or so with a
+  `limit` that covers it, not once per reading.
+- `at` is when the values were measured, by the clock of the computer the
+  device is on. A reading that failed is there, with its `error`. A target
+  that was not running has no processes and 0 bytes.
+- `stopMemorySampler` answers the summary: `readings`, `failed`, `dropped`,
+  `longestGapMs` (between two good readings), and for each label `count`
+  (readings that measured all its processes), `partial` (those that left some
+  out, as `more` says, on Android every reading of a target with more
+  than 32 processes), `absent` (not running), and of the readings in
+  `count` alone `restarts`, `min`, `max`, `mean`, `first` and `last`.
+  Stopping again answers the same. The readings stay until the next start or the
+  lease's end; another lease never sees them.
+- A flow of `maestro-d test` can start and read a sampler, but the values
+  these steps and `getMemory` answer go to the caller of the daemon only:
+  a `test` run shows them neither on the console nor in its report. Send the
+  steps as commands of their own (command line, REST or a client) for them.
+- It keeps the newest 20000 readings (5.5 hours at one a second) and 16 MB,
+  and stops after 12 hours (`endedBy: "limit"`).
+- Its cost: Android runs `ps` and then `dumpsys meminfo --local` of each
+  process: on a Pixel 6 Pro 0.4 to 0.5 s a reading for Chrome's four
+  processes and the system UI, and 0.6 to 0.9 s for 16 processes. The device is then left alone for as long as the
+  reading took. iOS and tvOS send their whole process table once, about
+  86 KB, and then once a second the processes that changed, 1 to 25 KB,
+  whatever the targets and the interval, over one connection that stays open. Its services then use at most a fifth of one core of an
+  iPhone 15 Plus, measured with an Activity Monitor recording of Xcode's
+  running beside the sampler. `devicectl` holds the tunnel meanwhile, and
+  after a loss it connects again after 1 s, doubling to 30 s. A simulator
+  takes one `launchctl list` and one `ps` a reading, about 1 s on a busy Mac
+  and none of it in the simulator's apps.
+
 **Samplers.** `startSampler` (`{"kind": "cpu"|"memory"|"frames", "appId",
 "intervalMs"}`) answers `{kind, appId, intervalMs}` and samples in the
 background; `stopSampler` (`{"kind"}`) stops it and answers the same fields

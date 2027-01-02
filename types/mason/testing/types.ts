@@ -1231,6 +1231,90 @@ export interface MemoryResult {
   sharedUid?: boolean
 }
 
+/** One target of `startMemorySampler`: an app, a process name, or the app's processes with that name. */
+export interface MemoryTarget {
+  appId?: string
+  process?: string
+  /** The target's name in the samples: `process`, else `appId`, by default. */
+  label?: string
+}
+
+/** What `startMemorySampler` answers, in the step's `data`. */
+export interface MemorySamplerStarted {
+  platform: string
+  measure: 'footprint' | 'pss'
+  intervalMs: number
+  startedAt: string
+  targets: Array<MemoryTarget & { label: string }>
+}
+
+/** One reading of the memory sampler: `targets` by label, or `error` for one that failed. */
+export interface MemorySample {
+  seq: number
+  /** When the values were measured, by the clock of the computer the device is on. */
+  at: string
+  readMs?: number
+  targets?: Record<
+    string,
+    {
+      /** 0 when the target was not running. */
+      bytes: number
+      processes: Array<{ pid: number; bytes: number; foreground?: boolean }>
+      more?: number
+      sharedUid?: boolean
+    }
+  >
+  error?: string
+}
+
+/** What `getMemorySamples` answers, in the step's `data`. */
+export interface MemorySamples {
+  samples: MemorySample[]
+  /** The `since` that reads on from here. */
+  next: number
+  /** There are more readings after `next` already. */
+  more: boolean
+  running: boolean
+  /** The oldest readings, no longer kept. */
+  dropped: number
+}
+
+/** What `stopMemorySampler` answers, in the step's `data`. */
+export interface MemorySamplerSummary {
+  measure: 'footprint' | 'pss'
+  startedAt: string
+  intervalMs: number
+  running: boolean
+  endedBy?: 'stop' | 'limit'
+  /** The failed ones included. */
+  readings: number
+  failed: number
+  dropped: number
+  /** The longest time between two good readings in turn. */
+  longestGapMs: number
+  /** By label. The bytes and `restarts` are of the readings in `count`. */
+  targets: Record<
+    string,
+    {
+      appId?: string
+      process?: string
+      /** The readings that measured all its processes. */
+      count: number
+      /** Those that left some of them out (`more`). */
+      partial: number
+      /** The readings in which it was not running. */
+      absent: number
+      /** How often a process had gone and another had come since the last one. */
+      restarts: number
+      min: number
+      max: number
+      mean: number
+      first: number
+      last: number
+    }
+  >
+}
+
 /** What `startSampler` answers, in the step's `data`. */
 export interface SamplerStarted {
   kind: 'cpu' | 'memory' | 'frames'

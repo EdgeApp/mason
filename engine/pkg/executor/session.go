@@ -63,6 +63,9 @@ type SessionConfig struct {
 	// TrafficShaper sends the device's setTrafficShape and resetTrafficShape
 	// calls. Nil answers both steps with UNSUPPORTED.
 	TrafficShaper TrafficShaper
+	// MemorySamplers is the place for the device's memory sampler, which
+	// outlives the session; nil gives the session one of its own (memory.go).
+	MemorySamplers MemorySamplers
 	// AI runs assertWithAI and assertNoDefectsWithAI with the keys the
 	// daemon chose for this session. Nil runs them with no keys: unsure.
 	AI *aicheck.Checker
@@ -225,6 +228,7 @@ func NewSession(ctx context.Context, driver core.Driver, rc RunnerConfig, sc Ses
 		totalFlows:  1,
 		rec:         stepRecording{inReport: true},
 		shaper:      sc.TrafficShaper,
+		memory:      sc.MemorySamplers,
 		ai:          sc.AI,
 	}
 
@@ -319,7 +323,7 @@ func (s *Session) Execute(ctx context.Context, step flow.Step) *StepOutcome {
 	// A one-shot's own record is its caller's; a compound one's nested
 	// steps record as a flow's do (steprecord.go).
 	defer s.beginRecord(ctx, false)()
-	s.fr.networkData = 0
+	s.fr.networkData, s.fr.memoryData = 0, 0
 	return s.applyDenial(s.withOutputs(s.executeLocked(ctx, step), call), call)
 }
 
@@ -399,7 +403,7 @@ func (s *Session) ExecuteAll(ctx context.Context, steps []flow.Step, continueOnE
 	ctx, call, done := s.beginPolicy(ctx)
 	defer done()
 	defer s.beginRecord(ctx, true)()
-	s.fr.networkData = 0
+	s.fr.networkData, s.fr.memoryData = 0, 0
 	outs := make([]*StepOutcome, 0, len(steps))
 	for i, step := range steps {
 		if i > 0 && s.fr.config.StepDelay > 0 {
@@ -547,8 +551,9 @@ func (s *Session) runTestCase(ctx context.Context, f flow.Flow, idx int, opts Te
 	runner := FlowRunner{
 		ctx: ctx, flow: f, detail: detail, driver: parent.driver, config: cfg,
 		indexWriter: parent.indexWriter, totalFlows: 1, shaper: parent.shaper,
-		undo: parent.undo,
-		rec:  stepRecording{onSaved: func(path string) { recordings = append(recordings, path) }},
+		memory: parent.memorySamplers(),
+		undo:   parent.undo,
+		rec:    stepRecording{onSaved: func(path string) { recordings = append(recordings, path) }},
 		// The test case's AI checks run with the session's keys, and its
 		// steps reach the call's recorder.
 		ai:      parent.ai,
@@ -578,6 +583,9 @@ func (s *Session) runTestCase(ctx context.Context, f flow.Flow, idx int, opts Te
 			}
 		}
 	}()
+	// A memory sampler the test case starts ends with it, as in a local test.
+	sampler := parent.memorySamplers().Sampler()
+	defer parent.stopMemorySamplerSince(sampler)
 	run := runner.runWithScript(script)
 	testReport := &TestFlowReport{
 		Steps:       report.CommandSummary{Total: run.StepsTotal, Passed: run.StepsPassed, Failed: run.StepsFailed, Skipped: run.StepsSkipped},
@@ -730,6 +738,7 @@ func (s *Session) Close() {
 	s.closed = true
 	_ = s.fr.finishRecording()
 	s.fr.stopSamplers() // maestro-d
+	s.fr.endOwnMemorySampler()
 	status := report.StatusPassed
 	if s.failed {
 		status = report.StatusFailed
