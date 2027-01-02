@@ -138,7 +138,7 @@ func TestMemorySampler_EndsWithItsLease(t *testing.T) {
 	open := func() (procmem.Source, error) { return leasedSource{}, nil }
 	targets := []procmem.LabeledTarget{{Target: procmem.Target{AppID: "a"}, Label: "a"}}
 	first, second := make(chan struct{}), make(chan struct{})
-	a := memoryView{env.s, "mock-1", first}
+	a := memoryView{env.s, "mock-1", first, ""}
 	if a.Sampler() != nil {
 		t.Error("a sampler before the first")
 	}
@@ -146,7 +146,7 @@ func TestMemorySampler_EndsWithItsLease(t *testing.T) {
 	if err != nil || a.Sampler() != one {
 		t.Fatal(err)
 	}
-	b := memoryView{env.s, "mock-1", second}
+	b := memoryView{env.s, "mock-1", second, ""}
 	if b.Sampler() != nil {
 		t.Error("another lease sees the sampler")
 	}
@@ -173,7 +173,7 @@ func TestMemorySampler_StopEndsAllAtOnce(t *testing.T) {
 	targets := []procmem.LabeledTarget{{Target: procmem.Target{AppID: "a"}, Label: "a"}}
 	for i := range devices {
 		open := func() (procmem.Source, error) { return meetingSource{closing: closing, all: all}, nil }
-		if _, err := (memoryView{env.s, fmt.Sprint("mock-", i), nil}).Start(open, targets, time.Hour); err != nil {
+		if _, err := (memoryView{env.s, fmt.Sprint("mock-", i), nil, ""}).Start(open, targets, time.Hour); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -215,4 +215,79 @@ func (leasedSource) Measure() string { return procmem.MeasurePSS }
 func (leasedSource) Close() error    { return nil }
 func (leasedSource) Read(context.Context, []procmem.Target) (procmem.Reading, error) {
 	return procmem.Reading{At: time.Now(), Usages: []procmem.Usage{{}}}, nil
+}
+
+// A daemon that stops waits for a sampler whose lease's end is closing it.
+func TestMemorySampler_StopWaitsForALeasesEnd(t *testing.T) {
+	env := newTestEnv(t, 0)
+	closing, all, lease := make(chan struct{}, 1), make(chan struct{}), make(chan struct{})
+	targets := []procmem.LabeledTarget{{Target: procmem.Target{AppID: "a"}, Label: "a"}}
+	open := func() (procmem.Source, error) { return meetingSource{closing: closing, all: all}, nil }
+	if _, err := (memoryView{env.s, "mock-1", lease, ""}).Start(open, targets, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	close(lease)
+	<-closing
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		env.s.endMemorySamplers()
+	}()
+	select {
+	case <-ended:
+		t.Error("the stop did not wait")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(all)
+	<-ended
+	if len(env.s.memoryClosing) != 0 || holds(env.s) != 0 {
+		t.Errorf("%d closing, %d holds", len(env.s.memoryClosing), holds(env.s))
+	}
+}
+
+// Another AVD on the same serial neither sees nor keeps the last one's
+// sampler; the same AVD does, and so does one whose name is not known.
+func TestMemorySampler_AnotherEmulatorOnTheSerial(t *testing.T) {
+	env := newTestEnv(t, 0)
+	open := func() (procmem.Source, error) { return leasedSource{}, nil }
+	targets := []procmem.LabeledTarget{{Target: procmem.Target{AppID: "a"}, Label: "a"}}
+	view := func(avd string) memoryView { return memoryView{env.s, "emulator-5554", nil, avd} }
+	one, err := view("avd:One").Start(open, targets, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, same := range []string{"avd:One", ""} {
+		view(same).endOthers()
+		if view(same).Sampler() != one || !one.Summary().Running {
+			t.Errorf("%q lost its sampler", same)
+		}
+	}
+	two := view("avd:Two")
+	if two.Sampler() != nil {
+		t.Error("another emulator sees the sampler")
+	}
+	two.endOthers()
+	if one.Summary().Running || len(env.s.memorySlots) != 0 || holds(env.s) != 0 {
+		t.Errorf("it was left running, %d holds", holds(env.s))
+	}
+}
+
+// A sampler that a session starts while its device is being deleted ends too.
+func TestMemorySampler_StartedDuringTheDelete(t *testing.T) {
+	env := newTestEnv(t, 0)
+	env.attach("mock-1")
+	a := env.s.getAttached("mock-1")
+	cleanup := a.cleanup
+	a.cleanup = func() { // runs as the driver closes
+		open := func() (procmem.Source, error) { return leasedSource{}, nil }
+		targets := []procmem.LabeledTarget{{Target: procmem.Target{AppID: "a"}, Label: "a"}}
+		if _, err := (memoryView{env.s, "mock-1", a.lease, ""}).Start(open, targets, time.Hour); err != nil {
+			t.Error(err)
+		}
+		cleanup()
+	}
+	env.s.DetachForStop("mock-1")
+	if len(env.s.memorySlots) != 0 || holds(env.s) != 0 {
+		t.Errorf("%d samplers left, %d holds", len(env.s.memorySlots), holds(env.s))
+	}
 }

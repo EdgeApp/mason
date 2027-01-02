@@ -195,6 +195,8 @@ type Server struct {
 	// memorySlots holds the devices' memory samplers (memorysamplers.go).
 	memoryMu    sync.Mutex
 	memorySlots map[string]*memorySlot
+	// memoryClosing are those that are no device's any more and not closed yet.
+	memoryClosing map[*memorySlot]bool
 
 	mu       sync.Mutex
 	attached map[string]*attached
@@ -1023,11 +1025,12 @@ func (s *Server) handleStopDevice(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, Envelope{OK: true})
 }
 
-// DetachForStop ends the memory sampler and closes the driver on a device
-// about to be stopped or deleted, if this daemon holds them.
+// DetachForStop closes the driver and ends the memory sampler on a device
+// about to be stopped or deleted, if this daemon holds them. The driver
+// goes first: its session may be starting a sampler.
 func (s *Server) DetachForStop(id string) {
-	s.endMemorySampler(id, nil)
 	s.detachDriver(id)
+	s.endMemorySampler(id, nil)
 }
 
 func (s *Server) detachDriver(id string) {

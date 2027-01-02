@@ -71,9 +71,9 @@ func TestSampler_ReadingsAndSummary(t *testing.T) {
 			r.Usages = []Usage{one(), one(9)} // not running
 		case 5:
 			r.Usages = []Usage{one(3, 4, 5), one(9, 10)} // started again; a second process
-		case 6:
+		case 7:
 			r.Usages = []Usage{one(3), one(9)}
-			close(done)
+			close(done) // the sixth is kept: a stop drops the reading it interrupts
 		default:
 			r.Usages = []Usage{one(3), one(9)}
 		}
