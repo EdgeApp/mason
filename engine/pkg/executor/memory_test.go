@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -69,6 +70,31 @@ func TestGetMemory_Variables(t *testing.T) {
 	}
 	if want := "com.var com.var p1 p2 p3"; strings.Join(got, " ") != want {
 		t.Errorf("read %q, want %s", got, want)
+	}
+}
+
+// A value that looks like a variable is taken as it is, once, in a flow's
+// own steps too.
+func TestMemorySteps_ExpandOnce(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	d := &readingDriver{read: func(ts []procmem.Target) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, ts[0].Process)
+	}}
+	s := deviceSession(t, d, SessionConfig{Env: map[string]string{"P": "${Q}", "Q": "twice"}})
+	f := mustFlow(t, "appId: a.b\n---\n- getMemory: {process: '${P}'}\n- startMemorySampler: {targets: [{process: '${P}', label: x}]}\n- stopMemorySampler\n")
+	if out := s.RunTestFlow(context.Background(), f, TestFlowOptions{Artifacts: ArtifactNever, Env: map[string]string{"P": "${Q}", "Q": "twice"}}); !out.Success {
+		t.Fatalf("%+v", out)
+	}
+	if label := s.fr.ownMemory.Sampler().Summary().Targets["x"]; label.Process != "${Q}" {
+		t.Errorf("the sampler reads %q", label.Process)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) == 0 || got[0] != "${Q}" {
+		t.Errorf("read %q", got)
 	}
 }
 

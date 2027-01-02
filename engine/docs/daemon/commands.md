@@ -2586,7 +2586,7 @@ await m.startMemorySampler({ … })
 | `label` | `string` |  |
 | `timeout` | `number` |  |
 | `platform` | `string` | Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). |
-| `targets` | `unknown` | What to read: 1 to 16 of {appId, process, label} |
+| `targets` | `MemoryTarget[]` | What to read: 1 to 16 of {appId, process, label} |
 | `intervalMs` | `number` | Milliseconds from one reading to the next (default 1000, 1000 to 60000) |
 
 ## `startRecording`
