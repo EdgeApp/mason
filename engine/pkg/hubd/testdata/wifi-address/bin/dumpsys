@@ -1,0 +1,7 @@
+#!/bin/sh
+# dumpsys lock_settings: the phone has the credential in the file "credential"
+# (PIN, …), or none.
+[ "$1" = lock_settings ] || exit 1
+echo 'User State:'
+echo '  User 0'
+echo "    CredentialType: $(/bin/cat "$STUB_PHONE/credential" 2>/dev/null || echo NONE)"

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -383,5 +384,34 @@ func TestConcurrentDeviceWritesHeldFile(t *testing.T) {
 	}
 	if left, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".config-*.tmp")); err != nil || len(left) != 0 {
 		t.Fatalf("temporary files left: %v, %v", left, err)
+	}
+}
+
+// autoRestart is written only to turn it off, and an edit of another field
+// keeps that.
+func TestEditDeviceKeepsAutoRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"hubDevices": [{"id": "A", "autoRestart": false}, {"id": "B", "autoRestart": true}, {"id": "C"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	text := "on the shelf"
+	for _, id := range []string{"A", "B", "C"} {
+		if _, err := UpsertDevice(path, id, DeviceFields{Description: &text}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(data), "autoRestart"); n != 1 {
+		t.Errorf("autoRestart is written %d times: %s", n, data)
+	}
+	cfg, err := ParseConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Devices["A"].NoAutoRestart || cfg.Devices["B"].NoAutoRestart || cfg.Devices["C"].NoAutoRestart || cfg.Devices["A"].Description != text {
+		t.Errorf("read back as %+v", cfg.Devices)
 	}
 }
