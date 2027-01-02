@@ -655,6 +655,9 @@ func (l *networkLog) requestSent(s *netSession, ev *cdpNetworkEvent) {
 	}
 	hop := rec.hop()
 	hop.request, hop.seq, hop.time = e, l.next, entryTime(l.now())
+	if m := l.holds.unheardMark(rec.id, rec.url, rec.redirects > 0); m != nil {
+		l.showHold(rec, hop, m)
+	}
 	l.append(rec, e)
 	if rec.gone {
 		return
@@ -813,7 +816,7 @@ func (l *networkLog) loadingFailed(ev *cdpNetworkEvent) {
 		return
 	}
 	canceled := ev.Canceled
-	rec.failed = !canceled
+	rec.failed, rec.canceled = !canceled, canceled
 	l.append(rec, &netEntry{Type: entryFailed, Method: rec.method, ErrorText: ev.ErrorText, Canceled: &canceled,
 		BlockedReason: ev.BlockedReason, Mocked: rec.mocked, Blocked: rec.blocked})
 	l.finish(rec)

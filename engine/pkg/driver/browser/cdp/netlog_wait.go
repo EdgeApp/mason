@@ -44,7 +44,7 @@ func (m *requestMatch) match(rec *netRecord, e *netEntry, seq int64) bool {
 // watchSignal is what every watch has: a channel that says to look again.
 type watchSignal struct {
 	changed chan struct{}
-	over    error // why no more comes: the log or the tab ended
+	stopped error // why no more comes: the log or the tab ended
 }
 
 func newWatchSignal() watchSignal { return watchSignal{changed: make(chan struct{}, 1)} }
@@ -60,8 +60,8 @@ func (w *watchSignal) endedFor(tab, mine *netTab, why error) bool {
 	if tab != nil && tab != mine {
 		return false
 	}
-	if w.over == nil {
-		w.over = why
+	if w.stopped == nil {
+		w.stopped = why
 		w.signal()
 	}
 	return true
@@ -82,6 +82,7 @@ func (w *requestWatch) recorded(rec *netRecord, e *netEntry) {
 	}
 }
 func (w *requestWatch) flight(*netRecord, bool) {}
+func (w *requestWatch) over(*netRecord, bool)   {}
 func (w *requestWatch) ended(tab *netTab, why error) bool {
 	return w.endedFor(tab, w.tab, why)
 }
@@ -92,7 +93,7 @@ func (l *networkLog) watchRequest(target, url, method string, since int64) *requ
 	defer l.mu.Unlock()
 	tab, over := l.watchedTab(target)
 	w := &requestWatch{watchSignal: newWatchSignal(), requestMatch: requestMatch{tab, url, method, since}}
-	w.over = over
+	w.stopped = over
 	for _, e := range l.from(since) {
 		w.recorded(e.rec, e)
 	}
@@ -136,7 +137,7 @@ func (l *networkLog) watchResponse(m requestMatch, target, outcome string, body 
 	tab, over := l.watchedTab(target)
 	m.tab = tab
 	w := &responseWatch{watchSignal: newWatchSignal(), requestMatch: m, log: l, outcome: outcome, body: body, start: l.next}
-	w.over = over
+	w.stopped = over
 	if m.since > 0 {
 		for _, e := range l.from(m.since) {
 			w.look(e.rec, e, false)
@@ -238,6 +239,8 @@ func (w *responseWatch) flight(rec *netRecord, in bool) {
 	}
 }
 
+func (w *responseWatch) over(*netRecord, bool) {}
+
 // ended takes the answer if it is whole by now, though the headers told apart
 // may not be in. The entries can change after this.
 func (w *responseWatch) ended(tab *netTab, why error) bool {
@@ -280,7 +283,7 @@ func (w *responseWatch) settle(rec *netRecord, hop *netHop, e *netEntry) {
 func (w *responseWatch) state(last bool) (request, answer *netEntry, again time.Duration, over error) {
 	w.log.mu.Lock()
 	defer w.log.mu.Unlock()
-	if w.over == nil && w.whole() {
+	if w.stopped == nil && w.whole() {
 		if !last && (!w.hop.gotRequest || !w.hop.gotResponse) {
 			again = max(0, extraInfoWait-w.log.now().Sub(w.matched))
 		}
@@ -288,7 +291,7 @@ func (w *responseWatch) state(last bool) (request, answer *netEntry, again time.
 			w.settle(w.rec, w.hop, w.response)
 		}
 	}
-	return w.request, w.answer, again, w.over
+	return w.request, w.answer, again, w.stopped
 }
 
 // missing says what did not come, and which matching requests failed.
@@ -426,7 +429,7 @@ func (d *Driver) waitForRequestSince(step *flow.WaitForRequestStep) *core.Comman
 		d.netlog.mu.Lock()
 		defer d.netlog.mu.Unlock()
 		found = w.found
-		return found != nil, w.over, 0
+		return found != nil, w.stopped, 0
 	})
 	switch {
 	case err == errNetworkWait:
