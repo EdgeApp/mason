@@ -384,7 +384,7 @@ func (s *instruments) measure(targets []Target) Reading {
 		}
 		return owner[p.coalition]
 	}
-	picked := pick(targets, procs, func(p iosProc) int { return p.pid }, func(t Target, p iosProc) bool {
+	picked := pick(0, targets, procs, func(p iosProc) int { return p.pid }, func(t Target, p iosProc) bool {
 		return (t.Process == "" || p.name == t.Process) && (t.AppID == "" || appOf(p) == t.AppID)
 	})
 	measured := map[int]Process{}

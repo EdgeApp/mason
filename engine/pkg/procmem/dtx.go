@@ -40,11 +40,18 @@ type dtxMessage struct {
 	payload any
 }
 
+// dtxKey tells messages apart: each side numbers its own, and a reply has
+// the id of its request.
+type dtxKey struct {
+	id, conversation uint32
+	channel          int32
+}
+
 // dtxConn is a connection to dtservicehub. read belongs to one goroutine;
 // the rest is safe for concurrent use.
 type dtxConn struct {
 	conn  net.Conn
-	frags map[uint32][]byte // messages that come in several parts, by id
+	frags map[dtxKey][]byte // messages that come in several parts
 
 	mu      sync.Mutex
 	nextID  int
@@ -53,7 +60,7 @@ type dtxConn struct {
 }
 
 func newDTX(c net.Conn) *dtxConn {
-	return &dtxConn{conn: c, frags: map[uint32][]byte{}, waiting: map[uint32]chan dtxMessage{}}
+	return &dtxConn{conn: c, frags: map[dtxKey][]byte{}, waiting: map[uint32]chan dtxMessage{}}
 }
 
 // serve reads until the connection ends, hands replies to their callers
@@ -99,11 +106,12 @@ func (c *dtxConn) read() (dtxMessage, error) {
 		}
 		part, parts, size := le.Uint16(h[8:]), le.Uint16(h[10:]), le.Uint32(h[12:])
 		id, conversation, channel := le.Uint32(h[16:]), le.Uint32(h[20:]), int32(le.Uint32(h[24:]))
+		key := dtxKey{id, conversation, channel}
 		if size > dtxMaxMessage {
 			return dtxMessage{}, fmt.Errorf("a DTX message of %d bytes", size)
 		}
 		if parts > 1 && part == 0 { // the first part is a header that announces the others
-			c.frags[id] = nil
+			c.frags[key] = nil
 			continue
 		}
 		body := make([]byte, size)
@@ -111,15 +119,15 @@ func (c *dtxConn) read() (dtxMessage, error) {
 			return dtxMessage{}, err
 		}
 		if parts > 1 {
-			body = append(c.frags[id], body...)
+			body = append(c.frags[key], body...)
 			if len(body) > dtxMaxMessage {
 				return dtxMessage{}, fmt.Errorf("a DTX message of over %d bytes", dtxMaxMessage)
 			}
 			if part < parts-1 {
-				c.frags[id] = body
+				c.frags[key] = body
 				continue
 			}
-			delete(c.frags, id)
+			delete(c.frags, key)
 		}
 		if le.Uint32(h[28:]) == 1 {
 			ack := dtx.BuildAckMessage(dtx.Message{Identifier: int(id), ConversationIndex: int(conversation), ChannelCode: int(channel)})

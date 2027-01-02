@@ -577,3 +577,56 @@ func TestInstruments_ValuesDuringAList(t *testing.T) {
 		t.Errorf("the same values were read twice: %v", err)
 	}
 }
+
+// Every process is in memory already, so none is left out.
+func TestInstruments_ManyProcesses(t *testing.T) {
+	p, s := newFakePhone(t)
+	p.answerApps(app(100, "com.example.app"))
+	go func() {
+		<-p.started
+		rows := [][]any{row(100, "Example", 50, 8, 4, 1)}
+		for i := range 40 {
+			priority := 4
+			if i == 39 {
+				priority = 31
+			}
+			rows = append(rows, row(10+i, webContent, 1, 7, priority, 1))
+		}
+		p.table(nil, rows...)
+	}()
+	u := read(t, s, allPages, myApp)
+	if pages := u[0]; len(pages.Processes) != 40 || pages.More != 0 || pages.Processes[0].PID != 49 {
+		t.Errorf("%d processes, %d more", len(pages.Processes), pages.More)
+	}
+	if u[1].Bytes != 50<<20 || u[1].More != 0 {
+		t.Errorf("the second target: %+v", u[1])
+	}
+}
+
+// A reply and a message of the device may have one id, and their parts may
+// come mixed.
+func TestDTX_MixedParts(t *testing.T) {
+	reply := dtxBytes(5, 1, 1, 3, archive(t, "reply"), false, true)
+	message := dtxBytes(5, 0, -1, 1, archive(t, "message"), false, true)
+	mine, theirs := net.Pipe()
+	defer mine.Close()
+	// Each is a header, then two halves with a header of their own.
+	parts := func(b []byte) [3][]byte {
+		n := dtxHeaderLen + int(binary.LittleEndian.Uint32(b[dtxHeaderLen+12:]))
+		return [3][]byte{b[:dtxHeaderLen], b[dtxHeaderLen : dtxHeaderLen+n], b[dtxHeaderLen+n:]}
+	}
+	a, b := parts(reply), parts(message)
+	go func() {
+		for i := range a {
+			_, _ = theirs.Write(a[i])
+			_, _ = theirs.Write(b[i])
+		}
+	}()
+	c := newDTX(mine)
+	for _, want := range []string{"reply", "message"} {
+		m, err := c.read()
+		if err != nil || m.payload != want {
+			t.Fatalf("%s: %+v, %v", want, m, err)
+		}
+	}
+}

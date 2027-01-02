@@ -232,7 +232,8 @@ func (c *countedConn) Close() error {
 
 // DialDeviceService connects to one of a device's services through its
 // CoreDevice tunnel (iOS and tvOS 17 or later). With bringUp, when there
-// is no tunnel, it asks devicectl to bring one up and looks once more. The
+// is no tunnel, it asks devicectl to bring one up and looks once more, and
+// a known directory whose port refuses is read again. The
 // bytes on the connection are the service's own.
 func DialDeviceService(ctx context.Context, udid, name string, bringUp bool) (net.Conn, error) {
 	return dialNamed(ctx, tunnelDialer, udid, name, bringUp)
@@ -242,7 +243,7 @@ func dialNamed(ctx context.Context, d dialer, udid, name string, bringUp bool) (
 	t := tunnelsOf(d)
 	var conn net.Conn
 	dial := func() error {
-		return t.through(ctx, listEndpoints, udid, name, false, func(dir knownDirectory) (err error) {
+		return t.through(ctx, listEndpoints, udid, name, bringUp, func(dir knownDirectory) (err error) {
 			conn, err = t.dial(ctx, dir, name)
 			return err
 		})

@@ -63,16 +63,31 @@ func TestDialNamed_BesideAnOpenConnection(t *testing.T) {
 			t.Fatalf("gone: %v", err)
 		}
 	}
-	// B's service starts refusing: no handshake, however often.
-	_ = b.Close()
+	// B's service starts refusing: no handshake beside the open connection,
+	// however often, and none for a dial that connects again.
 	d.on("["+tunnelB+"]:50001", nil)
 	for range 5 {
 		if _, err := dialNamed(context.Background(), d, otherUDID, hub, true); err == nil {
 			t.Fatal("dialed a refusing service")
 		}
 	}
+	_ = b.Close()
+	if _, err := dialNamed(context.Background(), d, otherUDID, hub, false); err == nil {
+		t.Fatal("dialed a refusing service")
+	}
 	if d.dialsTo(dirA) != 1 || d.dialsTo(dirB) != 1 {
 		t.Errorf("handshakes: A %d, B %d", d.dialsTo(dirA), d.dialsTo(dirB))
+	}
+	// With nothing open, a first dial finds the port the service moved to.
+	hs := handshakeFor(t, otherUDID, "49282")
+	hs.Body["Services"].(map[string]any)[hub] = map[string]any{"Port": "50002"}
+	serveDirectory(t, d, dirB, hs)
+	d.on("["+tunnelB+"]:50002", func(net.Conn) {})
+	for range 2 {
+		mustDial(t, d, otherUDID).Close()
+	}
+	if d.dialsTo(dirB) != 2 {
+		t.Errorf("%d handshakes with B", d.dialsTo(dirB))
 	}
 }
 
