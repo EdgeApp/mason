@@ -2683,144 +2683,34 @@ func labelSuffix(label string) string {
 // Network Interception
 // ============================================
 
-// networkMock describes a single mock rule for intercepted requests.
-type networkMock struct {
-	URLPattern string
-	Method     string // empty = match all methods
-	Status     int
-	Headers    map[string]string
-	Body       string
-}
-
-// mockNetwork adds a mock rule and enables Fetch interception.
+// mockNetwork adds a mock rule and turns interception on in the current tab.
 func (d *Driver) mockNetwork(step *flow.MockNetworkStep) *core.CommandResult {
 	if step.URL == "" {
 		return errorResult(fmt.Errorf("mockNetwork: url is required"), "")
 	}
 
-	mock := networkMock{
-		URLPattern: step.URL,
-		Method:     strings.ToUpper(step.Method),
-		Status:     step.Response.Status,
-		Headers:    step.Response.Headers,
-		Body:       step.Response.Body,
-	}
-	if mock.Status == 0 {
-		mock.Status = 200
-	}
-
-	d.networkMu.Lock()
-	d.networkMocks = append(d.networkMocks, mock)
-	d.networkMu.Unlock()
-
-	if err := d.enableFetchInterception(); err != nil {
+	// maestro-d: fetch.go
+	mock := &networkMock{pattern: step.URL, method: step.Method, answer: newCannedAnswer(step.Response)}
+	if err := d.fetch.mock(d.page.GetContext(), string(d.page.SessionID), mock); err != nil {
 		return errorResult(fmt.Errorf("mockNetwork: %w", err), "")
 	}
 
-	return successResult(fmt.Sprintf("Mocked %s %s → %d", step.Method, step.URL, mock.Status), nil)
+	return successResult(fmt.Sprintf("Mocked %s %s → %d", step.Method, step.URL, mock.answer.status), nil)
 }
 
-// blockNetwork adds URL patterns to block and enables Fetch interception.
+// blockNetwork adds URL patterns to block and turns interception on in the
+// current tab.
 func (d *Driver) blockNetwork(step *flow.BlockNetworkStep) *core.CommandResult {
 	if len(step.Patterns) == 0 {
 		return errorResult(fmt.Errorf("blockNetwork: no patterns provided"), "")
 	}
 
-	d.networkMu.Lock()
-	d.networkBlocks = append(d.networkBlocks, step.Patterns...)
-	d.networkMu.Unlock()
-
-	if err := d.enableFetchInterception(); err != nil {
+	// maestro-d: fetch.go
+	if err := d.fetch.block(d.page.GetContext(), string(d.page.SessionID), &networkBlock{patterns: step.Patterns}); err != nil {
 		return errorResult(fmt.Errorf("blockNetwork: %w", err), "")
 	}
 
 	return successResult(fmt.Sprintf("Blocking %d URL pattern(s)", len(step.Patterns)), nil)
-}
-
-// enableFetchInterception enables CDP Fetch domain and starts the interception handler.
-// Safe to call multiple times — only enables once.
-func (d *Driver) enableFetchInterception() error {
-	d.networkMu.Lock()
-	alreadyEnabled := d.fetchEnabled
-	d.fetchEnabled = true
-	d.networkMu.Unlock()
-
-	if alreadyEnabled {
-		return nil
-	}
-
-	// Enable Fetch domain — intercept all requests
-	if err := (proto.FetchEnable{}).Call(d.page); err != nil {
-		return fmt.Errorf("failed to enable Fetch domain: %w", err)
-	}
-
-	// Start background handler for intercepted requests
-	go d.page.EachEvent(func(e *proto.FetchRequestPaused) bool {
-		d.handleInterceptedRequest(e)
-		select {
-		case <-d.stopCh:
-			return true // stop on driver close
-		default:
-			return false // keep listening
-		}
-	})()
-
-	return nil
-}
-
-// handleInterceptedRequest processes an intercepted request against mocks and blocks.
-func (d *Driver) handleInterceptedRequest(e *proto.FetchRequestPaused) {
-	url := e.Request.URL
-	method := e.Request.Method
-
-	d.networkMu.Lock()
-	mocks := make([]networkMock, len(d.networkMocks))
-	copy(mocks, d.networkMocks)
-	blocks := make([]string, len(d.networkBlocks))
-	copy(blocks, d.networkBlocks)
-	d.networkMu.Unlock()
-
-	// Check blocks first
-	for _, pattern := range blocks {
-		if matchURLPattern(url, pattern) {
-			d.netlog.mark(string(e.NetworkID), url, e.RedirectedRequestID != "", false, true) // maestro-d: netlog.go
-			_ = (proto.FetchFailRequest{
-				RequestID:   e.RequestID,
-				ErrorReason: proto.NetworkErrorReasonBlockedByClient,
-			}).Call(d.page)
-			return
-		}
-	}
-
-	// Check mocks
-	for _, mock := range mocks {
-		if !matchURLPattern(url, mock.URLPattern) {
-			continue
-		}
-		if mock.Method != "" && mock.Method != method {
-			continue
-		}
-
-		// Build response headers
-		var headers []*proto.FetchHeaderEntry
-		for k, v := range mock.Headers {
-			headers = append(headers, &proto.FetchHeaderEntry{Name: k, Value: v})
-		}
-
-		d.netlog.mark(string(e.NetworkID), url, e.RedirectedRequestID != "", true, false) // maestro-d: netlog.go
-		_ = (proto.FetchFulfillRequest{
-			RequestID:       e.RequestID,
-			ResponseCode:    mock.Status,
-			ResponseHeaders: headers,
-			Body:            []byte(mock.Body),
-		}).Call(d.page)
-		return
-	}
-
-	// No match — continue request normally
-	_ = (proto.FetchContinueRequest{
-		RequestID: e.RequestID,
-	}).Call(d.page)
 }
 
 // setNetworkConditions emulates network throttling or offline mode.
@@ -2909,23 +2799,15 @@ func (d *Driver) waitForRequest(step *flow.WaitForRequestStep) (result *core.Com
 	}
 }
 
-// clearNetworkMocks disables Fetch interception and clears all mocks and blocks.
+// clearNetworkMocks clears all mocks and blocks, turns interception off in
+// every tab, and resets the network conditions.
 func (d *Driver) clearNetworkMocks() *core.CommandResult {
+	d.fetch.clear(d.page.GetContext()) // maestro-d: fetch.go
+
 	d.emulationMu.Lock() // maestro-d: before networkMu (network.go)
 	defer d.emulationMu.Unlock()
 	d.networkMu.Lock()
 	defer d.networkMu.Unlock()
-	d.networkMocks = nil
-	d.networkBlocks = nil
-	wasFetchEnabled := d.fetchEnabled
-	d.fetchEnabled = false
-
-	if wasFetchEnabled {
-		if err := (proto.FetchDisable{}).Call(d.page); err != nil {
-			log.Printf("[browser] clearNetworkMocks: failed to disable Fetch: %v", err)
-		}
-	}
-
 	// Reset network conditions to default
 	if err := d.applyNetworkConditions(d.page, proto.NetworkEmulateNetworkConditions{
 		Offline:            false,

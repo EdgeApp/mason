@@ -117,6 +117,12 @@ func (l *logBuffer) count(s string) int {
 	return strings.Count(l.b.String(), s)
 }
 
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 func captureLog(t *testing.T) *logBuffer {
 	t.Helper()
 	l := &logBuffer{}

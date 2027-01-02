@@ -13,7 +13,8 @@ package cdp
 // goroutine reads the events in arrival order and hands those of the
 // recorder's sessions to the recorder: go-rod would copy each to every
 // subscriber of every tab. That goroutine makes no CDP call, because the
-// replies come through the same reader.
+// replies come through the same reader. The same goroutine hands the paused
+// requests to the interceptor (fetch.go).
 
 import (
 	"context"
@@ -60,6 +61,7 @@ type recordingClient struct {
 	postingClient
 	events chan *rodcdp.Event
 	rec    atomic.Pointer[networkRecorder]
+	fetch  atomic.Pointer[interceptor]
 	tap    *devtoolsTap // under the client (devtools_tap.go)
 	mice   *mousePlaces // pointerhold.go
 }
@@ -69,6 +71,9 @@ func newRecordingClient(real postingClient) *recordingClient {
 	go func() {
 		defer close(c.events)
 		for e := range real.Event() {
+			if i := c.fetch.Load(); i != nil && i.take(e) {
+				continue
+			}
 			if r := c.rec.Load(); r == nil || !r.take(e) {
 				c.events <- e
 			}
@@ -100,7 +105,8 @@ func (c *recordingClient) Call(ctx context.Context, sessionID, method string, pa
 	return res, err
 }
 
-// Event is what go-rod reads: every event but the recorder's sessions'.
+// Event is what go-rod reads: every event but the recorder's sessions' and the
+// interceptor's pauses.
 func (c *recordingClient) Event() <-chan *rodcdp.Event { return c.events }
 
 // netSession is one recorded CDP session.

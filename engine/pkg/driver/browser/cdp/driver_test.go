@@ -4483,11 +4483,11 @@ func TestClearNetworkMocks(t *testing.T) {
 	}
 
 	// Verify mocks are cleared
-	d.networkMu.Lock()
-	mockCount := len(d.networkMocks)
-	blockCount := len(d.networkBlocks)
-	fetchEnabled := d.fetchEnabled
-	d.networkMu.Unlock()
+	d.fetch.mu.Lock()
+	mockCount := len(d.fetch.mocks)
+	blockCount := len(d.fetch.blocks)
+	fetchEnabled := d.fetch.sessions[string(d.page.SessionID)].rules
+	d.fetch.mu.Unlock()
 
 	if mockCount != 0 {
 		t.Errorf("expected 0 mocks, got %d", mockCount)
@@ -4496,7 +4496,7 @@ func TestClearNetworkMocks(t *testing.T) {
 		t.Errorf("expected 0 blocks, got %d", blockCount)
 	}
 	if fetchEnabled {
-		t.Error("expected fetchEnabled to be false")
+		t.Error("expected interception to be off")
 	}
 
 	// Fetch should now get real response (fetch domain re-enabled on next mock)
