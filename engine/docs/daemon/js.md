@@ -261,7 +261,12 @@ simulator.
 The commands that answer data resolve a `StepResult` whose `data` is
 typed by the exported result types: `keyboardVisible()` gives
 `KeyboardVisibleResult` (`{visible, state?, frame?, bottomInset?}`;
-`state`, `frame` and `bottomInset` on Android only), `startSampler(kind)` gives
+`state`, `frame` and `bottomInset` on Android only), `getMemory(appId)` gives
+`MemoryResult` (`{platform, measure, at, readMs, running, bytes, processes}`,
+see [rest.md](rest.md)), `startMemorySampler({ targets })`,
+`getMemorySamples({ since })` and `stopMemorySampler()` give
+`MemorySamplerStarted`, `MemorySamples` and `MemorySamplerSummary`,
+`startSampler(kind)` gives
 `SamplerStarted` and `stopSampler(kind)` `SamplerResult` (`{kind, unit,
 appId, intervalMs, durationMs, count, min, max, mean, samples}`), `setTextSize(size)` and
 `resetTextSize()` give `TextSizeResult` (`{size, previous, scope, appId?}`;

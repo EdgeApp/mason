@@ -18,8 +18,8 @@ package daemon
 // maestro-d: the outcomes of all devices together keep at most 64 MB of
 // bodies (a network log read may answer 8 MB). Past that the oldest large
 // ones go first. A request whose body went is still not run again: its
-// retry answers INTERRUPTED. Only a getNetworkLog, which changes nothing,
-// is forgotten whole, so its retry reads again.
+// retry answers INTERRUPTED. Only a getNetworkLog or a getMemorySamples,
+// which change nothing, is forgotten whole, so its retry reads again.
 
 import (
 	"bytes"
@@ -340,7 +340,8 @@ func (s *Server) Idempotent(h http.HandlerFunc) http.HandlerFunc {
 			e.replay(w)
 			return
 		}
-		e.rerun = strings.HasSuffix(r.URL.Path, "/commands/getNetworkLog") // maestro-d: it only reads
+		// maestro-d: these only read
+		e.rerun = strings.HasSuffix(r.URL.Path, "/commands/getNetworkLog") || strings.HasSuffix(r.URL.Path, "/commands/getMemorySamples")
 		caller := CallerFrom(r.Context())
 		logger.Info("request %s %s %s: executing (caller %s)", id, r.Method, r.URL.Path, DescribeCaller(caller))
 		tw := &teeWriter{w: w, status: http.StatusOK}

@@ -707,6 +707,8 @@ func tsType(goType string) string {
 		return "ScreenshotRegions"
 	case "TouchEmulation", "SafeAreaInsets": // maestro-d
 		return goType
+	case "[]MemoryTarget": // maestro-d
+		return "MemoryTarget[]"
 	case "map[string]string":
 		return "Record<string, string>"
 	case "[]string":
@@ -817,7 +819,7 @@ func renderGoSource(cmds []Command) []byte {
 func renderTS(cmds []Command, types string) []byte {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "// %s\n\n", header)
-	fmt.Fprintf(&b, "import type { AIThresholds, Condition, DeviceEmulationKey, DeviceMediaFeaturesInput, NetworkLogEntryType, SafeAreaInsets, ScreenshotRegions, Selector, Step, TouchEmulation, WithVariable } from '%s'\n\n", types)
+	fmt.Fprintf(&b, "import type { AIThresholds, Condition, DeviceEmulationKey, DeviceMediaFeaturesInput, MemoryTarget, NetworkLogEntryType, SafeAreaInsets, ScreenshotRegions, Selector, Step, TouchEmulation, WithVariable } from '%s'\n\n", types)
 	for _, c := range cmds {
 		tn := paramsTypeName(c.Name)
 		if c.Doc != "" {

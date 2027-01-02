@@ -280,7 +280,8 @@ func isStepType(key string) bool {
 		StepStopRecording, StepAddMedia, StepRemoveMedia, StepPressKey, StepWaitForAnimationToEnd,
 		StepDefineVariables, StepDragAndDrop,
 		StepSetTrafficShape, StepResetTrafficShape, // maestro-d
-		StepSetStatusBar, StepKeyboardVisible, StepStartSampler, StepStopSampler, // maestro-d
+		StepSetStatusBar, StepKeyboardVisible, StepStartSampler, StepStopSampler, StepGetMemory,
+		StepStartMemorySampler, StepGetMemorySamples, StepStopMemorySampler, // maestro-d
 		StepSetDisplayDensity, StepResetDisplayDensity, // maestro-d
 		StepSetTextSize, StepResetTextSize, // maestro-d
 		StepSetDeviceEmulation, StepResetDeviceEmulation, StepGetDeviceEmulation, // maestro-d
@@ -718,6 +719,40 @@ func decodeStep(stepType StepType, valueNode *yaml.Node, sourcePath string) (Ste
 
 	case StepKeyboardVisible: // maestro-d (device_steps.go)
 		return &KeyboardVisibleStep{BaseStep: BaseStep{StepType: stepType}}, nil
+
+	case StepGetMemory: // maestro-d (device_steps.go)
+		var s GetMemoryStep
+		if valueNode.Kind == yaml.ScalarNode {
+			s.AppID = valueNode.Value
+		} else if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
+
+	case StepStartMemorySampler: // maestro-d (device_steps.go)
+		var s StartMemorySamplerStep
+		if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
+
+	case StepGetMemorySamples: // maestro-d (device_steps.go)
+		var s GetMemorySamplesStep
+		if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
+
+	case StepStopMemorySampler: // maestro-d (device_steps.go)
+		var s StopMemorySamplerStep
+		if err := valueNode.Decode(&s); err != nil {
+			return nil, wrapParseError(sourcePath, valueNode.Line, err)
+		}
+		s.StepType = stepType
+		return &s, nil
 
 	case StepStartSampler: // maestro-d (device_steps.go)
 		var s StartSamplerStep

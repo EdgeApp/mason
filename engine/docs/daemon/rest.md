@@ -1306,6 +1306,104 @@ the session ends, a simulator gets its starting size back and a physical
 iPhone's app is terminated, never relaunched. Android, the browser, the
 computer device and tvOS answer `UNSUPPORTED`.
 
+**Memory.** `getMemory` (`{"appId", "process"}`) reads the memory of an app's
+or a named process's processes once, with the platform's own measure. It
+restarts and stops nothing:
+
+```json
+{ "platform": "android", "measure": "pss", "at": "2027-01-02T09:30:00.123Z", "readMs": 640,
+  "running": true, "bytes": 217174016,
+  "processes": [ { "pid": 4073, "name": "com.example.app", "appId": "com.example.app", "bytes": 217174016,
+    "breakdown": { "javaHeap": 37085184, "nativeHeap": 56147968, "code": 52727808, "stack": 2457600,
+                   "graphics": 21512192, "privateOther": 13221888, "system": 34021376, "swapPss": 4828160 } } ] }
+```
+
+- `appId` alone is every process of the app, `process` alone every process
+  with exactly that name, both the app's processes with that name; with
+  neither, the app of the flow file the step stands in, else the session's
+  (`USAGE` without one).
+- `bytes` is the sum over `processes`, which come foreground first, then the
+  largest. A target that is not running is no error: `running` is false and
+  `bytes` 0. On Android one reading measures at most 32 processes, for
+  at most 20 s, and counts the rest in `more`.
+- Android (`pss`) reads `dumpsys meminfo --local` of each process, native
+  ones and a browser's page processes included, which does not call into the
+  process, and counts one that gives no total in `more`.
+  An app's processes are those under its uid, whatever `android:process`
+  names them, and the isolated ones named after its package. When packages
+  share a uid (`sharedUid: true`), only those named after the package count.
+  The renderer of a WebView in the app is not among them: it runs under a uid
+  of its own and is named after the WebView's package, such as
+  `com.google.android.webview:sandboxed_process0:…`. Give its full name, as
+  `ps -A -o NAME` prints it, as `process` to read it.
+- iOS and tvOS 17 or later (`footprint`) are read from the device's own
+  process table, which Xcode's Activity Monitor shows too, over the
+  CoreDevice tunnel: about 1.5 s. An app's processes are its own and those
+  that work for it, such as its WebContent processes. `foreground` is true
+  for those that run at the priority of what is on screen, so for
+  `{"appId": "com.apple.mobilesafari", "process":
+  "com.apple.WebKit.WebContent"}` the first process is the one that holds
+  the page in front. It needs Developer Mode and the developer disk image.
+- A simulator (`footprint`) is read from the Mac's own process table. It does
+  not tell which app a process belongs to, so there `appId` is the app's main
+  process alone, without its WebContent processes and extensions, and `appId`
+  with `process` is `UNSUPPORTED`. Read `com.apple.WebKit.WebContent` as
+  `process`: it is every such process of the simulator.
+- The browser, the computer device, cloud devices, Android 7 and older
+  and iOS and tvOS 16 and older answer `UNSUPPORTED`.
+
+**Memory over time.** `startMemorySampler` (`{"targets": [{"appId",
+"process", "label"}], "intervalMs"}`) reads 1 to 16 targets as `getMemory`
+does, every 1000 to 60000 ms (default 1000). The sampler belongs to the
+device and its lease, not to the driver session: a detach, an attach or a
+lost driver leaves it running, and it ends with the lease, when the device
+is stopped and when the daemon stops. One that a flow of `maestro-d test`
+starts ends with that flow. One runs per device; a second start is `USAGE`.
+
+`getMemorySamples` (`{"since": 0, "limit": 500}`) answers the readings after
+`since`, oldest first, while it goes on and after it stopped:
+
+```json
+{ "samples": [ { "seq": 1, "at": "2027-01-02T09:30:01.010Z", "readMs": 12,
+      "targets": { "page": { "bytes": 96207960, "processes": [ { "pid": 360, "bytes": 96207960, "foreground": true } ] } } },
+    { "seq": 2, "at": "2027-01-02T09:30:04.512Z", "error": "no new values from the device" } ],
+  "next": 2, "more": false, "running": true, "dropped": 0 }
+```
+
+- Pass `next` as the next `since`. One answer holds at most `limit` readings
+  (most 5000) and 4 MB, and the steps of one call 8 MB together; `more` says
+  that there are more already. Each call is a step in the session's report,
+  which is written again with every step: read every minute or so with a
+  `limit` that covers it, not once per reading.
+- `at` is when the values were measured, by the clock of the computer the
+  device is on. A reading that failed is there, with its `error`. A target
+  that was not running has no processes and 0 bytes.
+- `stopMemorySampler` answers the summary: `readings`, `failed`, `dropped`,
+  `longestGapMs` (between two good readings), and for each label `count`
+  (readings that measured all its processes), `partial` (those that left some
+  out, as `more` says, on Android every reading of a target with more
+  than 32 processes), `absent` (not running), and of the readings in
+  `count` alone `restarts`, `min`, `max`, `mean`, `first` and `last`.
+  Stopping again answers the same. The readings stay until the next start or the
+  lease's end; another lease never sees them.
+- A flow of `maestro-d test` can start and read a sampler, but the values
+  these steps and `getMemory` answer go to the caller of the daemon only:
+  a `test` run shows them neither on the console nor in its report. Send the
+  steps as commands of their own (command line, REST or a client) for them.
+- It keeps the newest 20000 readings (5.5 hours at one a second) and 16 MB,
+  and stops after 12 hours (`endedBy: "limit"`).
+- Its cost: Android runs `ps` and then `dumpsys meminfo --local` of each
+  process: on a Pixel 6 Pro 0.4 to 0.5 s a reading for Chrome's four
+  processes and the system UI, and 0.6 to 0.9 s for 16 processes. The device is then left alone for as long as the
+  reading took. iOS and tvOS send their whole process table once, about
+  86 KB, and then once a second the processes that changed, 1 to 25 KB,
+  whatever the targets and the interval, over one connection that stays open. Its services then use at most a fifth of one core of an
+  iPhone 15 Plus, measured with an Activity Monitor recording of Xcode's
+  running beside the sampler. `devicectl` holds the tunnel meanwhile, and
+  after a loss it connects again after 1 s, doubling to 30 s. A simulator
+  takes one `launchctl list` and one `ps` a reading, about 1 s on a busy Mac
+  and none of it in the simulator's apps.
+
 **Samplers.** `startSampler` (`{"kind": "cpu"|"memory"|"frames", "appId",
 "intervalMs"}`) answers `{kind, appId, intervalMs}` and samples in the
 background; `stopSampler` (`{"kind"}`) stops it and answers the same fields

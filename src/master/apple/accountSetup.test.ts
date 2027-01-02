@@ -612,11 +612,12 @@ describe('Apple setup on a master', function () {
       20_000,
       'the teams read',
     )
-    await c.until(
-      () => c.master.master!.appleTeamsInSetup().length === 0,
-      20_000,
-      'the team setups',
-    )
+    // The whole run, as stop() waits for it: between the teams read and the
+    // first team's setup, no team is in setup yet.
+    const running = (
+      c.master.master as unknown as { appleSetups: Set<Promise<void>> }
+    ).appleSetups
+    await c.until(() => running.size === 0, 20_000, 'the team setups')
     await new Promise((resolve) => setTimeout(resolve, 300))
   }
   const distribution = (team: string): CertificateView | undefined =>

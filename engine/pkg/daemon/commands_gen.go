@@ -468,6 +468,22 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 	}},
+	"getMemory": {Name: "getMemory", Scalar: "appId", BareField: "appId", ValueLess: false, Compound: false, FreeForm: false, Doc: "Reads the memory of an app's or a named process's processes once, without restarting or stopping them, and answers {platform, measure, at, readMs, running, bytes, processes: [{pid, name, appId, bytes, foreground, breakdown}]}: the footprint on iOS and tvOS and their simulators, PSS with its breakdown on Android. appId alone is every process of the app, process alone every process with that name, both the app's processes with that name; with neither, the flow file's own app, else the session's. On Android the renderer of a WebView in the app is not among its processes: read it by its own process name. On a simulator appId is the app's main process alone: read its WebContent processes by name. A target that is not running answers running false.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "appId", Type: "string", Doc: "Bundle id or package (default, when process is not given either: the flow file's own app, else the session's)"},
+		{Key: "process", Type: "string", Doc: "Exact process name, e.g. com.apple.WebKit.WebContent"},
+	}},
+	"getMemorySamples": {Name: "getMemorySamples", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Answers the memory sampler's readings after since, oldest first, as {samples: [{seq, at, readMs, targets: {label: {bytes, processes}}} or {seq, at, error}], next, more, running, dropped}, while it goes on and after it stopped. next is the since that reads on from here.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "since", Type: "int64", Doc: "Answer the readings after this sequence number (default 0: from the oldest kept)"},
+		{Key: "limit", Type: "int", Doc: "At most this many readings (default 500, at most 5000)"},
+	}},
 	"getNetworkLog": {Name: "getNetworkLog", Scalar: "output", BareField: "output", ValueLess: false, Compound: false, FreeForm: false, Doc: "Answers the browser session's network log as data {entries, nextSeq, dropped, more?}: every request, response, failure and WebSocket event of its tabs, frames and workers, oldest first. nextSeq is the since that reads on from here; dropped counts entries the log no longer holds. One read answers at most 8 MB, then more is true. entries: false answers a mark: nextSeq one past the newest entry, and no entries. The entries hold credentials as sent. The browser (cdp) only; other drivers answer UNSUPPORTED.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
@@ -1129,6 +1145,14 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "deviceScaleFactor", Type: "float64", Doc: "Device pixels per CSS pixel, above 0 and at most 5 (default: the browser's own)"},
 		{Key: "mobile", Type: "bool", Doc: "Lay pages out as a phone's browser does: the viewport meta tag and overlay scrollbars (default false); touch is setDeviceEmulation's"},
 	}},
+	"startMemorySampler": {Name: "startMemorySampler", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Reads the memory of 1 to 16 targets at an interval, as getMemory does, until stopMemorySampler, and answers {platform, measure, intervalMs, startedAt, targets}. The sampler belongs to the device and its lease, not to the driver session: it goes on through a detach and an attach, and ends with the lease. One runs per device; a start replaces a stopped one and its readings. One that a flow of `test` starts ends with that flow.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
+		{Key: "targets", Type: "[]MemoryTarget", Doc: "What to read: 1 to 16 of {appId, process, label}"},
+		{Key: "intervalMs", Type: "int", Doc: "Milliseconds from one reading to the next (default 1000, 1000 to 60000)"},
+	}},
 	"startRecording": {Name: "startRecording", Scalar: "path", BareField: "path", ValueLess: false, Compound: false, FreeForm: false, Doc: "Starts recording the screen into the session's recordings/<name>.mp4 on the device's host, path naming the file (its directory is dropped). Android and physical iPhones record their screen capture; the browser records its screencast, encoded with FFmpeg. Its data is the file's path relative to the report.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
@@ -1151,6 +1175,12 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 		{Key: "appId", Type: "string", Doc: ""},
+	}},
+	"stopMemorySampler": {Name: "stopMemorySampler", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Ends the memory sampler and answers its summary: {measure, startedAt, intervalMs, running, endedBy, readings, failed, dropped, longestGapMs, targets: {label: {count, partial, absent, restarts, min, max, mean, first, last}}}. The readings stay readable with getMemorySamples until the next start or the lease's end, and stopping again answers the same.", Fields: []FieldSpec{
+		{Key: "optional", Type: "bool", Doc: ""},
+		{Key: "label", Type: "string", Doc: ""},
+		{Key: "timeout", Type: "int", Doc: ""},
+		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 	}},
 	"stopRecording": {Name: "stopRecording", Scalar: "path", BareField: "path", ValueLess: false, Compound: false, FreeForm: false, Doc: "Stops the running recording and saves it; path is ignored. Its data is the file's path relative to the report; on the browser it is {path, durationMs, frames}.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
