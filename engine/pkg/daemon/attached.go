@@ -209,6 +209,8 @@ func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) 
 		},
 	}
 	shaper := s.trafficShaper(id)
+	memory := memoryView{s, id, leaseEnded(ctx), shaper.Alias}
+	memory.endOthers()
 	sc := executor.SessionConfig{
 		Name:           unsafePath.ReplaceAllString(id, "_"),
 		AppID:          cfg.AppID,
@@ -219,6 +221,7 @@ func (s *Server) attachDevice(ctx context.Context, id string, cfg AttachConfig) 
 		ImportEnv:      s.importsEnv(),
 		PassEnv:        s.cfg.PassEnv,
 		TrafficShaper:  shaper,
+		MemorySamplers: memory,
 		AI:             s.aiChecker(attachAI),
 		// A remote caller without shell permission: the session's
 		// JavaScript http reaches none of the host's own addresses.

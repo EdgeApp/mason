@@ -192,6 +192,12 @@ type Server struct {
 	// idemGrace: how long a dropped TCP request waits for its retry.
 	idemGrace time.Duration
 
+	// memorySlots holds the devices' memory samplers (memorysamplers.go).
+	memoryMu    sync.Mutex
+	memorySlots map[string]*memorySlot
+	// memoryClosing are those that are no device's any more and not closed yet.
+	memoryClosing map[*memorySlot]bool
+
 	mu       sync.Mutex
 	attached map[string]*attached
 	// reportUsers counts attached sessions per report directory, so detach
@@ -611,6 +617,7 @@ func (s *Server) shutdown(reason string, mode shutdownMode) error {
 		}
 		s.events.Publish(Event{Type: "daemon.shutdown", Message: reason})
 		s.detachAll()
+		s.endMemorySamplers()
 		s.releaseAllRemote("daemon-exit")
 		s.registry.ShutdownOwned()
 		_ = os.Remove(s.info.SocketPath)
@@ -1001,12 +1008,14 @@ func (s *Server) handleStopDevice(w http.ResponseWriter, r *http.Request) {
 		s.handleDeleteDevice(w, r, id, req.Force)
 		return
 	}
-	// Detach first if we hold it.
-	s.DetachForStop(id)
+	// Detach first if we hold it. The memory sampler ends only once the
+	// device has stopped: a refused stop leaves it its readings.
+	s.detachDriver(id)
 	if err := s.registry.Stop(id, req.Force); err != nil {
 		WriteError(w, WrapErr(CodeDeviceError, err))
 		return
 	}
+	s.endMemorySampler(id, nil)
 	// On a hub, stopping the device ends its lease.
 	if err := s.deviceStopped(r.Context(), false, id); err != nil {
 		WriteError(w, err)
@@ -1016,9 +1025,15 @@ func (s *Server) handleStopDevice(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, Envelope{OK: true})
 }
 
-// DetachForStop closes the driver on a device about to be stopped or
-// deleted, if this daemon holds one.
+// DetachForStop closes the driver and ends the memory sampler on a device
+// about to be stopped or deleted, if this daemon holds them. The driver
+// goes first: its session may be starting a sampler.
 func (s *Server) DetachForStop(id string) {
+	s.detachDriver(id)
+	s.endMemorySampler(id, nil)
+}
+
+func (s *Server) detachDriver(id string) {
 	if a := s.takeAttached(id); a != nil {
 		s.closeAttachment(a)
 	}

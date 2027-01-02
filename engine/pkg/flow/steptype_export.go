@@ -136,6 +136,7 @@ var stepTypeOrder = []StepType{
 	StepPressKey, StepWaitForAnimationToEnd, StepDefineVariables,
 	StepSetTrafficShape, StepResetTrafficShape,
 	StepSetStatusBar, StepKeyboardVisible, StepStartSampler, StepStopSampler, StepGetMemory,
+	StepStartMemorySampler, StepGetMemorySamples, StepStopMemorySampler,
 	StepSetDisplayDensity, StepResetDisplayDensity,
 	StepSetTextSize, StepResetTextSize,
 	StepSetDeviceEmulation, StepResetDeviceEmulation, StepGetDeviceEmulation,
