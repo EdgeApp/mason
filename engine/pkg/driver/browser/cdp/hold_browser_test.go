@@ -6,6 +6,7 @@ package cdp
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -541,5 +542,163 @@ func TestHoldBrowserFrameAndTabs(t *testing.T) {
 	mustPass(t, releaseHold(d, flow.ReleaseNetworkStep{Name: "h"}))
 	if got := fetched(t, first, "/fetched?after"); got != "ok" {
 		t.Errorf("the first tab's request: %q", got)
+	}
+}
+
+// askFrame adds a frame at url, a page that runs what it is sent, and sendFrame
+// has it run script.
+func askFrame(t *testing.T, d *Driver, url string) {
+	t.Helper()
+	js(t, d, `url => new Promise(ready => { onmessage = () => ready('');
+		window.asked = document.createElement('iframe'); asked.src = url; document.body.append(asked) })`, url)
+}
+
+func sendFrame(t *testing.T, d *Driver, script string) {
+	t.Helper()
+	js(t, d, `script => { asked.contentWindow.postMessage(script, '*'); return '' }`, script)
+}
+
+// ownSessions is how many frames have a session of their own.
+func ownSessions(d *Driver) (n int) {
+	d.fetch.mu.Lock()
+	defer d.fetch.mu.Unlock()
+	for _, s := range d.fetch.sessions {
+		if s.frame != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// A cross-site frame's requests and its dedicated worker's are the tab's, in a
+// process of its own too, where no mock acts on them.
+func TestHoldBrowserCrossSiteFrames(t *testing.T) {
+	bothBrowsers(t, func(t *testing.T, webOnly bool) {
+		d, site, base := holdDriver(t, webOnly)
+		at, _ := url.Parse(base)
+		other := "http://" + otherHost(at.Hostname()) + ":" + at.Port()
+		own := 0
+		if webOnly {
+			own = 1
+		}
+		askFrame(t, d, other+"/asks")
+		if n := ownSessions(d); n != own {
+			t.Fatalf("%d frames have a session of their own, want %d", n, own)
+		}
+		// settle releases what h holds to path, which the page sent once.
+		settle := func(path string) {
+			t.Helper()
+			if u := heldBy(t, d, "h", 0).URL; !strings.HasSuffix(u, path) {
+				t.Errorf("held %s, want %s", u, path)
+			}
+			time.Sleep(quiet / 5)
+			if n := site.count("GET " + path); n != 0 {
+				t.Errorf("the server got %s %d times while it was held", path, n)
+			}
+			mustPass(t, releaseHold(d, flow.ReleaseNetworkStep{Name: "h", Count: flow.HoldOne}))
+			wantHold(t, d, path, holdContinued)
+		}
+		mustPass(t, d.mockNetwork(mockBody("*/fetched?mock*", "mock")))
+		mustPass(t, d.HoldNetwork(holdAll("h", "*/fetched?*")))
+		sendFrame(t, d, `fetch('/fetched?there')`)
+		settle("/fetched?there")
+		site.waitFor(t, "GET /fetched?there")
+		sendFrame(t, d, `fetch('/fetched?mock')`)
+		settle("/fetched?mock")
+		if e := logged(t, d, entryResponse, "/fetched?mock"); e.Mocked == webOnly {
+			t.Errorf("the mock acted: %t", e.Mocked)
+		}
+		mustPass(t, d.HoldNetwork(holdStep("script", "*/worker.js?there")))
+		mustPass(t, d.HoldNetwork(holdStep("worker", "*/by-worker?there")))
+		sendFrame(t, d, `new Worker('/worker.js?there')`)
+		for _, name := range []string{"script", "worker"} {
+			heldBy(t, d, name, 0)
+			mustPass(t, releaseHold(d, flow.ReleaseNetworkStep{Name: name}))
+		}
+		site.waitFor(t, "GET /by-worker?there")
+
+		// One that starts later, by its first request, and its worker.
+		mustPass(t, d.HoldNetwork(holdStep("worker", "*/by-worker?later")))
+		js(t, d, `url => { window.later = document.createElement('iframe'); later.src = url; document.body.append(later); return '' }`, other+"/frame?later")
+		settle("/fetched?later")
+		heldBy(t, d, "worker", 0)
+		mustPass(t, releaseHold(d, flow.ReleaseNetworkStep{Name: "worker"}))
+		site.waitFor(t, "GET /by-worker?later")
+		// One that starts in the page's process, moves to one of its own, and then
+		// to a third site's. Of its way back see TestFetchFactFrameMovesBack.
+		third := other
+		if webOnly {
+			third = "http://frames." + thirdTestSite + ":" + at.Port()
+		}
+		js(t, d, `() => { window.moved = document.createElement('iframe'); document.body.append(moved); return '' }`)
+		for n, to := range []string{base + "/frame?home", other + "/frame?away", third + "/frame?third"} {
+			js(t, d, `url => { moved.src = url; return '' }`, to)
+			settle("/fetched?" + []string{"home", "away", "third"}[n])
+			if got, want := ownSessions(d), own*(2+min(n, 1)); got != want {
+				t.Errorf("at %s, %d frames have a session of their own, want %d", to, got, want)
+			}
+		}
+		// Interception goes off in all of them with the last hold.
+		mustPass(t, d.clearNetworkMocks())
+		sendFrame(t, d, `fetch('/fetched?after')`)
+		site.waitFor(t, "GET /fetched?after")
+		if r := d.WaitForHeldRequest(awaitStep("h", 0, 1), core.MaxNetworkData); r.Success || strings.Contains(r.Error.Error(), "frame") {
+			t.Errorf("once it is cleared: %v", r.Error)
+		}
+	})
+}
+
+// frameOfItsOwn is a web-only driver with a cross-site frame, whose session is
+// its own.
+func frameOfItsOwn(t *testing.T) (*Driver, *fetchSite) {
+	t.Helper()
+	d, site, base := holdDriver(t, true)
+	at, _ := url.Parse(base)
+	askFrame(t, d, "http://"+otherHost(at.Hostname())+":"+at.Port()+"/asks")
+	if n := ownSessions(d); n != 1 {
+		t.Fatalf("%d frames have a session of their own", n)
+	}
+	return d, site
+}
+
+// A frame that is removed lets go of its requests: its beacon goes out once.
+func TestHoldBrowserFrameIsRemoved(t *testing.T) {
+	d, site := frameOfItsOwn(t)
+	mustPass(t, d.HoldNetwork(holdStep("h", "*/save")))
+	sendFrame(t, d, `navigator.sendBeacon('/save', 'b')`)
+	heldBy(t, d, "h", 0)
+	js(t, d, `() => { asked.remove(); return '' }`)
+	site.waitFor(t, "POST /save")
+	wantHold(t, d, "/save", holdContinued)
+	wantError(t, releaseHold(d, flow.ReleaseNetworkStep{Name: "h"}), "nothing to release", whyLeft)
+	time.Sleep(quiet)
+	if n := site.count("POST /save"); n != 1 {
+		t.Errorf("the server got the beacon %d times", n)
+	}
+	// The hold takes the next.
+	post(t, d, "out", "/save")
+	heldBy(t, d, "h", 0)
+}
+
+// Close never lets a request go out that a frame has, and Chrome exits by itself.
+func TestHoldBrowserFrameClose(t *testing.T) {
+	for n := range 10 {
+		t.Run(fmt.Sprint(n+1), func(t *testing.T) {
+			out := captureLog(t)
+			d, site := frameOfItsOwn(t)
+			mustPass(t, d.HoldNetwork(holdAll("h", "*/save")))
+			sendFrame(t, d, `fetch('/save', {method: 'POST', body: 'b'}).catch(() => {})`)
+			heldBy(t, d, "h", 0)
+			if err := d.Close(); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(quiet / 5) // for the server to read what was sent
+			if got := site.count("POST /save"); got != 0 {
+				t.Errorf("the server got the held POST %d times", got)
+			}
+			if text := out.String(); strings.Contains(text, "the browser is killed") {
+				t.Errorf("Chrome did not exit by itself: %s", text)
+			}
+		})
 	}
 }

@@ -5,11 +5,12 @@ package cdp
 // holds (hold.go).
 //
 // Interception is on per tab, and every request is answered on the CDP session
-// it paused on, whatever tab is current. The goroutine that reads from the
-// browser hands each pause to the interceptor in arrival order, and go-rod does
-// not see it. That goroutine must not wait for the browser, so the interceptor
-// only posts calls. A hold comes first, then a block, then a mock, and then the
-// network.
+// it paused on, whatever tab is current: go-rod's on the tab, or the network
+// recorder's on a frame in a process of its own, where the holds alone act. The
+// goroutine that reads from the browser hands each pause to the interceptor in
+// arrival order, and go-rod does not see it. That goroutine must not wait for
+// the browser, so the interceptor only posts calls. A hold comes first, then a
+// block, then a mock, and then the network.
 
 import (
 	"container/list"
@@ -126,10 +127,14 @@ func newHeldMark(p *pausedRequest, name string) *heldMark {
 	return &heldMark{id: p.NetworkID, url: p.Request.URL, redirected: p.Redirected != "", name: name, since: time.Now()}
 }
 
-// fetchSession is a tab's CDP session on which interception was turned on.
+// fetchSession is a CDP session on which requests may pause: a tab's, known from
+// the first time interception is turned on there, or a frame's (frameStarted).
 type fetchSession struct {
 	id  string
-	tab string // its target
+	tab string // the tab's target
+	// frame is what errors call the frame, "" on a tab's own session, and parent
+	// the session above it.
+	frame, parent string
 	// ctx ends when Chrome says that the session has, and with the
 	// interceptor's: its calls get no answer then.
 	ctx    context.Context
@@ -137,7 +142,7 @@ type fetchSession struct {
 	// rules says whether the mocks and blocks act here.
 	rules bool
 	// on says whether Chrome was last asked to turn interception on or off, in
-	// call.
+	// call, which is nil while it never was.
 	on   bool
 	call *pendingCall
 	// requests is how many of interceptor.requests paused here.
@@ -233,13 +238,23 @@ func (i *interceptor) take(e *rodcdp.Event) bool {
 	return false
 }
 
-// ended forgets a session Chrome has ended, and ends the calls on it that wait
-// for an answer.
+// ended forgets a session Chrome has ended and the frames' under it, and ends
+// the calls on them that wait for an answer.
 func (i *interceptor) ended(session string) {
 	i.mu.Lock()
 	defer i.unlock()
+	i.endSessions(session)
+}
+
+// endSessions is ended, with mu held.
+func (i *interceptor) endSessions(session string) {
 	if s := i.sessions[session]; s != nil {
 		i.sessionGone(s)
+	}
+	for _, s := range i.sessions {
+		if s.frame != "" && s.parent == session {
+			i.endSessions(s.id)
+		}
 	}
 }
 
@@ -445,6 +460,14 @@ func (i *interceptor) block(ctx context.Context, session, tab string, b *network
 	return err
 }
 
+// addSession makes a session known. mu is held.
+func (i *interceptor) addSession(id, tab string) *fetchSession {
+	s := &fetchSession{id: id, tab: tab}
+	s.ctx, s.cancel = context.WithCancel(i.ctx)
+	i.sessions[id] = s
+	return s
+}
+
 // enable turns interception on in session, tab's, unless it is on. rules says
 // that the mocks and blocks act there from now on. The session is known before
 // Chrome is asked, so the first pause finds it.
@@ -452,9 +475,7 @@ func (i *interceptor) enable(ctx context.Context, session, tab string, rules boo
 	i.mu.Lock()
 	s := i.sessions[session]
 	if s == nil {
-		s = &fetchSession{id: session, tab: tab}
-		s.ctx, s.cancel = context.WithCancel(i.ctx)
-		i.sessions[session] = s
+		s = i.addSession(session, tab)
 	}
 	had := s.rules
 	s.rules = had || rules
@@ -514,7 +535,7 @@ func (i *interceptor) clear(ctx context.Context) {
 		if was {
 			i.turn(s, false)
 		}
-		if was || !s.call.ended() {
+		if was || s.call != nil && !s.call.ended() {
 			sessions = append(sessions, s)
 			calls = append(calls, s.call)
 		}

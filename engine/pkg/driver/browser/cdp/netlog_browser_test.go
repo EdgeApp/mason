@@ -126,6 +126,9 @@ const crashTold = 30 * time.Second
 
 const otherTestSite = "other.test"
 
+// thirdTestSite is one more, whose hosts a web-only browser reaches too.
+const thirdTestSite = "third.test"
+
 // otherHost is the other site of a test server the browser knows as host.
 func otherHost(host string) string {
 	if host == "127.0.0.1" {
@@ -222,7 +225,7 @@ func isolatedHosts(t *testing.T, srv *httptest.Server) (base, other string) {
 	name, _ := fakeWebHost(t, srv)
 	lookup := webGuardLookup
 	webGuardLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
-		if strings.HasSuffix(host, "."+otherTestSite) {
+		if strings.HasSuffix(host, "."+otherTestSite) || strings.HasSuffix(host, "."+thirdTestSite) {
 			host = name
 		}
 		return lookup(ctx, host)

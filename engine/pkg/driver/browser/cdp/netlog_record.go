@@ -147,6 +147,7 @@ type networkRecorder struct {
 	client  postingClient
 	log     *networkLog
 	scripts *initScripts
+	fetch   *interceptor // told of the frames with a session of their own
 	// reapply applies the network conditions in force again; conditions asks
 	// for it, once however many ask.
 	reapply    func(context.Context)
@@ -177,7 +178,7 @@ type networkRecorder struct {
 func startRecorder(client *recordingClient, l *networkLog, scripts []core.InitScript, reapply func(context.Context)) *networkRecorder {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &networkRecorder{client: client.postingClient, log: l, scripts: newInitScripts(client.postingClient, scripts),
-		reapply: reapply, conditions: make(chan struct{}, 1),
+		fetch: client.fetch.Load(), reapply: reapply, conditions: make(chan struct{}, 1),
 		ctx: ctx, cancel: cancel, sessions: map[string]*netSession{}, targets: map[string]*netSession{}}
 	r.bodies.r = r
 	r.run(func() {
@@ -344,6 +345,7 @@ type (
 		TargetInfo struct {
 			TargetID string `json:"targetId"`
 			Type     string `json:"type"`
+			URL      string `json:"url"`
 		} `json:"targetInfo"`
 		TargetID string `json:"targetId"` // targetDestroyed's and targetCrashed's
 		Waiting  bool   `json:"waitingForDebugger"`
@@ -439,7 +441,7 @@ func (r *networkRecorder) attached(parent *netSession, ev *cdpTargetEvent) {
 	r.sessions[s.id] = s
 	r.targets[s.target] = s
 	r.log.sessionStarted(s)
-	r.setUp(s)
+	r.setUp(s, ev.TargetInfo.URL)
 }
 
 // goCall makes a call nobody waits for.
@@ -451,8 +453,9 @@ func (r *networkRecorder) goCall(session, method string) {
 // target run. It posts all the calls and waits for none: Chrome does them in
 // order, so the events are on and the scripts there before the target runs,
 // and it runs whatever failed before. A failure costs the target's log, never
-// the page.
-func (r *networkRecorder) setUp(s *netSession) {
+// the page. What a hold asks of a frame is the interceptor's call, and its
+// failure costs the log nothing. url is the target's as it started.
+func (r *networkRecorder) setUp(s *netSession, url string) {
 	post := func(method string, params any) *pendingCall { return r.client.post(s.ctx, s.id, method, params, nil) }
 	calls := []*pendingCall{post("Network.enable", map[string]any{
 		"maxTotalBufferSize": s.share, "maxResourceBufferSize": min(s.share, maxBodyResource), "maxPostDataSize": maxPostData,
@@ -461,6 +464,9 @@ func (r *networkRecorder) setUp(s *netSession) {
 	if s.kind == sourcePage || s.kind == sourceIframe {
 		calls = append(calls, post("Page.enable", nil))
 		scripts = r.scripts.open(s)
+	}
+	if s.kind == sourceIframe {
+		r.fetch.frameStarted(s, url)
 	}
 	calls = append(calls, post("Target.setAutoAttach", autoAttach([]targetFilter{
 		{Type: "browser", Exclude: true}, {Type: "tab", Exclude: true},

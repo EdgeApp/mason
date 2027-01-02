@@ -39,6 +39,7 @@ func newFetchSite(t *testing.T) *fetchSite {
 		"/": `<!doctype html><title>facts</title>`,
 		"/frames": `<!doctype html><iframe id="same" src="/frame?same"></iframe>` +
 			`<iframe id="cross" src="OTHER/frame?cross"></iframe>`,
+		"/asks":      `<!doctype html><script>onmessage = e => eval(e.data); parent.postMessage('ready', '*')</script>`,
 		"/frame":     `<!doctype html><script>fetch('/fetched' + location.search); new Worker('/worker.js' + location.search)</script>`,
 		"/worker.js": `fetch('/by-worker' + location.search); new Worker('/nested.js' + location.search)`,
 		"/nested.js": `fetch('/by-nested' + location.search)`,
@@ -543,6 +544,38 @@ func TestFetchFactFrameIsRemoved(t *testing.T) {
 	}
 	b.eval(b.session, `document.getElementById('cross').remove(); ''`)
 	b.letGo(held)
+}
+
+// A frame that had a process of its own and goes back to the page's: what its new
+// document fetches pauses nowhere, so no hold, mock or block acts on it. Chrome
+// gives that document the way to the network that the frame's session had, which
+// ends. That is only told, because it is a limit and nothing relies on it.
+func TestFetchFactFrameMovesBack(t *testing.T) {
+	b := newFactBrowser(t, true)
+	b.open("/frames")
+	b.site.waitFor(t, "GET /fetched?cross")
+	b.eval(b.session, `document.getElementById('cross').src = '/asks'; ''`)
+	b.until("the frame's session to end", func() bool {
+		for id, s := range b.sessions {
+			if s.kind == sourceIframe && b.ended[id] {
+				return true
+			}
+		}
+		return false
+	})
+	eventually(t, "the frame's new page", func() bool {
+		return b.eval(b.session, `(() => { try { const d = document.getElementById('cross').contentDocument;
+			return d.readyState + d.location.pathname } catch { return '' } })()`) == "complete/asks"
+	})
+	b.eval(b.session, `document.getElementById('cross').contentWindow.postMessage("fetch('/fetched?back')", '*'); ''`)
+	b.site.waitFor(t, "GET /fetched?back")
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if slices.ContainsFunc(b.pauses, func(p factPause) bool { return strings.HasSuffix(p.url, "/fetched?back") }) {
+		t.Log("recorded: good news, the request paused. When it does each time, take the limit out of rest.md (Held requests), and hold such a request in TestHoldBrowserCrossSiteFrames")
+	} else {
+		t.Log("recorded: the request paused nowhere, and the server got it")
+	}
 }
 
 func (s *fetchSite) waitFor(t *testing.T, request string) {

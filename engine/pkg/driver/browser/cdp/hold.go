@@ -3,12 +3,12 @@ package cdp
 // maestro-d addition. This file is not part of upstream maestro-runner.
 // Requests a test holds: holdNetwork, waitForHeldRequest and releaseNetwork.
 //
-// A hold takes the requests of its tab that match it as they pause (fetch.go),
-// and each stays paused until a release, its timeout, clearNetworkMocks, or the
-// end of its page, tab or session lets go of it. Several of these may post a
-// call for one request, and the first one Chrome takes says how the hold ended
-// (attempt). Chrome does not tell of a paused request that the page gave up: the
-// network log does (holdWatch).
+// A hold takes the matching requests of its tab, with its frames and dedicated
+// workers, as they pause (fetch.go), and each stays paused until a release, its
+// timeout, clearNetworkMocks, or the end of its page, tab or session lets go of
+// it. Several of these may post a call for one request, and the first one Chrome
+// takes says how the hold ended (attempt). Chrome does not tell of a paused
+// request that the page gave up: the network log does (holdWatch).
 //
 // A hold of count 1 is full while it has a request. Another one that matches may
 // be the repeat of a request the page just gave up, which the log is still to
@@ -59,6 +59,7 @@ const (
 	whyLeft     = "the page left, and Mason let the request go"
 	whyClosed   = "the tab closed, and Mason no longer holds its requests"
 	whyCrashed  = "the tab crashed, and Mason no longer holds its requests"
+	whyNotArmed = "holdNetwork failed"
 )
 
 var errHoldsClosed = errors.New("the browser session is closing")
@@ -523,13 +524,22 @@ func (i *interceptor) arm(ctx context.Context, h *networkHold) error {
 	}
 	i.holds, i.past = slices.DeleteFunc(i.holds, named), slices.DeleteFunc(i.past, named)
 	i.holds = append(i.holds, h)
+	frames := i.holdFrames(h.tab)
 	i.unlock()
 	err := i.enable(ctx, h.session, h.tab, false)
+	if err == nil {
+		err = awaitFrames(ctx, frames)
+	}
 	i.mu.Lock()
 	defer i.unlock()
-	if err != nil {
+	if err != nil && !i.closing { // a close fails what matches the hold
 		i.holds = slices.DeleteFunc(i.holds, func(other *networkHold) bool { return other == h })
+		h.ended = whyNotArmed
+		for _, r := range h.held {
+			i.letGo(r, holdContinued, i.onward(r))
+		}
 		i.giveWaiting()
+		i.turnOffIdle(h.tab)
 	}
 	if old != nil && old.tab != h.tab {
 		i.turnOffIdle(old.tab)
@@ -550,13 +560,19 @@ func (i *interceptor) endHold(h *networkHold, why string) {
 	i.turnOffIdle(h.tab)
 }
 
-// turnOffIdle turns interception off in a tab with no hold, no request and no
-// rule left. That comes after the calls put off before it. mu is held.
+// holdsIn reports whether a hold is in force in tab. mu is held.
+func (i *interceptor) holdsIn(tab string) bool {
+	return slices.ContainsFunc(i.holds, func(h *networkHold) bool { return h.tab == tab })
+}
+
+// turnOffIdle turns interception off in a tab with no hold left, on each of its
+// sessions that has no request and no rule. That comes after the calls put off
+// before it. mu is held.
 func (i *interceptor) turnOffIdle(tab string) {
 	i.later(func() {
 		i.mu.Lock()
 		defer i.mu.Unlock()
-		if i.closing || slices.ContainsFunc(i.holds, func(h *networkHold) bool { return h.tab == tab }) {
+		if i.closing || i.holdsIn(tab) {
 			return
 		}
 		for _, s := range i.sessions {
@@ -619,6 +635,89 @@ func (i *interceptor) tabGone(tab string, why error) {
 			}
 		}
 	}
+}
+
+// ---- frames in a process of their own ----
+
+// frameStarted makes known the session of a frame that is not in its tab's
+// process, and turns interception on there when the tab has a hold. The recorder
+// calls it before it lets the frame run, so the frame's first request can be held.
+// The tab is found by the sessions above: a closed log gives s none.
+func (i *interceptor) frameStarted(s *netSession, url string) {
+	if i == nil {
+		return
+	}
+	top := s
+	for top.parent != nil {
+		top = top.parent
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	f := i.addSession(s.id, top.target)
+	f.parent, f.frame = s.parent.id, s.target
+	if url != "" {
+		f.frame = RedactedURL(url)
+	}
+	if i.holdsIn(f.tab) {
+		i.turn(f, true)
+	}
+}
+
+// holdFrames turns interception on in the frames of tab where it is off or was
+// refused, and answers the calls that do. mu is held.
+func (i *interceptor) holdFrames(tab string) (calls []*pendingCall) {
+	for _, s := range i.sessions {
+		if s.frame == "" || s.tab != tab {
+			continue
+		}
+		if !s.on || s.refusal() != "" {
+			i.turn(s, true)
+		}
+		calls = append(calls, s.call)
+	}
+	return calls
+}
+
+// awaitFrames waits for the answers to holdFrames' calls. A frame that goes
+// meanwhile needs none, and one that refuses is named when a wait runs out.
+func awaitFrames(ctx context.Context, calls []*pendingCall) error {
+	for _, c := range calls {
+		select {
+		case <-c.done:
+		case <-ctx.Done():
+			return fmt.Errorf("failed to enable Fetch domain in a frame: %w", ctx.Err())
+		}
+	}
+	return nil
+}
+
+// refusal is why Chrome did not turn interception on in a frame, "" when it did,
+// has not answered, or the frame is gone. The interceptor's mutex is held.
+func (s *fetchSession) refusal() string {
+	if s.frame == "" || !s.on {
+		return ""
+	}
+	err := s.call.failure()
+	if refused := (*rodcdp.Error)(nil); !errors.As(err, &refused) || errors.Is(err, rodcdp.ErrSessionNotFound) {
+		return ""
+	}
+	return whyRefused(err)
+}
+
+// refusedFrames ends an error with the frames of tab whose requests cannot be
+// held. mu is held.
+func (i *interceptor) refusedFrames(tab string) string {
+	var frames []string
+	for _, s := range i.sessions {
+		if why := s.refusal(); why != "" && s.tab == tab {
+			frames = append(frames, fmt.Sprintf("%s (%s)", s.frame, why))
+		}
+	}
+	if len(frames) == 0 {
+		return ""
+	}
+	slices.Sort(frames)
+	return "; the browser does not let Mason hold the requests of " + count(len(frames), "frame") + ": " + strings.Join(frames, ", ")
 }
 
 // ---- what the log hears ----
@@ -795,7 +894,7 @@ func (i *interceptor) awaitHeld(ctx context.Context, step *flow.WaitForHeldReque
 		if step.Index < len(h.held) {
 			r = h.held[step.Index]
 		}
-		ranOut := h.ranOut(step)
+		ranOut := h.ranOut(step, i.refusedFrames(h.tab))
 		one := !h.all
 		i.mu.Unlock()
 		switch {
@@ -822,9 +921,9 @@ func (i *interceptor) awaitHeld(ctx context.Context, step *flow.WaitForHeldReque
 	}
 }
 
-// ranOut is the error of a wait for h whose timeout ran out now. The
-// interceptor's mutex is held.
-func (h *networkHold) ranOut(step *flow.WaitForHeldRequestStep) error {
+// ranOut is the error of a wait for h whose timeout ran out now, which refused
+// ends. The interceptor's mutex is held.
+func (h *networkHold) ranOut(step *flow.WaitForHeldRequestStep, refused string) error {
 	why := whyNone
 	switch {
 	case len(h.held) > 0:
@@ -832,7 +931,7 @@ func (h *networkHold) ranOut(step *flow.WaitForHeldRequestStep) error {
 	case h.last != "":
 		why = "it has none now: " + h.last
 	}
-	return ranOutError(fmt.Sprintf("the hold %q had no such request within the timeout of %dms: %s%s", h.name, step.EffectiveTimeoutMs(), why, h.note()))
+	return ranOutError(fmt.Sprintf("the hold %q had no such request within the timeout of %dms: %s%s", h.name, step.EffectiveTimeoutMs(), why, h.note()+refused))
 }
 
 // ReleaseNetwork implements core.NetworkHolder. It uses no page either.
