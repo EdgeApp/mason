@@ -1,7 +1,7 @@
 # Mason's engine: maestro-d, imported at engine/ with git subtree. These
 # targets drive engine/ from the root and pin the tools they use.
 
-.PHONY: engine-build engine-make-test engine-gen-check engine-vet engine-lint engine-test engine-test-but-cdp engine-test-cdp-half engine-cover engine-import-test engine-snapshot engine-check udm-test udm-cover
+.PHONY: engine-build engine-make-test engine-gen-check engine-vet engine-lint-groups engine-lint engine-test engine-test-but-cdp engine-test-cdp-half engine-cover engine-import-test engine-snapshot engine-check udm-test udm-cover
 
 # The binaries report the engine's own version, not Mason's tags.
 ENGINE_VERSION := $(shell sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' engine/pkg/version/version.go)
@@ -52,6 +52,22 @@ engine-vet:
 $(LINT_BIN):
 	GOBIN=$(LINT_DIR) GOTOOLCHAIN=$(LINT_TOOLCHAIN) go install github.com/golangci/golangci-lint/cmd/golangci-lint@$(LINT_VERSION)
 
+# golangci-lint ends itself after a minute, and on a machine that never linted
+# the whole engine takes longer. This lints the packages in groups, each with
+# that same limit, which fills the linter's cache for engine-lint after it. A
+# finding in a group fails the target, once every group ran. Packages come
+# after those they import, so that no group has to read much that is new.
+engine-lint-groups: export GOTOOLCHAIN = $(LINT_TOOLCHAIN)
+engine-lint-groups: $(LINT_BIN)
+	@set -e; cd engine; $(if $(LINT_GOOS),export GOOS=$(LINT_GOOS);) \
+	module=$$(go list -m); all="$(LINT_DIR)/packages.all"; list="$(LINT_DIR)/packages"; \
+	go list ./... >"$$all"; go list -deps ./... >"$$list.deps"; \
+	awk -v module="$$module" '$$0 == module { print "."; next } \
+		index($$0, module "/") == 1 { print "." substr($$0, length(module) + 1) }' "$$list.deps" >"$$list"; \
+	sort "$$all" >"$$all.sorted"; sed "s#^\.#$$module#" "$$list" | sort | diff "$$all.sorted" -; \
+	echo "$$(wc -l <"$$list") packages, in groups of 8"; \
+	xargs -n 8 -t $(LINT_BIN) run <"$$list"
+
 engine-lint: $(LINT_BIN)
 	cd engine && GOTOOLCHAIN=$(LINT_TOOLCHAIN) $(if $(LINT_GOOS),GOOS=$(LINT_GOOS)) $(LINT_BIN) run ./...
 
@@ -94,7 +110,7 @@ engine-make-test:
 engine-snapshot:
 	$(GORELEASER) release --snapshot --clean
 
-engine-check: engine-gen-check engine-vet engine-lint engine-test engine-import-test engine-make-test
+engine-check: engine-gen-check engine-vet engine-lint-groups engine-lint engine-test engine-import-test engine-make-test
 
 # The UDM conditioner (udm-conditioner/): a stdlib-only Python package. Both
 # targets put its src/ on the path, and -t makes the tests importable as

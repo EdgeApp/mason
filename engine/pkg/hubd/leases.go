@@ -1875,6 +1875,13 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 // new lease), and then detaches whatever the attach left attached. So a
 // late attach never touches a later holder's session.
 func (s *Server) Attach(ctx context.Context, id string, cfg *daemon.AttachConfig) (*daemon.DeviceInfo, *daemon.Error) {
+	// Only an Android driver reads the mark, so no other attach asks: the
+	// answer can take a live discovery, once for a phone a local caller uses.
+	if cfg.Platform == "" || strings.EqualFold(cfg.Platform, "android") {
+		marked := *cfg
+		marked.Shared = s.shared(id)
+		cfg = &marked
+	}
 	browser := s.browserShared(id)
 	if daemon.CallerFrom(ctx).Remote {
 		if err := checkRemoteAttachTo(cfg, s.computerShared(id), browser); err != nil {

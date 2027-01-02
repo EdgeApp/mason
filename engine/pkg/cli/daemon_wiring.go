@@ -148,6 +148,7 @@ func attachToRunConfig(id string, cfg daemon.AttachConfig) *RunConfig {
 		// capture starts before WebDriverAgent (ios_capture.go). The hub's
 		// maintenance session only reads WebDriverAgent's /status.
 		ScreenCapture: !cfg.Maintenance,
+		SharedDevice:  cfg.Shared,
 		// Stopping an iPhone's capture can re-enumerate the other USB
 		// iPhones on the Mac, so the capture outlives the attachment.
 		KeepScreenCapture: true,

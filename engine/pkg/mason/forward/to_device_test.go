@@ -222,11 +222,13 @@ func TestToDevice_ListenerCloses(t *testing.T) {
 
 	f := toDevice(t, r, "tcp:1", "rm", os.Getpid())
 	ended := carrying(f)
-	n.FailDeletes(1)
+	// The owner loop may try first, so every deletion fails until rm answered.
+	n.FailDeletes(1 << 20)
 	if err := call(t, r.p, Request{Op: OpRemove, Forward: f.Forward}).Err(); err == nil {
 		t.Fatal("the failed deletion was not told")
 	}
 	ended()
+	n.FailDeletes(0)
 	waitFor(t, "the deletion to be tried again", func() bool { return !n.Has(f.Forward) })
 
 	owner := exec.Command("sleep", "30")

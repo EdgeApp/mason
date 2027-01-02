@@ -133,6 +133,23 @@ place on the screen in the hierarchy, and every step finds them by `text`
 
 `evalWebViewScript` and `runWebViewScript` run in the same page.
 
+While Chrome's data is new, or was cleared, Chrome shows a welcome screen
+("Make Chrome your own") in place of the page, and then a dialog about
+notifications over it. On a phone a hub shares, `openLink` and `openBrowser` of
+an `http` or `https` link that opens in Chrome tap **Stay signed out** and **No
+thanks**, and return once Chrome shows the page's view. That accepts Chrome's
+terms of service and leaves its usage reports as Chrome sets them; it adds no
+account and clears nothing. The step fails when one of the two does not go
+within 10 s, or has no such button, as where a policy forces sign-in. In a new
+window the page has to show for 1 s, since the dialog can come up after it, and
+can come back days after it was declined. Once a page showed, no later link of
+the session looks for them until a step stops Chrome or clears its data;
+reinstalling Chrome in the session does not count as either. When something
+else stays in front, such as the lock screen or an app the page hands over to,
+the step waits 10 s, once until such a step, and passes. The uiautomator2
+driver, the default, does this. `mason test`, a local daemon, and a hub with a
+phone it does not share leave them alone: the phone may be somebody's own.
+
 ## Files
 
 Everything lives under `~/.maestro-d/run/<name>/` (`$MAESTRO_D_HOME`

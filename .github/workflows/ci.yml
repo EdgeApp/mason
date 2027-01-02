@@ -129,7 +129,8 @@ jobs:
       - name: Vet
         run: make engine-vet
       - name: Lint
-        run: make engine-lint
+        # The groups fill the linter's cache; the full run decides.
+        run: make engine-lint-groups && make engine-lint
       - name: Go tests
         env:
           # ffprobe-backed tests fail rather than skip.
