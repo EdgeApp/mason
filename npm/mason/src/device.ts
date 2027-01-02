@@ -39,6 +39,7 @@ import type {
   InstallAppResult,
   Lease,
   PlatformInfo,
+  RestartProgress,
   Step,
   StepResult,
   StepsResult,
@@ -69,6 +70,27 @@ export interface CallOptions {
    */
   cwd?: string
   signal?: AbortSignal
+}
+
+/** Options for `restart()` and `restartDevice()`. */
+export interface RestartOptions {
+  /**
+   * Restart a phone that has, or may have, a passcode: somebody must then
+   * enter it on the phone.
+   */
+  allowPasscode?: boolean
+  /** False: resolve once the restart has begun (default true). */
+  wait?: boolean
+  signal?: AbortSignal
+}
+
+/** What a handle needs of the connection it came from. */
+interface DeviceDaemon {
+  readonly name: string
+  restartDevice(
+    target: MasonDevice,
+    opts: RestartOptions,
+  ): Promise<RestartProgress>
 }
 
 interface ExecutionRequest {
@@ -273,7 +295,7 @@ export class MasonDevice {
     return this.info.id
   }
   /** The daemon this device is attached through. */
-  readonly daemon: { readonly name: string }
+  readonly daemon: DeviceDaemon
   /** Device record as of attach; refresh with `refresh()`. */
   info: DeviceInfo
   /** Aborts every request made through this handle. */
@@ -302,7 +324,7 @@ export class MasonDevice {
   /** @internal Use `Mason.attach()`. */
   constructor(
     transport: Transport,
-    daemon: { readonly name: string },
+    daemon: DeviceDaemon,
     info: DeviceInfo,
     signal?: AbortSignal,
   ) {
@@ -926,6 +948,18 @@ export class MasonDevice {
 
   // -------------------------------------------------------------------------
   // Lifecycle
+
+  /**
+   * Restart this phone on a Mason node and wait until it is ready again. The
+   * lease stays; the next command attaches again. See
+   * `Mason.restartDevice()`.
+   */
+  async restart(opts: RestartOptions = {}): Promise<RestartProgress> {
+    return this.daemon.restartDevice(this, {
+      ...opts,
+      signal: anySignal(opts.signal, this.signal),
+    })
+  }
 
   /**
    * Close the driver. The device (and daemon) keep running; on a hub the

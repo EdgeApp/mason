@@ -520,14 +520,16 @@ func printDevices(w io.Writer, devs []daemon.DeviceInfo) {
 	}
 }
 
-// prepCell is a device's PREP: "preparing (<step>)", "failed" or "ready";
-// "-" for a device the engine does not prepare.
+// prepCell is a device's PREP: "preparing (<step>)", "failed", "failed (needs a
+// hand)" or "ready"; "-" for a device the engine does not prepare.
 func prepCell(d daemon.DeviceInfo) string {
 	switch {
 	case d.Prep == nil:
 		return "-"
 	case d.Prep.State == daemon.PrepPreparing && d.Prep.Step != "":
 		return d.Prep.State + " (" + d.Prep.Step + ")"
+	case d.Prep.NeedsHand != nil:
+		return d.Prep.State + " (needs a hand)"
 	}
 	return d.Prep.State
 }
@@ -1083,6 +1085,7 @@ device must be idle.`, devicePrepareFlags),
 				return nil
 			}),
 		},
+		deviceRestartCommand,
 		deviceCatalogCommand,
 		deviceCreateCommand,
 		deviceDeleteCommand,

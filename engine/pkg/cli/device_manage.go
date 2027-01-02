@@ -35,6 +35,8 @@ type deviceManageOpts struct {
 	cloud       cloudprov.CloudSpec
 	capsFile    string
 	idleRelease string
+	// allowPasscode is device restart's --allow-passcode.
+	allowPasscode bool
 }
 
 // cloudCreateFlags are device create's flags for a cloud device.
