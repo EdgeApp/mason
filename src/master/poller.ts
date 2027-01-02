@@ -3,6 +3,7 @@ import path from 'node:path'
 import type { PushBranches } from '../pipeline/pushTriggers.js'
 import type { MasterDatabase } from './database.js'
 import { listHeads, type GitHub } from './github.js'
+import { heldBranch } from './jobs.js'
 import type { Project, Projects } from './projects.js'
 import type { Pushes } from './pushes.js'
 import { isGlob, ruleFor } from './rules.js'
@@ -124,9 +125,13 @@ export class Poller {
   }
 
   private record(project: Project, branch: string, commit?: string): void {
+    // A head read before a newer push does not take that push's place.
+    const late =
+      commit != null &&
+      heldBranch(this.master, project, branch, commit) === 'tried'
     this.master.db
       .prepare(
-        'INSERT INTO automatic_branches(project_id,branch,last_checked,observed_commit,poll_error) VALUES(?,?,?,?,?) ON CONFLICT(project_id,branch) DO UPDATE SET last_checked=excluded.last_checked,observed_commit=excluded.observed_commit,poll_error=excluded.poll_error,waiting_commit=NULL,waiting_since=NULL',
+        `INSERT INTO automatic_branches(project_id,branch,last_checked,observed_commit,poll_error) VALUES(?,?,?,?,?) ON CONFLICT(project_id,branch) DO UPDATE SET last_checked=excluded.last_checked,${late ? '' : 'observed_commit=excluded.observed_commit,'}poll_error=excluded.poll_error,waiting_commit=NULL,waiting_since=NULL`,
       )
       .run(
         project.id,

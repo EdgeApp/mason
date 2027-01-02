@@ -9,7 +9,7 @@ import {
   type PushBranches,
 } from '../pipeline/pushTriggers.js'
 import type { MasterDatabase } from './database.js'
-import type { Jobs } from './jobs.js'
+import { heldBranch, type Jobs } from './jobs.js'
 import type { Mirrors } from './mirrors.js'
 import type { Project } from './projects.js'
 import { ruleFor } from './rules.js'
@@ -99,8 +99,11 @@ export class Pushes {
     if (ruleFor(project.rules, branch)?.mode !== 'automatic')
       return { status: 'ignored' }
     return await this.locked(`${project.id}:${branch}`, async () => {
-      // A busy branch keeps the commit for when its run ends, decided then.
-      if (this.busy(project, branch) || this.tried(project, branch, commit)) {
+      // A branch whose pushes wait keeps the commit for when its run ends, decided then.
+      if (
+        this.held(project, branch, commit) != null ||
+        this.tried(project, branch, commit)
+      ) {
         const job = this.options.jobs.automatic(project, branch, commit)
         return job == null
           ? { status: 'unchanged' as const }
@@ -192,7 +195,8 @@ export class Pushes {
    * Whether deciding a push of `commit` to `branch` again would change
    * nothing: the commit built, failed three times, or was not built from
    * where the Masonfile is looked for now, or the branch's run is of it or
-   * holds it for when it ends. The poll passes on only the other heads.
+   * holds it for when it ends, or a newer commit's run is active that
+   * replaced its own. The poll passes on only the other heads.
    */
   decided(project: Project, branch: string, commit: string): boolean {
     if (this.tried(project, branch, commit)) return true
@@ -203,21 +207,21 @@ export class Pushes {
       .get(project.id, branch)
     if (row == null) return false
     if (row.skipped_key === skipKey(project, commit)) return true
+    const held = this.held(project, branch, commit)
     return (
-      (row.observed_commit === commit ||
-        row.last_attempted_commit === commit) &&
-      this.busy(project, branch)
+      held === 'tried' ||
+      (held === 'busy' &&
+        (row.observed_commit === commit ||
+          row.last_attempted_commit === commit))
     )
   }
 
-  private busy(project: Project, branch: string): boolean {
-    return (
-      this.db
-        .prepare(
-          "SELECT 1 FROM jobs WHERE project_id=? AND branch=? AND status IN ('queued','running')",
-        )
-        .get(project.id, branch) != null
-    )
+  private held(
+    project: Project,
+    branch: string,
+    commit: string,
+  ): ReturnType<typeof heldBranch> {
+    return heldBranch(this.options.master, project, branch, commit)
   }
 
   /** A commit that built, or failed three times, is not built again. */

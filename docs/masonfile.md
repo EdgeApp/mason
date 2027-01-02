@@ -346,7 +346,7 @@ m.workflow('release', {
 | `params` | Typed parameters shown on the request form and accepted by the API. |
 | `env` | Non-secret environment for every stage. |
 | `timeout` | Whole-run limit. Default 4 h. |
-| `concurrency` | `{ group: 'branch' \| 'workflow' \| 'project' \| string, cancelPrevious?: boolean }`. One run per group at a time; `cancelPrevious` cancels the older run instead of queueing. Default `{ group: 'branch' }`. |
+| `concurrency` | `{ group: 'branch' \| 'workflow' \| 'project' \| string, cancelPrevious?: boolean }`. One run per group at a time; `cancelPrevious` cancels the older run instead of queueing (below). Default `{ group: 'branch' }`. |
 | `keep` | Retention: `{ runs?: number, days?: number, artifactDays?: number, stashes?: number }`. `stashes` (default 3) is how many recent runs keep their stashes for restarts. |
 | `failFast` | Cancel running stages when any stage fails. Default `true`. |
 | `commitStatus` | `true` shows each stage's result on the run's commit on GitHub (below). Default `false`. |
@@ -409,6 +409,32 @@ m.workflow('build', {
 ```
 
 builds pushes to those four branches, and any other branch only on request.
+
+**A push while a run is active.** On a branch where every workflow with a push
+trigger has `cancelPrevious: true`, each push starts its runs at once and they
+replace the older ones of their group:
+
+```ts fragment
+m.workflow('checks', {
+  triggers: [{ push: true }],
+  concurrency: { group: 'branch', cancelPrevious: true },
+}, (w) => { /* … */ })
+```
+
+- Runs are ordered by their push. An older one that is ready last does not
+  cancel the newer one: it ends as replaced.
+- A late or repeated report of an older commit changes nothing. When a branch
+  is put back to an earlier commit, the next poll after its run ends checks it
+  again, unless its checks had passed.
+- The branch's newest Masonfile that was read decides, or the default
+  branch's for a new branch.
+
+On every other branch a push waits until the branch has no run, a requested
+one included, and only the newest waiting commit is then built.
+
+A push also makes a run of `build`, which reads the Masonfile. When `build` has
+no push trigger that run ends as cancelled after its setup, is removed a day
+later, and never counts for `keep`.
 
 **Deciding a push.** The master decides each push itself and starts no node
 for one it will not build, cheapest first:
@@ -648,7 +674,7 @@ other nodes; this keeps every stage able to finish without the master.
 | `cache` | `[{ key: string, paths: string[] }]` restored before and saved after, per node. |
 | `continueOnError` | A failure marks the stage and run `unstable` instead of failed. |
 | `requireSuccess` | Skip this stage if a dependency was `unstable`. |
-| `priority` | An integer from -100 to 100, default 0. When several of a run's stages are ready at once, the highest priority is placed first, then the earliest in the Masonfile. Placement happens before a stage's function runs, so a `sleep` in `run` cannot reserve a machine; `priority` does. A node picked for a stage whose Apple signing is still being prepared keeps one of its slots for it, up to 10 minutes from the first pick. |
+| `priority` | An integer from -100 to 100, default 0. When several of a run's stages are ready at once, the highest priority is placed first, then the earliest in the Masonfile. Runs are placed oldest first, but a run whose waiting stages are all below 0 comes after every other run, so checks at `-50` leave the next free machine to a build requested later. No running stage is stopped for another. Placement happens before a stage's function runs, so a `sleep` in `run` cannot reserve a machine; `priority` does. A node picked for a stage whose Apple signing is still being prepared keeps one of its slots for it, up to 10 minutes from the first pick. |
 
 ### Custom workspace paths
 
