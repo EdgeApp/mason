@@ -468,7 +468,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 	}},
-	"getMemory": {Name: "getMemory", Scalar: "appId", BareField: "appId", ValueLess: false, Compound: false, FreeForm: false, Doc: "Reads the memory of an app's or a named process's processes once, without restarting or stopping them, and answers {platform, measure, at, readMs, running, bytes, processes: [{pid, name, appId, bytes, foreground, breakdown}]}: the footprint on iOS and tvOS and their simulators, PSS with its breakdown on Android. appId alone is every process of the app, process alone every process with that name, both the app's processes with that name; with neither, the flow file's own app, else the session's. A target that is not running answers running false.", Fields: []FieldSpec{
+	"getMemory": {Name: "getMemory", Scalar: "appId", BareField: "appId", ValueLess: false, Compound: false, FreeForm: false, Doc: "Reads the memory of an app's or a named process's processes once, without restarting or stopping them, and answers {platform, measure, at, readMs, running, bytes, processes: [{pid, name, appId, bytes, foreground, breakdown}]}: the footprint on iOS and tvOS and their simulators, PSS with its breakdown on Android. appId alone is every process of the app, process alone every process with that name, both the app's processes with that name; with neither, the flow file's own app, else the session's. On Android the renderer of a WebView in the app is not among its processes: read it by its own process name. A target that is not running answers running false.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
@@ -1145,7 +1145,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "deviceScaleFactor", Type: "float64", Doc: "Device pixels per CSS pixel, above 0 and at most 5 (default: the browser's own)"},
 		{Key: "mobile", Type: "bool", Doc: "Lay pages out as a phone's browser does: the viewport meta tag and overlay scrollbars (default false); touch is setDeviceEmulation's"},
 	}},
-	"startMemorySampler": {Name: "startMemorySampler", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Reads the memory of 1 to 16 targets at an interval, as getMemory does, until stopMemorySampler, and answers {platform, measure, intervalMs, startedAt, targets}. The sampler belongs to the device and its lease, not to the driver session: it goes on through a detach and an attach, and ends with the lease. One runs per device; a start replaces a stopped one and its readings. In a flow of `test` it ends with the flow.", Fields: []FieldSpec{
+	"startMemorySampler": {Name: "startMemorySampler", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Reads the memory of 1 to 16 targets at an interval, as getMemory does, until stopMemorySampler, and answers {platform, measure, intervalMs, startedAt, targets}. The sampler belongs to the device and its lease, not to the driver session: it goes on through a detach and an attach, and ends with the lease. One runs per device; a start replaces a stopped one and its readings. One that a flow of `test` starts ends with that flow.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
@@ -1176,7 +1176,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
 		{Key: "appId", Type: "string", Doc: ""},
 	}},
-	"stopMemorySampler": {Name: "stopMemorySampler", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Ends the memory sampler and answers its summary: {measure, startedAt, intervalMs, running, endedBy, readings, failed, dropped, longestGapMs, targets: {label: {count, absent, restarts, min, max, mean, first, last}}}. The readings stay readable with getMemorySamples until the next start or the lease's end, and stopping again answers the same.", Fields: []FieldSpec{
+	"stopMemorySampler": {Name: "stopMemorySampler", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Ends the memory sampler and answers its summary: {measure, startedAt, intervalMs, running, endedBy, readings, failed, dropped, longestGapMs, targets: {label: {count, partial, absent, restarts, min, max, mean, first, last}}}. The readings stay readable with getMemorySamples until the next start or the lease's end, and stopping again answers the same.", Fields: []FieldSpec{
 		{Key: "optional", Type: "bool", Doc: ""},
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},

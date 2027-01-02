@@ -1162,16 +1162,19 @@ export interface MemorySamplerSummary {
   dropped: number
   /** The longest time between two good readings in turn. */
   longestGapMs: number
-  /** By label. The bytes are of the readings in which the target ran. */
+  /** By label. The bytes and `restarts` are of the readings in `count`. */
   targets: Record<
     string,
     {
       appId?: string
       process?: string
+      /** The readings that measured all its processes. */
       count: number
+      /** Those that left some of them out (`more`). */
+      partial: number
       /** The readings in which it was not running. */
       absent: number
-      /** How often a process had gone and another had come since it last ran. */
+      /** How often a process had gone and another had come since the last one. */
       restarts: number
       min: number
       max: number

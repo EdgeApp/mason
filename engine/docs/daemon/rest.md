@@ -1329,8 +1329,12 @@ restarts and stops nothing:
 - Android (`pss`) reads `dumpsys meminfo` of each process, native ones
   included, and counts one that gives no total in `more`.
   An app's processes are those under its uid, whatever `android:process`
-  names them, and its isolated ones. When packages share a uid
-  (`sharedUid: true`), only those named after the package count.
+  names them, and the isolated ones named after its package. When packages
+  share a uid (`sharedUid: true`), only those named after the package count.
+  The renderer of a WebView in the app is not among them: it runs under a uid
+  of its own and is named after the WebView's package, such as
+  `com.google.android.webview:sandboxed_process0:…`. Give its full name, as
+  `ps -A -o NAME` prints it, as `process` to read it.
 - iOS and tvOS 17 or later (`footprint`) are read from the device's own
   process table, which Xcode's Activity Monitor shows too, over the
   CoreDevice tunnel: about 1.5 s. An app's processes are its own and those
@@ -1350,8 +1354,8 @@ restarts and stops nothing:
 does, every 1000 to 60000 ms (default 1000). The sampler belongs to the
 device and its lease, not to the driver session: a detach, an attach or a
 lost driver leaves it running, and it ends with the lease, when the device
-is stopped and when the daemon stops. In a flow of `maestro-d test` it ends
-with the flow. One runs per device; a second start is `USAGE`.
+is stopped and when the daemon stops. One that a flow of `maestro-d test`
+starts ends with that flow. One runs per device; a second start is `USAGE`.
 
 `getMemorySamples` (`{"since": 0, "limit": 500}`) answers the readings after
 `since`, oldest first, while it goes on and after it stopped:
@@ -1365,14 +1369,18 @@ with the flow. One runs per device; a second start is `USAGE`.
 
 - Pass `next` as the next `since`. One answer holds at most `limit` readings
   (most 5000) and 4 MB, and the steps of one call 8 MB together; `more` says
-  that there are more already.
+  that there are more already. Each call is a step in the session's report,
+  which is written again with every step: read every minute or so with a
+  `limit` that covers it, not once per reading.
 - `at` is when the values were measured, by the clock of the computer the
   device is on. A reading that failed is there, with its `error`. A target
   that was not running has no processes and 0 bytes.
 - `stopMemorySampler` answers the summary: `readings`, `failed`, `dropped`,
-  `longestGapMs` (between two good readings), and for each label `count`,
-  `absent`, `restarts`, `min`, `max`, `mean`, `first` and `last`. Stopping
-  again answers the same. The readings stay until the next start or the
+  `longestGapMs` (between two good readings), and for each label `count`
+  (readings that measured all its processes), `partial` (those that left some
+  out, as `more` says), `absent` (not running), and of the readings in
+  `count` alone `restarts`, `min`, `max`, `mean`, `first` and `last`.
+  Stopping again answers the same. The readings stay until the next start or the
   lease's end; another lease never sees them.
 - A flow of `maestro-d test` can start and read a sampler, but the values
   these steps and `getMemory` answer go to the caller of the daemon only:
@@ -1384,9 +1392,9 @@ with the flow. One runs per device; a second start is `USAGE`.
   0.1 to 0.3 s for an app's process and 0.02 s for a small native one: on a
   Pixel 6 Pro 0.7 s a reading for one app and the system UI, and 0.7 s for
   16 native processes. The device is then left alone for as long as the
-  reading took. iOS and tvOS send their whole process table once a second,
-  1 to 25 KB, whatever the targets and the interval, over one connection
-  that stays open. Its services then use at most a fifth of one core of an
+  reading took. iOS and tvOS send their whole process table once, about
+  86 KB, and then once a second the processes that changed, 1 to 25 KB,
+  whatever the targets and the interval, over one connection that stays open. Its services then use at most a fifth of one core of an
   iPhone 15 Plus, measured with an Activity Monitor recording of Xcode's
   running beside the sampler. `devicectl` holds the tunnel meanwhile, and
   after a loss it connects again after 1 s, doubling to 30 s. A simulator

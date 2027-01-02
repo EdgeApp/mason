@@ -50,10 +50,10 @@ func memoryFailure(step string, err error) *core.CommandResult {
 }
 
 func (fr *FlowRunner) executeGetMemory(s *flow.GetMemoryStep) *core.CommandResult {
-	fr.script.ExpandStep(s)
-	target := procmem.Target{AppID: s.AppID, Process: s.Process}
+	// The step is run again in a loop, so it stays as written.
+	target := procmem.Target{AppID: fr.script.ExpandVariables(s.AppID), Process: fr.script.ExpandVariables(s.Process)}
 	if target == (procmem.Target{}) {
-		target.AppID = fr.openLinkAppID() // the sub-flow's own, the flow's, the session's
+		target.AppID = fr.script.ExpandVariables(fr.openLinkAppID()) // the sub-flow's own, the flow's, the session's
 	}
 	if target == (procmem.Target{}) {
 		return errorResult(&UsageError{Err: errors.New("getMemory: no appId or process, and neither the flow nor the session has an app")})
@@ -100,6 +100,14 @@ func (fr *FlowRunner) memorySamplers() MemorySamplers {
 		fr.memory = fr.ownMemory
 	}
 	return fr.memory
+}
+
+// stopMemorySamplerSince stops a sampler that was started after before was
+// the device's. Its readings stay.
+func (fr *FlowRunner) stopMemorySamplerSince(before *procmem.Sampler) {
+	if s := fr.memorySamplers().Sampler(); s != nil && s != before {
+		s.Stop()
+	}
 }
 
 func (fr *FlowRunner) endOwnMemorySampler() {

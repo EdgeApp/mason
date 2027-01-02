@@ -61,14 +61,16 @@ type SampleProcess struct {
 }
 
 // TargetSummary sums up a target's good readings. Min, max, mean, first
-// and last are of the readings in which it ran.
+// and last are of the readings that Count counts.
 type TargetSummary struct {
 	Target
-	// Count is the readings in which it ran, Absent those in which not.
-	Count  int64 `json:"count"`
-	Absent int64 `json:"absent"`
+	// Count is the readings that measured all its processes, Partial those
+	// that left some out (Usage.More), Absent those in which it did not run.
+	Count   int64 `json:"count"`
+	Partial int64 `json:"partial"`
+	Absent  int64 `json:"absent"`
 	// Restarts is how often a process had gone and another had come since
-	// the target was last seen running.
+	// the last reading that Count counts.
 	Restarts int64 `json:"restarts"`
 	Min      int64 `json:"min"`
 	Max      int64 `json:"max"`
@@ -251,6 +253,10 @@ func (s *Sampler) add(r Reading, err error) {
 func (t *TargetSummary) add(u Usage) {
 	if !u.Running() {
 		t.Absent++
+		return
+	}
+	if u.More > 0 { // its sum is too low, and a missing pid may be there
+		t.Partial++
 		return
 	}
 	pids := make([]int, len(u.Processes))

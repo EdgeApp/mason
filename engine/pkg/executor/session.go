@@ -583,6 +583,9 @@ func (s *Session) runTestCase(ctx context.Context, f flow.Flow, idx int, opts Te
 			}
 		}
 	}()
+	// A memory sampler the test case starts ends with it, as in a local test.
+	sampler := parent.memorySamplers().Sampler()
+	defer parent.stopMemorySamplerSince(sampler)
 	run := runner.runWithScript(script)
 	testReport := &TestFlowReport{
 		Steps:       report.CommandSummary{Total: run.StepsTotal, Passed: run.StepsPassed, Failed: run.StepsFailed, Skipped: run.StepsSkipped},

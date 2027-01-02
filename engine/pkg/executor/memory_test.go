@@ -54,6 +54,24 @@ func TestGetMemory_TheFlowsOwnApp(t *testing.T) {
 	}
 }
 
+// A flow's appId may be a variable, and a loop reads each pass's target.
+func TestGetMemory_Variables(t *testing.T) {
+	var got []string
+	d := &readingDriver{read: func(ts []procmem.Target) { got = append(got, ts[0].AppID+ts[0].Process) }}
+	s := deviceSession(t, d, SessionConfig{Env: map[string]string{"APP_ID": "com.var"}})
+	for _, y := range []string{
+		"appId: ${APP_ID}\n---\n- getMemory\n- runFlow: {commands: [getMemory]}\n",
+		"appId: a.b\n---\n- evalScript: ${output.n = 0}\n- repeat:\n    times: 3\n    commands:\n      - evalScript: ${output.n = output.n + 1}\n      - getMemory: {process: 'p${output.n}'}\n",
+	} {
+		if out := s.RunFlow(context.Background(), mustFlow(t, y)); !out.Success {
+			t.Fatalf("%q: %+v", y, out)
+		}
+	}
+	if want := "com.var com.var p1 p2 p3"; strings.Join(got, " ") != want {
+		t.Errorf("read %q, want %s", got, want)
+	}
+}
+
 // readingDriver is the test mock with a source that tells what it reads.
 type readingDriver struct {
 	mockDriver
@@ -274,20 +292,32 @@ func TestMemorySampler_EndsWithACancelledFlow(t *testing.T) {
 	}
 }
 
-// A test case run in a session starts the session's sampler, which goes on
-// after the test case and ends with the session.
-func TestMemorySampler_OutlivesATestCase(t *testing.T) {
+// A sampler ends with the test case that starts it, as in a local test,
+// its readings stay, and one of the session's own goes on.
+func TestMemorySampler_EndsWithItsTestCase(t *testing.T) {
 	s := deviceSession(t, mock.New(mock.Config{}), SessionConfig{})
-	f := mustFlow(t, "appId: a.b\n---\n- startMemorySampler: {targets: [{appId: a.b}]}\n")
-	if out := s.RunTestFlow(context.Background(), f, TestFlowOptions{Artifacts: ArtifactNever}); !out.Success {
+	starts := mustFlow(t, "appId: a.b\n---\n- startMemorySampler: {targets: [{appId: a.b}]}\n")
+	run := func(f flow.Flow) *StepOutcome {
+		return s.RunTestFlow(context.Background(), f, TestFlowOptions{Artifacts: ArtifactNever})
+	}
+	for i := range 2 {
+		if out := run(starts); !out.Success {
+			t.Fatalf("test case %d: %+v", i, out)
+		}
+		if s.fr.ownMemory.Sampler().Summary().Running {
+			t.Errorf("test case %d left its sampler running", i)
+		}
+	}
+	if out := s.Execute(context.Background(), mustStep(t, "getMemorySamples")); !out.Success {
+		t.Errorf("its readings are gone: %+v", out)
+	}
+	s.Execute(context.Background(), mustStep(t, startApp))
+	if out := run(mustFlow(t, "appId: a.b\n---\n- getMemorySamples\n")); !out.Success {
 		t.Fatalf("%+v", out)
 	}
 	sampler := s.fr.ownMemory.Sampler()
-	if sampler == nil || !sampler.Summary().Running {
-		t.Fatal("the test case ended the session's sampler")
-	}
-	if out := s.Execute(context.Background(), mustStep(t, "getMemorySamples")); !out.Success {
-		t.Errorf("the session does not see it: %+v", out)
+	if !sampler.Summary().Running {
+		t.Error("a test case ended the session's sampler")
 	}
 	s.Close()
 	if sampler.Summary().Running {

@@ -109,6 +109,24 @@ func TestSampler_ReadingsAndSummary(t *testing.T) {
 	}
 }
 
+// A reading that left processes out counts as partial only.
+func TestTargetSummary_PartialReadings(t *testing.T) {
+	var s TargetSummary
+	usage := func(pid int, n int64, more int) Usage {
+		u := Usage{Bytes: n, More: more}
+		if n > 0 {
+			u.Processes = []Process{{PID: pid, Bytes: n}}
+		}
+		return u
+	}
+	for _, u := range []Usage{usage(0, 0, 1), usage(1, 4, 0), usage(0, 0, 1), usage(2, 1, 2), usage(3, 6, 0), usage(0, 0, 0)} {
+		s.add(u)
+	}
+	if s.Count != 2 || s.Partial != 3 || s.Absent != 1 || s.Restarts != 1 || s.First != 4 || s.Min != 4 || s.Max != 6 || s.Mean != 5 || s.Last != 6 {
+		t.Errorf("%+v", s)
+	}
+}
+
 // fill is a sampler with n readings and no loop.
 func fill(n int, u Usage) *Sampler {
 	s := &Sampler{targets: labeled("a"), summary: SamplerSummary{Targets: map[string]*TargetSummary{"a": {}}}}

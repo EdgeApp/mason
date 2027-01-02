@@ -153,7 +153,7 @@ func (s *StartSamplerStep) EffectiveIntervalMs() int {
 	return DefaultSamplerIntervalMs
 }
 
-// GetMemoryStep reads the memory of an app's or a named process's processes once, without restarting or stopping them, and answers {platform, measure, at, readMs, running, bytes, processes: [{pid, name, appId, bytes, foreground, breakdown}]}: the footprint on iOS and tvOS and their simulators, PSS with its breakdown on Android. appId alone is every process of the app, process alone every process with that name, both the app's processes with that name; with neither, the flow file's own app, else the session's. A target that is not running answers running false.
+// GetMemoryStep reads the memory of an app's or a named process's processes once, without restarting or stopping them, and answers {platform, measure, at, readMs, running, bytes, processes: [{pid, name, appId, bytes, foreground, breakdown}]}: the footprint on iOS and tvOS and their simulators, PSS with its breakdown on Android. appId alone is every process of the app, process alone every process with that name, both the app's processes with that name; with neither, the flow file's own app, else the session's. On Android the renderer of a WebView in the app is not among its processes: read it by its own process name. A target that is not running answers running false.
 type GetMemoryStep struct {
 	BaseStep `yaml:",inline"`
 	AppID    string `yaml:"appId"`   // Bundle id or package (default, when process is not given either: the flow file's own app, else the session's)
@@ -172,7 +172,7 @@ type MemoryTarget struct {
 	Label   string `yaml:"label"`   // The target's name in the samples (default: process, else appId)
 }
 
-// StartMemorySamplerStep reads the memory of 1 to 16 targets at an interval, as getMemory does, until stopMemorySampler, and answers {platform, measure, intervalMs, startedAt, targets}. The sampler belongs to the device and its lease, not to the driver session: it goes on through a detach and an attach, and ends with the lease. One runs per device; a start replaces a stopped one and its readings. In a flow of `test` it ends with the flow.
+// StartMemorySamplerStep reads the memory of 1 to 16 targets at an interval, as getMemory does, until stopMemorySampler, and answers {platform, measure, intervalMs, startedAt, targets}. The sampler belongs to the device and its lease, not to the driver session: it goes on through a detach and an attach, and ends with the lease. One runs per device; a start replaces a stopped one and its readings. One that a flow of `test` starts ends with that flow.
 type StartMemorySamplerStep struct {
 	BaseStep   `yaml:",inline"`
 	Targets    []MemoryTarget `yaml:"targets"`    // What to read: 1 to 16 of {appId, process, label}
@@ -195,7 +195,7 @@ const (
 	MaxMemorySamples     = 5000
 )
 
-// StopMemorySamplerStep ends the memory sampler and answers its summary: {measure, startedAt, intervalMs, running, endedBy, readings, failed, dropped, longestGapMs, targets: {label: {count, absent, restarts, min, max, mean, first, last}}}. The readings stay readable with getMemorySamples until the next start or the lease's end, and stopping again answers the same.
+// StopMemorySamplerStep ends the memory sampler and answers its summary: {measure, startedAt, intervalMs, running, endedBy, readings, failed, dropped, longestGapMs, targets: {label: {count, partial, absent, restarts, min, max, mean, first, last}}}. The readings stay readable with getMemorySamples until the next start or the lease's end, and stopping again answers the same.
 type StopMemorySamplerStep struct {
 	BaseStep `yaml:",inline"`
 }

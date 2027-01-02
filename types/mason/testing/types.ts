@@ -6,49 +6,49 @@
 
 /** An element selector, as in a flow file (`tapOn: {id: 'x', index: 1}`). */
 export interface Selector {
-  text?: string
-  id?: string
-  width?: number
-  height?: number
-  tolerance?: number
-  enabled?: boolean
-  selected?: boolean
-  checked?: boolean
-  focused?: boolean
-  index?: string | number
-  traits?: string
-  css?: string
-  placeholder?: string
-  role?: string
-  textContains?: string
-  href?: string
-  alt?: string
-  title?: string
-  name?: string
-  testId?: string
-  textRegex?: string
-  nth?: number
-  childOf?: Selector
-  below?: Selector
-  above?: Selector
-  leftOf?: Selector
-  rightOf?: Selector
-  containsChild?: Selector
-  containsDescendants?: Selector[]
-  insideOf?: Selector
-  point?: string
-  optional?: boolean
-  [key: string]: unknown
+  text?: string;
+  id?: string;
+  width?: number;
+  height?: number;
+  tolerance?: number;
+  enabled?: boolean;
+  selected?: boolean;
+  checked?: boolean;
+  focused?: boolean;
+  index?: string | number;
+  traits?: string;
+  css?: string;
+  placeholder?: string;
+  role?: string;
+  textContains?: string;
+  href?: string;
+  alt?: string;
+  title?: string;
+  name?: string;
+  testId?: string;
+  textRegex?: string;
+  nth?: number;
+  childOf?: Selector;
+  below?: Selector;
+  above?: Selector;
+  leftOf?: Selector;
+  rightOf?: Selector;
+  containsChild?: Selector;
+  containsDescendants?: Selector[];
+  insideOf?: Selector;
+  point?: string;
+  optional?: boolean;
+  [key: string]: unknown;
 }
 
 /** A condition (`when`, `while`, `assertCondition`). */
 export interface Condition {
-  visible?: string | Selector
-  notVisible?: string | Selector
-  true?: string
-  platform?: string
-  timeout?: number
-  [key: string]: unknown
+  visible?: string | Selector;
+  notVisible?: string | Selector;
+  true?: string;
+  platform?: string;
+  timeout?: number;
+  [key: string]: unknown;
 }
 
 /**
@@ -58,19 +58,19 @@ export interface Condition {
  * with at least its confidence (default 0.7). A value above 1 never stops.
  */
 export interface AIThresholds {
-  jevPass?: number
-  jevFail?: number
-  haiku?: number
-  sonnet?: number
-  opus?: number
+  jevPass?: number;
+  jevFail?: number;
+  haiku?: number;
+  sonnet?: number;
+  opus?: number;
 }
 
 /** A rectangle in an image's own pixels (the screenshot as captured, before any scaling). */
 export interface ScreenshotBox {
-  x: number
-  y: number
-  width: number
-  height: number
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 /**
@@ -79,8 +79,8 @@ export interface ScreenshotBox {
  * and outside every `exclude` box, whatever the order of the lists.
  */
 export interface ScreenshotRegions {
-  include?: ScreenshotBox[]
-  exclude?: ScreenshotBox[]
+  include?: ScreenshotBox[];
+  exclude?: ScreenshotBox[];
 }
 
 /**
@@ -88,139 +88,139 @@ export interface ScreenshotRegions {
  * (`'back'`) or a single-key object (`{tapOn: 'Login'}`,
  * `{tapOn: {id: 'x', optional: true}}`).
  */
-export type Step = string | { [command: string]: unknown }
+export type Step = string | { [command: string]: unknown };
 
 // ---------------------------------------------------------------------------
 // Errors
 
 /** Failure classes. Each maps to one CLI exit code and one HTTP status. */
 export type ErrorCode =
-  | 'COMMAND_FAILED'
-  | 'USAGE'
-  | 'DAEMON_UNAVAILABLE'
-  | 'DEVICE_ERROR'
-  | 'BUSY'
-  | 'DEVICE_EXTERNAL'
-  | 'DEVICE_IN_USE'
-  | 'DEVICE_NOT_FOUND'
-  | 'DEVICE_NOT_ATTACHED'
-  | 'INTERRUPTED'
-  | 'INTERNAL'
-  | 'FORBIDDEN'
-  | 'PEER_UNAVAILABLE'
-  | 'HUB_RUNNING'
-  | 'HUB_NAME_TAKEN'
-  | 'HUB_VERSION'
-  | 'LEASE_REQUIRED'
-  | 'LEASE_EXPIRED'
-  | 'LEASE_NOT_STARTED'
-  | 'CAPTURE_UNAVAILABLE'
-  | 'CAPABILITY_UNAVAILABLE'
-  | 'FORWARD_LIMIT'
-  | 'NO_FORWARD_PORT'
-  | 'UNSUPPORTED'
+  | "COMMAND_FAILED"
+  | "USAGE"
+  | "DAEMON_UNAVAILABLE"
+  | "DEVICE_ERROR"
+  | "BUSY"
+  | "DEVICE_EXTERNAL"
+  | "DEVICE_IN_USE"
+  | "DEVICE_NOT_FOUND"
+  | "DEVICE_NOT_ATTACHED"
+  | "INTERRUPTED"
+  | "INTERNAL"
+  | "FORBIDDEN"
+  | "PEER_UNAVAILABLE"
+  | "HUB_RUNNING"
+  | "HUB_NAME_TAKEN"
+  | "HUB_VERSION"
+  | "LEASE_REQUIRED"
+  | "LEASE_EXPIRED"
+  | "LEASE_NOT_STARTED"
+  | "CAPTURE_UNAVAILABLE"
+  | "CAPABILITY_UNAVAILABLE"
+  | "FORWARD_LIMIT"
+  | "NO_FORWARD_PORT"
+  | "UNSUPPORTED"
   /** Only the JavaScript client raises it: a download received nothing for its `stallMs`. */
-  | 'DOWNLOAD_STALLED'
+  | "DOWNLOAD_STALLED"
   /** The master ended the holder session the request was made under. */
-  | 'HOLDER_ENDED'
+  | "HOLDER_ENDED";
 
 export interface ErrorBody {
-  code: ErrorCode
-  message: string
+  code: ErrorCode;
+  message: string;
   /** Description of the step that failed, when one did. */
-  step?: string
+  step?: string;
   /** Structured context: artifact paths, owning daemon for DEVICE_IN_USE, … */
-  details?: Record<string, unknown>
+  details?: Record<string, unknown>;
 }
 
 /** Every JSON response carries this. */
 export interface Envelope {
-  ok: boolean
-  exitCode: number
-  error?: ErrorBody
+  ok: boolean;
+  exitCode: number;
+  error?: ErrorBody;
 }
 
 // ---------------------------------------------------------------------------
 // Step results
 
 export interface Bounds {
-  x: number
-  y: number
-  width: number
-  height: number
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface ElementInfo {
-  id?: string
-  text?: string
-  bounds?: Bounds
-  [key: string]: unknown
+  id?: string;
+  text?: string;
+  bounds?: Bounds;
+  [key: string]: unknown;
 }
 
 export interface CommandArtifacts {
-  screenshotBefore?: string
-  screenshotAfter?: string
-  viewHierarchy?: string
-  [key: string]: unknown
+  screenshotBefore?: string;
+  screenshotAfter?: string;
+  viewHierarchy?: string;
+  [key: string]: unknown;
 }
 
 /** A nested step result (runFlow / repeat / retry children). */
 export interface SubStep {
-  id: string
-  index: number
-  type: string
-  yaml: string
-  status: 'passed' | 'failed' | 'skipped' | string
-  duration: number
-  error?: { message: string; [key: string]: unknown }
-  artifacts?: CommandArtifacts
-  subSteps?: SubStep[]
-  [key: string]: unknown
+  id: string;
+  index: number;
+  type: string;
+  yaml: string;
+  status: "passed" | "failed" | "skipped" | string;
+  duration: number;
+  error?: { message: string; [key: string]: unknown };
+  artifacts?: CommandArtifacts;
+  subSteps?: SubStep[];
+  [key: string]: unknown;
 }
 
 /** The result of one command. */
 export interface StepResult extends Envelope {
-  device: string
+  device: string;
   /** Human description, e.g. `tapOn: text="Login"`. */
-  step: string
+  step: string;
   /** Command name. */
-  type: string
+  type: string;
   /** Position in the device's session (0-based). */
-  index: number
-  durationMs: number
-  message?: string
-  skipped?: boolean
-  optional?: boolean
-  element?: ElementInfo
+  index: number;
+  durationMs: number;
+  message?: string;
+  skipped?: boolean;
+  optional?: boolean;
+  element?: ElementInfo;
   /** Step-specific payload: extracted text, cookies, base64 screenshot, … */
-  data?: unknown
-  artifacts: CommandArtifacts
-  subSteps?: SubStep[]
-  reportDir?: string
+  data?: unknown;
+  artifacts: CommandArtifacts;
+  subSteps?: SubStep[];
+  reportDir?: string;
   /**
    * Files a hub call's output fields wrote, as `outputs/<path>` under the
    * report directory (`device.artifact(path)`). Absent for local calls; on
    * a hub the library fetches them back to the paths you gave.
    */
-  outputs?: string[]
+  outputs?: string[];
 }
 
 export interface StepsResult extends Envelope {
-  device: string
-  results: StepResult[]
-  passed: number
-  failed: number
-  skipped: number
+  device: string;
+  results: StepResult[];
+  passed: number;
+  failed: number;
+  skipped: number;
   /** Every result's `outputs`. */
-  outputs?: string[]
+  outputs?: string[];
 }
 
 /** One file of a session's report directory. */
 export interface ArtifactInfo {
   /** Relative to the report directory, with / separators. */
-  path: string
-  size: number
-  modTime: string
+  path: string;
+  size: number;
+  modTime: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -228,136 +228,136 @@ export interface ArtifactInfo {
 
 /** A node of the normalized view hierarchy: the same shape for every platform. */
 export interface HierarchyNode {
-  type?: string
-  id?: string
-  text?: string
-  bounds?: { x: number; y: number; width: number; height: number }
+  type?: string;
+  id?: string;
+  text?: string;
+  bounds?: { x: number; y: number; width: number; height: number };
   /** Only present when notable: enabled false, checked for checkables, selected/focused true. */
-  enabled?: boolean
-  checked?: boolean
-  selected?: boolean
-  focused?: boolean
-  children?: HierarchyNode[]
+  enabled?: boolean;
+  checked?: boolean;
+  selected?: boolean;
+  focused?: boolean;
+  children?: HierarchyNode[];
 }
 
 export interface DeviceInfo {
   /** On a hub, qualified: `<localId>@<hub>`. */
-  id: string
+  id: string;
   /** On a hub: the hub that owns the device. */
-  hub?: string
+  hub?: string;
   /** On a hub: the device's id on its own hub's machine. */
-  localId?: string
+  localId?: string;
   /** android | ios | web | mock | macos (the computer device, `mac`) */
-  platform: string
+  platform: string;
   /** device | emulator | simulator | tv | computer | browser */
-  kind?: string
+  kind?: string;
   /** An Android phone's user-set name (else its model), an emulator's AVD name, an iOS device's or simulator's name. */
-  name?: string
+  name?: string;
   /** Hardware model: `ro.product.model` on Android (`Pixel 8`), the product type on iOS (`iPhone14,2`). */
-  model?: string
+  model?: string;
   /** Configured virtual hardware profile, when available. */
-  deviceType?: string
-  osVersion?: string
-  state?: string
+  deviceType?: string;
+  osVersion?: string;
+  state?: string;
   /**
    * True for a device a run could use now. False for one that is off or not
    * paired (`state` says so), and, on a hub that prepares its devices, while
    * `prep.state` is not `ready`.
    */
-  ready: boolean
+  ready: boolean;
   /** 'daemon' when this daemon booted it, 'external' otherwise. */
-  bootedBy?: 'daemon' | 'external' | string
-  bootedAt?: string
-  attached: boolean
+  bootedBy?: "daemon" | "external" | string;
+  bootedAt?: string;
+  attached: boolean;
   /** Present on attach responses when the hub reports whether the existing driver was reused. */
-  attachReused?: boolean
-  attachedAt?: string
-  appId?: string
+  attachReused?: boolean;
+  attachedAt?: string;
+  appId?: string;
   /** The attached app's version and build number, as the driver read them. */
-  appVersion?: string
-  appBuild?: string
-  driver?: string
-  reportDir?: string
-  busy?: boolean
+  appVersion?: string;
+  appBuild?: string;
+  driver?: string;
+  reportDir?: string;
+  busy?: boolean;
   /** Name of the other daemon holding the device, when listing conflicts. */
-  owner?: string
+  owner?: string;
   /** 'maestro-d' for a simulator or AVD `createDevice()` made; only those delete without `force`. */
-  createdBy?: string
+  createdBy?: string;
   /** On a hub: the device's lease, when it is leased. */
-  lease?: DeviceLease
+  lease?: DeviceLease;
   /** On a hub: the device's reservations that have not started, by start (holder and window, no lease id). */
-  reservations?: DeviceLease[]
+  reservations?: DeviceLease[];
   /** On a hub: true for a ready device that is neither leased nor attached. */
-  available?: boolean
+  available?: boolean;
   /** In a mesh-wide listing: true for an entry of the last good listing (up to 10 minutes old) of a hub that did not answer this one. */
-  stale?: boolean
+  stale?: boolean;
   /** On a hub: the longest lease window the device takes, in seconds. */
-  maxSec?: number
+  maxSec?: number;
   /** The host name of the machine the device is attached to (for a cloud device, the machine holding its session). */
-  machine?: string
+  machine?: string;
   /** On a hub: the owning hub's advertised address, then that machine's non-loopback IPs. */
-  addresses?: string[]
+  addresses?: string[];
   /**
    * True when the device can be shaped now (setTrafficShape): its host has
    * a traffic shaper configured for it, and, for a phone shaped through a
    * UDM conditioner, the phone has a Wi-Fi address and is neither preparing
    * nor failed.
    */
-  trafficShaping?: boolean
+  trafficShaping?: boolean;
   /**
    * Why a phone shaped through a UDM conditioner cannot be shaped now (no
    * Wi-Fi IPv4 address, preparing, not ready); absent when it can be, and
    * for a device with no shaper.
    */
-  trafficShapingReason?: string
+  trafficShapingReason?: string;
   /**
    * True when the device can take lease-scoped port forwards toward the
    * agent (`POST /v1/devices/{id}/forwards`): a physical phone or tablet with a
    * known address, or a simulator, an emulator or a browser on the node,
    * when the node's Mason forwards ports.
    */
-  portForward?: boolean
+  portForward?: boolean;
   /**
    * Why `portForward` is not true (`cloud device`, `TV`,
    * `computer device`, `no known address`); set only when `portForward` is
    * false.
    */
-  portForwardReason?: string
+  portForwardReason?: string;
   /**
    * The kinds of target a forward toward the device may name: `tcp` and
    * `localabstract` on Android, `tcp` on an iPhone, iPad or iOS simulator,
    * `devtools` on a browser. Absent when there are none.
    */
-  forwardTargets?: string[]
+  forwardTargets?: string[];
   /**
    * Why there are no `forwardTargets` (`cloud device`, `TV`,
    * `computer device`); set only when they are absent.
    */
-  forwardTargetsReason?: string
+  forwardTargetsReason?: string;
   /** Where the device is, relative to this computer: local, mesh or cloud. */
-  location?: DeviceLocation
+  location?: DeviceLocation;
   /** The cloud provider that holds the device (`devicefarm`); absent otherwise. */
-  provider?: string
+  provider?: string;
   /** A cloud device's provider session (a Device Farm session ARN). */
-  providerRef?: string
+  providerRef?: string;
   /** The session's page in the provider's console. */
-  dashboardUrl?: string
+  dashboardUrl?: string;
   /** RFC 3339: when the provider ends the session. */
-  expiresAt?: string
+  expiresAt?: string;
   /** Seconds without a request before the cloud device is released. */
-  idleReleaseSec?: number
+  idleReleaseSec?: number;
   /** RFC 3339: when it is released if no request comes. */
-  idleReleaseAt?: string
+  idleReleaseAt?: string;
   /** Why a cloud device's session ended (`state: 'ended'`). */
-  endedReason?: string
+  endedReason?: string;
   /** The device time a released cloud session used. */
-  deviceMinutes?: DeviceMinutes
-  formFactor?: string
-  manufacturer?: string
+  deviceMinutes?: DeviceMinutes;
+  formFactor?: string;
+  manufacturer?: string;
   /** The Appium major version a cloud device's provider runs (`2` or `3`). */
-  appiumVersion?: string
+  appiumVersion?: string;
   /** Free text the device's host gives it in its config.json (`hubDevices[].description`). */
-  description?: string
+  description?: string;
   /**
    * Arbitrary JSON the device's host gives it in its config.json
    * (`hubDevices[].capabilities`), returned as written, but for the features
@@ -366,22 +366,22 @@ export interface DeviceInfo {
    * `withoutFeatures` names it. The rest is the installation's own
    * convention.
    */
-  capabilities?: unknown
+  capabilities?: unknown;
   /**
    * On a Mason node: a shared physical phone's preparation. A phone is
    * leasable only once it is `ready`.
    */
-  prep?: DevicePrep
+  prep?: DevicePrep;
   /**
    * On a Mason node: the phone's own Wi-Fi address, read over its debug
    * connection (`addresses` names its host machine instead).
    */
-  address?: DeviceAddress
+  address?: DeviceAddress;
   /**
    * A browser device's features (`gpu`, `videoDecode`, `hevc`): exactly its
    * capability set's. Only browsers (kind `browser`, platform `web`) carry any.
    */
-  features?: string[]
+  features?: string[];
 }
 
 /**
@@ -395,36 +395,36 @@ export interface DeviceInfo {
  * works, or a Retry clears it.
  */
 export interface DevicePrep {
-  state: 'preparing' | 'ready' | 'failed' | string
+  state: "preparing" | "ready" | "failed" | string;
   /** `webdriveragent` or `address`. */
-  step?: string
-  reason?: string
+  step?: string;
+  reason?: string;
   /** RFC 3339: the next attempt, for a `failed` phone or a `ready` one without an address. */
-  retryAt?: string
+  retryAt?: string;
   /**
    * RFC 3339: when it entered its state. For `preparing` and `failed`, when
    * it stopped being ready (a retry that fails again keeps it); for `ready`,
    * when it became ready.
    */
-  since?: string
+  since?: string;
   /**
    * The healing under way: an iPhone's USB recovery after its preparation
    * failed on its destination, and its machine's CoreDevice reset; on every
    * other iPhone of the machine, the reset alone while the machine drains
    * for it or runs it.
    */
-  recovery?: DeviceRecovery
+  recovery?: DeviceRecovery;
 }
 
 /** An iPhone's USB recovery and its machine's CoreDevice reset. */
 export interface DeviceRecovery {
   /** USB re-enumerations made in this episode. */
-  usbAttempts?: number
+  usbAttempts?: number;
   /** RFC 3339. */
-  lastUsbAttemptAt?: string
+  lastUsbAttemptAt?: string;
   /** RFC 3339: the next attempt, no sooner. */
-  nextUsbAttemptAt?: string
-  coreDeviceReset?: CoreDeviceReset
+  nextUsbAttemptAt?: string;
+  coreDeviceReset?: CoreDeviceReset;
 }
 
 /**
@@ -442,17 +442,17 @@ export interface DeviceRecovery {
  * `resetting`: it is running.
  */
 export interface CoreDeviceReset {
-  state: 'wanted' | 'draining' | 'resetting' | string
+  state: "wanted" | "draining" | "resetting" | string;
   /** The Apple devices it is for. */
-  devices: string[]
+  devices: string[];
   /** RFC 3339. */
-  wantedSince?: string
+  wantedSince?: string;
   /**
    * RFC 3339: the earliest it may run: 30 minutes after the last reset, then
    * 1 hour, 2 hours and every 4 hours after each later one, until every
    * device one ran for has worked since.
    */
-  dueAt?: string
+  dueAt?: string;
   /**
    * RFC 3339: the earliest the machine drains if it has not run, should a
    * lease, attach, boot, teardown or reservation keep it off then (never
@@ -460,284 +460,284 @@ export interface CoreDeviceReset {
    * once every device it is for has drained it, or it has drained for 2
    * hours since `dueAt`.
    */
-  drainAt?: string
+  drainAt?: string;
   /** RFC 3339, while draining: when the drain gives up and it waits for an idle gap. */
-  drainEndsAt?: string
+  drainEndsAt?: string;
   /**
    * The machine's Apple devices in use (leased, attached, booting, being
    * torn down or another daemon's) that kept it from running at the last check.
    */
-  blockedBy?: string[]
+  blockedBy?: string[];
   /**
    * While the machine's CoreDevice looks wedged: the Apple devices that
    * failed on their destination together, or since. It is wanted for them
    * with no USB recovery attempt first.
    */
-  wedge?: string[]
+  wedge?: string[];
   /** RFC 3339. */
-  lastResetAt?: string
-  lastResetError?: string
+  lastResetAt?: string;
+  lastResetError?: string;
 }
 
 /** A phone's Wi-Fi IPv4 address and, on Android, the MAC it uses there. */
 export interface DeviceAddress {
-  ipv4?: string
-  mac?: string
+  ipv4?: string;
+  mac?: string;
   /** Where it was read: `wda`, `adb` or `mock`. */
-  source: string
+  source: string;
   /** RFC 3339: when it was read. */
-  readAt: string
+  readAt: string;
 }
 
 /** The device time a cloud session used. */
 export interface DeviceMinutes {
-  metered: number
-  total: number
+  metered: number;
+  total: number;
   /**
    * True until the provider settles its figure: then the minutes run from
    * the session's creation to its release, and the billed figure is higher,
    * because the provider also bills the cleanup after the release.
    */
-  estimated?: boolean
+  estimated?: boolean;
 }
 
 /** What a cloud device launch asks for. */
 export interface CloudSpec {
   /** Default `devicefarm`. */
-  provider?: string
-  platform: 'ios' | 'android' | string
+  provider?: string;
+  platform: "ios" | "android" | string;
   /** The model: exact name, catalog id or a regular expression. */
-  name?: string
-  osVersion?: string
-  osVersionMin?: string
-  osVersionMax?: string
+  name?: string;
+  osVersion?: string;
+  osVersionMin?: string;
+  osVersionMax?: string;
   /**
    * An .apk or .ipa on the daemon's machine (a relative path is resolved
    * against this process's directory), a `blob:` ref, or an upload ARN.
    */
-  app?: string
+  app?: string;
   /** At most 3 more apps to install, as `app`. */
-  auxiliaryApps?: string[]
+  auxiliaryApps?: string[];
   /** The app's id, the default for attach. */
-  appId?: string
+  appId?: string;
   /** '2' or '3' (default '3' on iOS 27 and later). */
-  appiumVersion?: string
+  appiumVersion?: string;
   /** Merged into the WebDriver session's capabilities. */
-  caps?: Record<string, unknown>
+  caps?: Record<string, unknown>;
   /** Seconds without a request before release: default 600, 60–9000. */
-  idleReleaseSec?: number
+  idleReleaseSec?: number;
   /** Seconds to wait for the provider's session (default 900). */
-  bootTimeoutSec?: number
+  bootTimeoutSec?: number;
 }
 
 /** Where a device is, relative to the caller's computer. */
-export type DeviceLocation = 'local' | 'mesh' | 'cloud'
+export type DeviceLocation = "local" | "mesh" | "cloud";
 
 /** Filters for `devices()` (`GET /v1/devices`). */
 export interface DeviceQuery {
   /** Keep only these locations. */
-  location?: DeviceLocation | DeviceLocation[]
+  location?: DeviceLocation | DeviceLocation[];
   /** The cloud provider (`devicefarm`). */
-  provider?: string
-  platform?: string
+  provider?: string;
+  platform?: string;
   /** device | emulator | simulator | tv | cloud */
-  kind?: string
+  kind?: string;
   /** A case-insensitive regular expression matched against name and id. */
-  name?: string
+  name?: string;
   /** Inclusive OS version bounds; max compares at its own precision (17 admits 17.5). */
-  osVersionMin?: string
-  osVersionMax?: string
+  osVersionMin?: string;
+  osVersionMax?: string;
   /** Only devices a lease could take now. */
-  available?: boolean
+  available?: boolean;
 }
 
 /** Filters for `catalog()` (`GET /v1/catalog`). */
-export interface CatalogQuery extends Omit<DeviceQuery, 'kind'> {
+export interface CatalogQuery extends Omit<DeviceQuery, "kind"> {
   /** On a hub: the hub whose machine (or cloud credentials) answers. */
-  hub?: string
+  hub?: string;
 }
 
 /** A model a cloud provider can launch. */
 export interface CloudModel {
   /** `df:<platform>:<slug>:<os>` */
-  id: string
-  arn: string
-  platform: string
-  name: string
-  osVersion: string
-  formFactor?: string
-  manufacturer?: string
+  id: string;
+  arn: string;
+  platform: string;
+  name: string;
+  osVersion: string;
+  formFactor?: string;
+  manufacturer?: string;
   /** HIGHLY_AVAILABLE | AVAILABLE | BUSY | TEMPORARY_NOT_AVAILABLE */
-  availability?: string
-  available: boolean
+  availability?: string;
+  available: boolean;
 }
 
 /** One cloud provider's launchable models. */
 export interface CloudCatalog {
-  provider: string
+  provider: string;
   /** The hub that launches them (absent on a plain daemon). */
-  hub?: string
-  models: CloudModel[]
+  hub?: string;
+  models: CloudModel[];
 }
 
 /** An app uploaded to a cloud provider. */
 export interface AppRef {
   /** The provider's upload reference (an ARN). */
-  appRef: string
-  name: string
-  type?: string
-  status?: string
-  created?: string
+  appRef: string;
+  name: string;
+  type?: string;
+  status?: string;
+  created?: string;
   /** True when an identical earlier upload was reused. */
-  reused?: boolean
+  reused?: boolean;
 }
 
 /** `md.devicefarm.account()`. */
 export interface ProviderAccount extends Envelope {
-  provider: string
-  hub?: string
+  provider: string;
+  hub?: string;
   /** trialMinutes {total, remaining}, unmeteredDevices, … */
-  account: Record<string, unknown>
+  account: Record<string, unknown>;
 }
 
 /** `md.devicefarm.apps()`. */
 export interface ProviderApps extends Envelope {
-  provider: string
-  hub?: string
-  apps: AppRef[]
+  provider: string;
+  hub?: string;
+  apps: AppRef[];
 }
 
 /** `md.devicefarm.upload()`. */
 export interface ProviderUpload extends Envelope, AppRef {
-  provider: string
-  hub?: string
+  provider: string;
+  hub?: string;
 }
 
 /** One provider session. */
 export interface ProviderSession {
   /** The device id the daemon gave it. */
-  name: string
-  ref: string
-  status: string
-  result?: string
+  name: string;
+  ref: string;
+  status: string;
+  result?: string;
   /** The device model, e.g. "Google Pixel 8". */
-  model?: string
-  created?: string
-  deviceMinutes?: DeviceMinutes
+  model?: string;
+  created?: string;
+  deviceMinutes?: DeviceMinutes;
 }
 
 /** `md.devicefarm.sessions()`. */
 export interface ProviderSessions extends Envelope {
-  provider: string
-  hub?: string
-  sessions: ProviderSession[]
+  provider: string;
+  hub?: string;
+  sessions: ProviderSession[];
 }
 
 /** A cloud provider a daemon or hub launches devices on. */
 export interface CloudStatus {
-  provider: string
+  provider: string;
   /** On a hub: how many cloud devices it holds at most. */
-  maxDevices?: number
+  maxDevices?: number;
   /** How many of the provider's devices it holds now. */
-  held: number
+  held: number;
 }
 
 /** One entry from the hub's local device configuration. */
 export interface HubConfigDevice {
-  id: string
-  description?: string
+  id: string;
+  description?: string;
   /** As a device listing's: configured, and for a conditioner's phone, shapeable now. */
-  trafficShaping: boolean
+  trafficShaping: boolean;
   /** Why a configured conditioner phone cannot be shaped now, as a device listing's. */
-  trafficShapingReason?: string
+  trafficShapingReason?: string;
   /** Whether the hub currently discovers this configured device. */
-  listed: boolean
-  lease?: DeviceLease
-  reservations?: DeviceLease[]
+  listed: boolean;
+  lease?: DeviceLease;
+  reservations?: DeviceLease[];
 }
 
 /** The local configuration file and its devices, in file order. */
 export interface HubDevicesResult extends Envelope {
-  path: string
+  path: string;
   /** A malformed hand edit leaves the last good device list in place. */
-  configError?: string
-  devices: HubConfigDevice[]
+  configError?: string;
+  devices: HubConfigDevice[];
 }
 
 /** A hub and its peers (`GET /v1/hub`, `md.hubStatus()`). */
 export interface HubStatus {
-  name: string
-  version: string
-  apiVersion: string
+  name: string;
+  version: string;
+  apiVersion: string;
   /** The --advertise address, when set. */
-  addr?: string
-  listen?: string
-  tls?: boolean
+  addr?: string;
+  listen?: string;
+  tls?: boolean;
   /** False with --no-mdns. */
-  mdns: boolean
-  peers: HubPeer[]
+  mdns: boolean;
+  peers: HubPeer[];
   /** The cloud providers this hub launches devices on. */
-  cloud?: CloudStatus[]
+  cloud?: CloudStatus[];
   /** How far ahead this hub's reservations may start, in seconds (--reservation-lead). */
-  reservationLeadSec?: number
+  reservationLeadSec?: number;
 }
 
 /** One peer of a hub. */
 export interface HubPeer {
-  name?: string
-  addr?: string
+  name?: string;
+  addr?: string;
   /** linked | down | stopped | connecting | refused */
-  state: string
+  state: string;
   /** outbound (this hub dialed) | inbound */
-  direction?: string
-  rttMs?: number
+  direction?: string;
+  rttMs?: number;
   /** How many devices a linked peer shares. */
-  devices?: number
-  since?: string
-  error?: string
+  devices?: number;
+  since?: string;
+  error?: string;
   /** The cloud providers a linked peer launches devices on. */
-  cloud?: string[]
+  cloud?: string[];
 }
 
 /** The lease state a hub's device listings carry. */
 export interface DeviceLease {
-  holder?: string
+  holder?: string;
   /** On Mason's engine, the client's own holder text; `holder` is then the principal (`key:<id>`, `account:<id>`). */
-  label?: string
+  label?: string;
   /** The holder session (`hs_…`) it was taken under, whose callers alone may use, renew or release it; absent for one taken under none. */
-  holderId?: string
-  description?: string
+  holderId?: string;
+  description?: string;
   /** RFC 3339 start of the grant or reservation. Older hubs omit the active start. */
-  startsAt?: string
+  startsAt?: string;
   /** RFC 3339: the end of the lease's fixed window. */
-  expiresAt: string
+  expiresAt: string;
 }
 
 /** A hub's lease on one device (`POST /v1/leases`). */
 export interface Lease {
   /** The hub restored this active grant and awaits its holder’s next attach. */
-  awaitingAttach?: boolean
+  awaitingAttach?: boolean;
   /** Sent as X-Maestro-Lease. */
-  id: string
-  device: string
-  holder?: string
+  id: string;
+  device: string;
+  holder?: string;
   /** On Mason's engine, the client's own holder text; `holder` is then the principal (`key:<id>`, `account:<id>`). */
-  label?: string
+  label?: string;
   /** The holder session (`hs_…`) it was taken under, whose callers alone may use, renew or release it; absent for one taken under none. */
-  holderId?: string
-  description?: string
+  holderId?: string;
+  description?: string;
   /** RFC 3339: the start of the window (the grant, for a lease taken now). A renew leaves it. */
-  startsAt?: string
+  startsAt?: string;
   /** RFC 3339: the end of the window. Using the lease never moves it; only `renew()` does. */
-  expiresAt: string
+  expiresAt: string;
   /** 'scheduled' until the window starts (a reservation), then 'active'. */
-  state?: 'scheduled' | 'active'
+  state?: "scheduled" | "active";
   /** The window's length in seconds. */
-  ttlSec: number
+  ttlSec: number;
   /** The device's maximum window in seconds. */
-  maxSec?: number
+  maxSec?: number;
   /** True when the hub booted the device for this lease; it shuts it down again when the lease ends. */
-  booted?: boolean
+  booted?: boolean;
 }
 
 /**
@@ -746,25 +746,25 @@ export interface Lease {
  * it ('26' matches '26.5'), hub as the hub's name.
  */
 export interface LeaseSelector {
-  platform?: string
-  kind?: string
-  name?: string
-  osVersion?: string
-  hub?: string
+  platform?: string;
+  kind?: string;
+  name?: string;
+  osVersion?: string;
+  hub?: string;
   /** Let a shut-down simulator or AVD be picked; the hub boots it for the lease. */
-  boot?: boolean
+  boot?: boolean;
   /** 'cloud' launches a cloud device for the lease (name is then the model). */
-  location?: 'cloud'
+  location?: "cloud";
   /** The cloud provider (default devicefarm). */
-  provider?: string
+  provider?: string;
   /** A cloud lease's OS range, at max's own precision. */
-  osVersionMin?: string
-  osVersionMax?: string
+  osVersionMin?: string;
+  osVersionMax?: string;
   /**
    * A browser that offers every one of these. Only browsers carry features,
    * so naming any picks a browser: the least capable match in the mesh.
    */
-  features?: Array<'gpu' | 'videoDecode' | 'hevc'>
+  features?: Array<"gpu" | "videoDecode" | "hevc">;
   /**
    * A lease's wait on a Mason master, in whole seconds from 0 to 1800
    * (default 600 there): a browser lease that finds no free matching
@@ -772,59 +772,59 @@ export interface LeaseSelector {
    * answers at once. Lease-only, and read only by a master, which removes
    * it before the lease reaches its engine; a hub ignores it.
    */
-  waitSec?: number
+  waitSec?: number;
 }
 
 /** Options for opening a driver on a device (`mason daemon attach`). */
 export interface AttachOptions {
   /** android | ios | web | mock. Inferred from the device id when omitted. */
-  platform?: string
+  platform?: string;
   /** uiautomator2 | wda | appium | mock | cdp | playwright | … */
-  driver?: string
+  driver?: string;
   /** App to install (.apk / .app / .ipa). */
-  appFile?: string
+  appFile?: string;
   /** App bundle id / package. */
-  appId?: string
+  appId?: string;
   /** URL for web sessions. */
-  url?: string
+  url?: string;
   /** iOS development team id for signing WDA. */
-  teamId?: string
-  wdaBundleId?: string
-  appiumUrl?: string
+  teamId?: string;
+  wdaBundleId?: string;
+  appiumUrl?: string;
   /** Initial session variables. */
-  env?: Record<string, string>
+  env?: Record<string, string>;
   /** Artifact capture: none | on-failure | all. */
-  artifacts?: string
-  noAppInstall?: boolean
-  noDriverInstall?: boolean
+  artifacts?: string;
+  noAppInstall?: boolean;
+  noDriverInstall?: boolean;
   /** Seconds. */
-  driverStartTimeout?: number
+  driverStartTimeout?: number;
   /** Milliseconds. */
-  waitForIdleTimeout?: number
+  waitForIdleTimeout?: number;
   /** Milliseconds. */
-  conditionTimeout?: number
+  conditionTimeout?: number;
   /** Milliseconds between steps. */
-  stepDelay?: number
-  typingFrequency?: number
+  stepDelay?: number;
+  typingFrequency?: number;
   /** Hard per-command timeout in milliseconds (0 = none). */
-  commandTimeout?: number
+  commandTimeout?: number;
   /** Auto-dismiss system alerts between steps (default true). */
-  alertMonitor?: boolean
+  alertMonitor?: boolean;
   /** Report directory; one you name is never deleted by the daemon. */
-  outputDir?: string
+  outputDir?: string;
   /**
    * Delete the daemon-owned report directory at detach. By default it is
    * kept, and the daemon's housekeeping sweep deletes it after 3 idle days.
    */
-  discardReports?: boolean
+  discardReports?: boolean;
   /** Base directory for relative paths in steps. */
-  flowDir?: string
+  flowDir?: string;
   /**
    * Driver-specific extras: headed, browser, windowSize, browserArgs, userDataDir, androidTcpForward, capsFile, newCommandTimeout, networkLog (`NetworkLogOptions`), initScripts (a list of `InitScriptOptions`, or of files).
    * browserArgs is a list of flags for the browser, each `--name` or `--name=value`; a remote caller cannot set it.
    * A hub refuses capsFile, driver appium and appiumUrl as FORBIDDEN: Appium attaches only over the unix socket.
    */
-  extra?: Record<string, unknown>
+  extra?: Record<string, unknown>;
   /**
    * Keys for the AI checks (`assertWithAI`, `assertNoDefectsWithAI`), used
    * only by a daemon whose own config.json has no `ai` block (a hub uses
@@ -832,7 +832,7 @@ export interface AttachOptions {
    * session's AI steps only, never echoes or forwards them; the client
    * sends them with the attach and keeps them nowhere.
    */
-  ai?: AIKeys
+  ai?: AIKeys;
 }
 
 /**
@@ -842,43 +842,43 @@ export interface AttachOptions {
  */
 export interface InitScriptOptions {
   /** What removes or replaces the script; no two scripts share one. */
-  name?: string
+  name?: string;
   /** The script's text. Nothing in it is expanded. */
-  source?: string
+  source?: string;
   /**
    * The script's file, or a `blob:` ref. A relative one starts from the
    * attach's `flowDir`, else from this process's working directory. On a hub
    * the client uploads it.
    */
-  file?: string
+  file?: string;
   /** Run in every frame, not only in each tab's top document. */
-  allFrames?: boolean
+  allFrames?: boolean;
 }
 
 /** The AI checks' keys an attach may carry. */
 export interface AIKeys {
   /** TypeSafe's Jev (System One) API key. */
-  jevKey?: string
+  jevKey?: string;
   /** An Anthropic API key, for the Claude Haiku, Sonnet and Opus stages. */
-  anthropicKey?: string
+  anthropicKey?: string;
 }
 
 /** One stage an AI check asked, in order. */
 export interface AIEscalation {
   /** `jev-1.14.0`, `claude-haiku-5-5`, `claude-sonnet-5-5` or `claude-opus-5-5`. */
-  model: string
-  verdict?: 'pass' | 'fail' | 'unsure'
+  model: string;
+  verdict?: "pass" | "fail" | "unsure";
   /** Jev's noul, or the model's confidence. */
-  confidence?: number
-  costUsd: number
+  confidence?: number;
+  costUsd: number;
   /**
    * Why the stage did not answer or did not stop: `no-key`, `budget`,
    * `error`, `below-threshold`, or `unsupported` (Jev, skipped by an
    * `assertWithAI` with a `reference`: it judges one image).
    */
-  reason?: string
+  reason?: string;
   /** The stage's error, when it failed (never a key). */
-  error?: string
+  error?: string;
 }
 
 /**
@@ -887,30 +887,30 @@ export interface AIEscalation {
  * `fail` or an `unsure` means.
  */
 export interface AICheckResult {
-  verdict: 'pass' | 'fail' | 'unsure'
-  confidence: number
+  verdict: "pass" | "fail" | "unsure";
+  confidence: number;
   /** The model that answered (empty when none did). */
-  model: string
-  escalations: AIEscalation[]
+  model: string;
+  escalations: AIEscalation[];
   /** What the answering model saw on the screen. */
-  observed: string
-  costUsd: number
+  observed: string;
+  costUsd: number;
 }
 
 /** A Dynamic Type size `setTextSize` accepts, smallest first. */
 export type TextSize =
-  | 'extraSmall'
-  | 'small'
-  | 'medium'
-  | 'large'
-  | 'extraLarge'
-  | 'extraExtraLarge'
-  | 'extraExtraExtraLarge'
-  | 'accessibilityMedium'
-  | 'accessibilityLarge'
-  | 'accessibilityExtraLarge'
-  | 'accessibilityExtraExtraLarge'
-  | 'accessibilityExtraExtraExtraLarge'
+  | "extraSmall"
+  | "small"
+  | "medium"
+  | "large"
+  | "extraLarge"
+  | "extraExtraLarge"
+  | "extraExtraExtraLarge"
+  | "accessibilityMedium"
+  | "accessibilityLarge"
+  | "accessibilityExtraLarge"
+  | "accessibilityExtraExtraLarge"
+  | "accessibilityExtraExtraExtraLarge";
 
 /**
  * What `setTextSize` and `resetTextSize` answer, in the step's `data`. iOS
@@ -923,60 +923,60 @@ export interface TextSizeResult {
    * physical iPhone `device` means no size is set: the app follows the
    * device's own Settings.
    */
-  size: TextSize | 'device'
+  size: TextSize | "device";
   /** The size before this step, `device` likewise. */
-  previous: TextSize | 'device'
+  previous: TextSize | "device";
   /**
    * `simulator`: the whole simulator (`simctl ui content_size`); `app`: the
    * app under test on a physical iPhone, relaunched with
    * `-UIPreferredContentSizeCategoryName`.
    */
-  scope: 'simulator' | 'app'
+  scope: "simulator" | "app";
   /** The app relaunched (scope `app` only). */
-  appId?: string
+  appId?: string;
 }
 
 /** The media features `setDeviceEmulation` takes, each with its values. */
 export interface DeviceMediaFeatures {
-  'prefers-reduced-motion'?: 'reduce' | 'no-preference'
-  'prefers-contrast'?: 'more' | 'less' | 'custom' | 'no-preference'
-  'prefers-color-scheme'?: 'dark' | 'light'
-  'forced-colors'?: 'active' | 'none'
+  "prefers-reduced-motion"?: "reduce" | "no-preference";
+  "prefers-contrast"?: "more" | "less" | "custom" | "no-preference";
+  "prefers-color-scheme"?: "dark" | "light";
+  "forced-colors"?: "active" | "none";
 }
 
 /** What `resetDeviceEmulation` can reset; `mediaFeatures` is all of them. */
 export type DeviceEmulationKey =
-  | 'timezone'
-  | 'locale'
-  | 'media'
-  | 'touch'
-  | 'safeAreaInsets'
-  | 'mediaFeatures'
-  | keyof DeviceMediaFeatures
+  | "timezone"
+  | "locale"
+  | "media"
+  | "touch"
+  | "safeAreaInsets"
+  | "mediaFeatures"
+  | keyof DeviceMediaFeatures;
 
 /** A string that holds a flow variable, such as `${SCHEME}`. */
-export type WithVariable = `${string}\${${string}}${string}`
+export type WithVariable = `${string}\${${string}}${string}`;
 
 /** `DeviceMediaFeatures` as `setDeviceEmulation` takes them: a value may hold a flow variable. */
 export type DeviceMediaFeaturesInput = {
   [Feature in keyof DeviceMediaFeatures]:
     | DeviceMediaFeatures[Feature]
-    | WithVariable
-}
+    | WithVariable;
+};
 
 /** An emulated touch screen, or with `enabled: false` a device without one. */
 export interface TouchEmulation {
-  enabled: boolean
+  enabled: boolean;
   /** 1–16, 5 by default; not answered while `enabled` is false. */
-  maxTouchPoints?: number
+  maxTouchPoints?: number;
 }
 
 /** `env(safe-area-inset-*)` in CSS pixels; one left out is 0. */
 export interface SafeAreaInsets {
-  top?: number
-  bottom?: number
-  left?: number
-  right?: number
+  top?: number;
+  bottom?: number;
+  left?: number;
+  right?: number;
 }
 
 /**
@@ -986,34 +986,34 @@ export interface SafeAreaInsets {
  * means the device is as the session found it.
  */
 export interface DeviceEmulationState {
-  timezone?: string
-  locale?: string
+  timezone?: string;
+  locale?: string;
   /** The app a per-app `locale` is set for. */
-  appId?: string
-  mediaFeatures: DeviceMediaFeatures
-  media?: 'screen' | 'print'
-  touch?: TouchEmulation
-  safeAreaInsets?: SafeAreaInsets
+  appId?: string;
+  mediaFeatures: DeviceMediaFeatures;
+  media?: "screen" | "print";
+  touch?: TouchEmulation;
+  safeAreaInsets?: SafeAreaInsets;
 }
 
 /** What `keyboardVisible` answers, in the step's `data`. */
 export interface KeyboardVisibleResult {
-  visible: boolean
+  visible: boolean;
   /**
    * Android only: `shown`, `hidden`, or `animating` while the keyboard
    * slides in or out.
    */
-  state?: 'shown' | 'hidden' | 'animating'
+  state?: "shown" | "hidden" | "animating";
   /**
    * Android only: the keyboard's frame in screen pixels, left out while it
    * is off screen.
    */
-  frame?: { x: number; y: number; width: number; height: number }
+  frame?: { x: number; y: number; width: number; height: number };
   /**
    * Android only: the pixels the keyboard takes from the bottom of the app
    * window (0 while it is off screen).
    */
-  bottomInset?: number
+  bottomInset?: number;
 }
 
 /**
@@ -1023,119 +1023,119 @@ export interface KeyboardVisibleResult {
  * both commands with `UNSUPPORTED`.
  */
 export interface JavascriptDialogResult {
-  type: 'alert' | 'confirm' | 'prompt' | 'beforeunload'
+  type: "alert" | "confirm" | "prompt" | "beforeunload";
   /** The page's text for the dialog; a beforeunload warning's is Chrome's own, usually empty. */
-  message: string
+  message: string;
   /** The text a prompt starts with. */
-  defaultPrompt: string
+  defaultPrompt: string;
   /** The page that opened it. */
-  url: string
+  url: string;
 }
 
 /** The entry types of the browser's network log. */
 export type NetworkLogEntryType =
-  | 'request'
-  | 'response'
-  | 'failed'
-  | 'webSocket'
+  | "request"
+  | "response"
+  | "failed"
+  | "webSocket";
 
 /** What every entry of the network log has. */
 export interface NetworkLogEntryBase {
   /** The entry's place in the session's log, one more than the entry before. */
-  seq: number
+  seq: number;
   /** When the entry was recorded, on the clock of the machine that runs the browser (ISO 8601). */
-  time: string
+  time: string;
   /** The same for a request, its redirects and its outcome. */
-  requestId: string
-  url: string
+  requestId: string;
+  url: string;
   /** What sent it: a tab's page, a frame or a worker. A WebSocket's is its document's or worker's. */
-  source: 'page' | 'iframe' | 'worker' | 'shared_worker' | 'service_worker'
+  source: "page" | "iframe" | "worker" | "shared_worker" | "service_worker";
   /** The tab, counted from 1 as they opened; absent for shared and service workers. */
-  tab?: number
+  tab?: number;
   /** The `tabLabel` `openTab` gave the tab. */
-  tabLabel?: string
+  tabLabel?: string;
   /** `mockNetwork` answered the request. */
-  mocked?: true
+  mocked?: true;
   /** `blockNetwork` refused the request. */
-  blocked?: true
+  blocked?: true;
 }
 
 /** A request, with its headers as sent, cookies included. */
 export interface NetworkRequestEntry extends NetworkLogEntryBase {
-  type: 'request'
-  method: string
+  type: "request";
+  method: string;
   /** Chrome's resource type: Document, Fetch, XHR, Script, Image, … */
-  resourceType: string
-  headers?: Record<string, string>
-  postData?: string
+  resourceType: string;
+  headers?: Record<string, string>;
+  postData?: string;
   /** `postData` was cut at `maxPayloadBytes`, or left out by the browser. */
-  postDataTruncated?: true
+  postDataTruncated?: true;
 }
 
 /** A response, a redirect's included. */
 export interface NetworkResponseEntry extends NetworkLogEntryBase {
-  type: 'response'
-  method: string
-  status: number
-  statusText?: string
-  mimeType?: string
-  headers?: Record<string, string>
-  fromCache?: boolean
+  type: "response";
+  method: string;
+  status: number;
+  statusText?: string;
+  mimeType?: string;
+  headers?: Record<string, string>;
+  fromCache?: boolean;
   /** The response has ended. */
-  finished?: boolean
+  finished?: boolean;
   /** Milliseconds from the request's start, and the lengths of its parts. */
   timing?: {
-    responseMs?: number
-    finishedMs?: number
-    dnsMs?: number
-    connectMs?: number
-    tlsMs?: number
-    waitMs?: number
-  }
+    responseMs?: number;
+    finishedMs?: number;
+    dnsMs?: number;
+    connectMs?: number;
+    tlsMs?: number;
+    waitMs?: number;
+  };
   /** Only with `networkLog: {bodies: true}`, of documents, XHR and fetch. */
-  body?: string
-  bodyBase64?: true
-  bodyTruncated?: true
+  body?: string;
+  bodyBase64?: true;
+  bodyTruncated?: true;
   /** Why there is no `body`. */
-  bodyError?: string
+  bodyError?: string;
 }
 
 /** A request that got no response, or whose response broke off. */
 export interface NetworkFailedEntry extends NetworkLogEntryBase {
-  type: 'failed'
-  method: string
-  errorText?: string
-  canceled?: boolean
-  blockedReason?: string
+  type: "failed";
+  method: string;
+  errorText?: string;
+  canceled?: boolean;
+  blockedReason?: string;
 }
 
 /** One event of a WebSocket. */
 export interface NetworkWebSocketEntry extends NetworkLogEntryBase {
-  type: 'webSocket'
+  type: "webSocket";
   event:
-    | 'created'
-    | 'handshake'
-    | 'frameSent'
-    | 'frameReceived'
-    | 'error'
-    | 'closed'
+    | "created"
+    | "handshake"
+    | "frameSent"
+    | "frameReceived"
+    | "error"
+    | "closed";
   /** Of the handshake. */
-  status?: number
-  statusText?: string
-  headers?: Record<string, string>
+  status?: number;
+  statusText?: string;
+  headers?: Record<string, string>;
   /** 1 for text, 2 for binary, whose `payload` is base64. */
-  opcode?: number
-  payload?: string
+  opcode?: number;
+  payload?: string;
   /** `payload` was cut at `maxPayloadBytes`. */
-  payloadTruncated?: true
-  errorText?: string
+  payloadTruncated?: true;
+  errorText?: string;
 }
 
 export type NetworkLogEntry =
   | NetworkRequestEntry
   | NetworkResponseEntry
   | NetworkFailedEntry
-  | NetworkWebSocketEntry
+  | NetworkWebSocketEntry;
 
 /**
  * What `getNetworkLog` answers, in the step's `data`. Browser only: other
@@ -1143,13 +1143,13 @@ export type NetworkLogEntry =
  * hold credentials as the page sent them.
  */
 export interface NetworkLogResult {
-  entries: NetworkLogEntry[]
+  entries: NetworkLogEntry[];
   /** The `since` that reads on from here. */
-  nextSeq: number
+  nextSeq: number;
   /** How many entries from `since` on the log had let go. */
-  dropped: number
+  dropped: number;
   /** The answer stopped at 8 MB: read on from `nextSeq`. */
-  more?: true
+  more?: true;
 }
 
 /**
@@ -1157,194 +1157,197 @@ export interface NetworkLogResult {
  * response, or with `failed` when `outcome` is `failed` or `any`.
  */
 export interface NetworkResponseResult {
-  request: NetworkRequestEntry
-  response?: NetworkResponseEntry
-  failed?: NetworkFailedEntry
+  request: NetworkRequestEntry;
+  response?: NetworkResponseEntry;
+  failed?: NetworkFailedEntry;
 }
 
 /** What `waitForNetworkIdle` answers, in the step's `data`. */
 export interface NetworkIdleResult {
-  idleMs: number
+  idleMs: number;
   /** Requests still running, at most the step's `maxInflight`. */
-  inflight: number
+  inflight: number;
   /** The `since` that reads on from here. */
-  nextSeq: number
+  nextSeq: number;
 }
 
 /** A browser attach's `extra.networkLog`: what its network log keeps. */
 export interface NetworkLogOptions {
   /** Keep response bodies (default false). */
-  bodies?: boolean
+  bodies?: boolean;
   /** 1 to 100,000 (default 10,000); the oldest entries go first. */
-  maxEntries?: number
+  maxEntries?: number;
   /** 1 MB to 128 MB (default 32 MB), in bytes. */
-  maxBytes?: number
+  maxBytes?: number;
   /** Where `postData` and a WebSocket `payload` are cut: 1 KB to 1 MB (default 64 KB), in bytes, and at most half of `maxBytes`. */
-  maxPayloadBytes?: number
+  maxPayloadBytes?: number;
   /** Where a response body is cut: 1 KB to 8 MB (default 1 MB), in bytes, and with `bodies` at most half of `maxBytes`. */
-  maxBodyBytes?: number
+  maxBodyBytes?: number;
 }
 
 /** One process's memory, in `getMemory`'s `processes`. */
 export interface ProcessMemory {
-  pid: number
-  name: string
+  pid: number;
+  name: string;
   /** The app the process was read for, or belongs to. */
-  appId?: string
-  bytes: number
+  appId?: string;
+  bytes: number;
   /**
    * iOS and tvOS hardware only: the process runs at the priority of what is
    * on screen. Of an app's WebContent processes it marks the one that holds
    * the page in front.
    */
-  foreground?: boolean
+  foreground?: boolean;
   /** Android only: meminfo's App Summary, in bytes. */
   breakdown?: {
-    javaHeap?: number
-    nativeHeap?: number
-    code?: number
-    stack?: number
-    graphics?: number
-    privateOther?: number
-    system?: number
-    swapPss?: number
-  }
+    javaHeap?: number;
+    nativeHeap?: number;
+    code?: number;
+    stack?: number;
+    graphics?: number;
+    privateOther?: number;
+    system?: number;
+    swapPss?: number;
+  };
 }
 
 /** What `getMemory` answers, in the step's `data`. */
 export interface MemoryResult {
-  platform: string
+  platform: string;
   /** What `bytes` are: the footprint (iOS, tvOS, simulators) or PSS (Android). */
-  measure: 'footprint' | 'pss'
+  measure: "footprint" | "pss";
   /** When the memory was measured (RFC 3339). */
-  at: string
-  readMs: number
+  at: string;
+  readMs: number;
   /** False when no such process runs: `bytes` is 0 then. */
-  running: boolean
+  running: boolean;
   /** The sum over `processes`. */
-  bytes: number
+  bytes: number;
   /** Foreground first, then the largest. */
-  processes: ProcessMemory[]
+  processes: ProcessMemory[];
   /** Processes found and not measured: one reading measures at most 32, and on Android for at most 20 s. */
-  more?: number
+  more?: number;
   /** Android: other packages share the app's uid, so only processes named after the package count. */
-  sharedUid?: boolean
+  sharedUid?: boolean;
 }
 
 /** One target of `startMemorySampler`: an app, a process name, or the app's processes with that name. */
 export interface MemoryTarget {
-  appId?: string
-  process?: string
+  appId?: string;
+  process?: string;
   /** The target's name in the samples: `process`, else `appId`, by default. */
-  label?: string
+  label?: string;
 }
 
 /** What `startMemorySampler` answers, in the step's `data`. */
 export interface MemorySamplerStarted {
-  platform: string
-  measure: 'footprint' | 'pss'
-  intervalMs: number
-  startedAt: string
-  targets: Array<MemoryTarget & { label: string }>
+  platform: string;
+  measure: "footprint" | "pss";
+  intervalMs: number;
+  startedAt: string;
+  targets: Array<MemoryTarget & { label: string }>;
 }
 
 /** One reading of the memory sampler: `targets` by label, or `error` for one that failed. */
 export interface MemorySample {
-  seq: number
+  seq: number;
   /** When the values were measured, by the clock of the computer the device is on. */
-  at: string
-  readMs?: number
+  at: string;
+  readMs?: number;
   targets?: Record<
     string,
     {
       /** 0 when the target was not running. */
-      bytes: number
-      processes: Array<{ pid: number; bytes: number; foreground?: boolean }>
-      more?: number
-      sharedUid?: boolean
+      bytes: number;
+      processes: Array<{ pid: number; bytes: number; foreground?: boolean }>;
+      more?: number;
+      sharedUid?: boolean;
     }
-  >
-  error?: string
+  >;
+  error?: string;
 }
 
 /** What `getMemorySamples` answers, in the step's `data`. */
 export interface MemorySamples {
-  samples: MemorySample[]
+  samples: MemorySample[];
   /** The `since` that reads on from here. */
-  next: number
+  next: number;
   /** There are more readings after `next` already. */
-  more: boolean
-  running: boolean
+  more: boolean;
+  running: boolean;
   /** The oldest readings, no longer kept. */
-  dropped: number
+  dropped: number;
 }
 
 /** What `stopMemorySampler` answers, in the step's `data`. */
 export interface MemorySamplerSummary {
-  measure: 'footprint' | 'pss'
-  startedAt: string
-  intervalMs: number
-  running: boolean
-  endedBy?: 'stop' | 'limit'
+  measure: "footprint" | "pss";
+  startedAt: string;
+  intervalMs: number;
+  running: boolean;
+  endedBy?: "stop" | "limit";
   /** The failed ones included. */
-  readings: number
-  failed: number
-  dropped: number
+  readings: number;
+  failed: number;
+  dropped: number;
   /** The longest time between two good readings in turn. */
-  longestGapMs: number
-  /** By label. The bytes are of the readings in which the target ran. */
+  longestGapMs: number;
+  /** By label. The bytes and `restarts` are of the readings in `count`. */
   targets: Record<
     string,
     {
-      appId?: string
-      process?: string
-      count: number
+      appId?: string;
+      process?: string;
+      /** The readings that measured all its processes. */
+      count: number;
+      /** Those that left some of them out (`more`). */
+      partial: number;
       /** The readings in which it was not running. */
-      absent: number
-      /** How often a process had gone and another had come since it last ran. */
-      restarts: number
-      min: number
-      max: number
-      mean: number
-      first: number
-      last: number
+      absent: number;
+      /** How often a process had gone and another had come since the last one. */
+      restarts: number;
+      min: number;
+      max: number;
+      mean: number;
+      first: number;
+      last: number;
     }
-  >
+  >;
 }
 
 /** What `startSampler` answers, in the step's `data`. */
 export interface SamplerStarted {
-  kind: 'cpu' | 'memory' | 'frames'
-  appId: string
-  intervalMs: number
+  kind: "cpu" | "memory" | "frames";
+  appId: string;
+  intervalMs: number;
 }
 
 /** One sample a sampler took: milliseconds since it started, and the value in its unit. */
 export interface Sample {
-  atMs: number
-  value: number
+  atMs: number;
+  value: number;
 }
 
 /** What `stopSampler` answers, in the step's `data`: the same fields on every platform. */
 export interface SamplerResult extends SamplerStarted {
   /** `percent` (cpu), `bytes` (memory) or `fps` (frames). */
-  unit: string
-  durationMs: number
-  count: number
-  min: number
-  max: number
-  mean: number
-  samples: Sample[]
+  unit: string;
+  durationMs: number;
+  count: number;
+  min: number;
+  max: number;
+  mean: number;
+  samples: Sample[];
 }
 
 /** What `installApp({ url })` answers. */
 export interface InstallAppResult {
   /** The installed app's id, when the daemon could read it or the caller named it. */
-  appId?: string
+  appId?: string;
   /** True when the device's hub already installed the build with this ETag and skipped it. */
-  cached?: boolean
+  cached?: boolean;
   /** The download's ETag. */
-  etag?: string
+  etag?: string;
 }
 
 /**
@@ -1353,14 +1356,14 @@ export interface InstallAppResult {
  * `dumpsys package` prints them; a field it does not print is ''.
  */
 export interface DeviceShellResult {
-  query: string
-  package?: string
-  versionName?: string
-  versionCode?: string
+  query: string;
+  package?: string;
+  versionName?: string;
+  versionCode?: string;
   /** As printed, e.g. '2026-11-30 10:12:44' (device local time). */
-  firstInstallTime?: string
-  lastUpdateTime?: string
-  [field: string]: unknown
+  firstInstallTime?: string;
+  lastUpdateTime?: string;
+  [field: string]: unknown;
 }
 
 export interface BootOptions {
@@ -1368,128 +1371,128 @@ export interface BootOptions {
    * ios | android. May be left out: an `avd:<name>` id means android, and a
    * name or UDID the daemon lists picks that device's platform.
    */
-  platform?: string
+  platform?: string;
   /** Simulator name or UDID, AVD name or `avd:<name>`, e.g. 'iPhone 16'. */
-  name: string
+  name: string;
   /** Seconds. */
-  bootTimeout?: number
+  bootTimeout?: number;
   /** On a hub: the hub whose machine boots it (default: the hub asked, or a qualified name's suffix). */
-  hub?: string
+  hub?: string;
 }
 
 /** Options for `createDevice()`: a simulator (`type`, `runtime`) or an AVD (`image`, `profile`, …). */
 export interface CreateDeviceOptions {
   /** Required for a simulator or AVD; a cloud device takes `cloud.platform`. */
-  platform?: 'ios' | 'android' | string
+  platform?: "ios" | "android" | string;
   /** Name of the new simulator or AVD (required for one). */
-  name?: string
+  name?: string;
   /** Launch a cloud device instead (direct mode, on this computer's daemon). */
-  cloud?: CloudSpec
+  cloud?: CloudSpec;
   /** iOS device type name or id (default: the newest iPhone the runtime supports). */
-  type?: string
+  type?: string;
   /** iOS runtime, e.g. 'iOS-26-5' or '26.5' (default: the newest installed). */
-  runtime?: string
+  runtime?: string;
   /** Android system image package (default: the newest installed google_apis image for the host's ABI). */
-  image?: string
+  image?: string;
   /** Android hardware profile (default 'pixel_8'). */
-  profile?: string
+  profile?: string;
   /** Android data partition size (default '6G', at most '10G'). */
-  dataSize?: string
+  dataSize?: string;
   /** Download a missing Android image with sdkmanager; needs `acceptLicenses`. */
-  installImage?: boolean
-  acceptLicenses?: boolean
+  installImage?: boolean;
+  acceptLicenses?: boolean;
   /** Boot it once created (default true). */
-  boot?: boolean
+  boot?: boolean;
   /** Seconds. */
-  bootTimeout?: number
+  bootTimeout?: number;
   /** On a hub: the hub whose machine creates it, iOS or Android (default: the hub asked). */
-  hub?: string
+  hub?: string;
 }
 
 /** One iOS simulator runtime in the catalog. */
 export interface CatalogRuntime {
-  id: string
-  name: string
-  version: string
-  build?: string
-  available: boolean
-  deviceTypes?: string[]
+  id: string;
+  name: string;
+  version: string;
+  build?: string;
+  available: boolean;
+  deviceTypes?: string[];
 }
 
 /** One iPhone or iPad simulator type in the catalog. */
 export interface CatalogDeviceType {
-  id: string
-  name: string
-  productFamily: string
-  minRuntimeVersion?: string
+  id: string;
+  name: string;
+  productFamily: string;
+  minRuntimeVersion?: string;
 }
 
 /** One Android system image in the catalog. */
 export interface CatalogImage {
   /** e.g. 'system-images;android-35;google_apis;arm64-v8a' */
-  id: string
-  api: string
-  tag: string
-  abi: string
-  description?: string
-  installed: boolean
+  id: string;
+  api: string;
+  tag: string;
+  abi: string;
+  description?: string;
+  installed: boolean;
 }
 
 /** What `createDevice()` can make (`GET /v1/catalog`). */
 export interface CatalogResult extends Envelope {
-  ios?: { runtimes: CatalogRuntime[]; deviceTypes: CatalogDeviceType[] }
-  android?: { images: CatalogImage[]; profiles: string[] }
+  ios?: { runtimes: CatalogRuntime[]; deviceTypes: CatalogDeviceType[] };
+  android?: { images: CatalogImage[]; profiles: string[] };
   /** Why a platform's catalog is missing, when no platform was asked for. */
-  errors?: Record<string, string>
+  errors?: Record<string, string>;
   /** With `location: 'cloud'`: each cloud provider's launchable models. */
-  cloud?: CloudCatalog[]
+  cloud?: CloudCatalog[];
 }
 
 // ---------------------------------------------------------------------------
 // Daemon
 
 export interface DaemonInfo {
-  name: string
-  pid: number
-  apiVersion: string
-  version: string
-  socketPath: string
-  httpAddr?: string
-  startedAt: string
-  startArgs?: string[]
-  runDir: string
-  reportsDir: string
+  name: string;
+  pid: number;
+  apiVersion: string;
+  version: string;
+  socketPath: string;
+  httpAddr?: string;
+  startedAt: string;
+  startArgs?: string[];
+  runDir: string;
+  reportsDir: string;
   /** Seconds; 0 = never. */
-  idleTimeout: number
+  idleTimeout: number;
   /** True when the TCP listener serves HTTPS. */
-  tls?: boolean
+  tls?: boolean;
   /** The hub's name when the daemon is a hub: it leases its devices. */
-  hub?: string
+  hub?: string;
 }
 
 export interface StatusResult extends Envelope {
-  daemon: DaemonInfo
-  devices: DeviceInfo[]
-  idleShutdownAt?: string
+  daemon: DaemonInfo;
+  devices: DeviceInfo[];
+  idleShutdownAt?: string;
   /** The cloud providers this daemon launches devices on. */
-  cloud?: CloudStatus[]
+  cloud?: CloudStatus[];
 }
 
 export interface DaemonEvent {
-  seq: number
-  time: string
+  seq: number;
+  time: string;
   /**
    * step | nestedStep | device.attached | device.detached | device.booted |
    * device.capture (message capturing | unavailable | lost, error the reason) | …
    */
-  type: string
-  device?: string
-  depth?: number
-  step?: string
-  passed?: boolean
-  durationMs?: number
-  error?: string
-  message?: string
+  type: string;
+  device?: string;
+  depth?: number;
+  step?: string;
+  passed?: boolean;
+  durationMs?: number;
+  error?: string;
+  message?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -1497,34 +1500,34 @@ export interface DaemonEvent {
 
 export interface StreamOptions {
   /** Requested frame rate, 3 to 60 (default 15): a ceiling on Android, advisory on iOS. */
-  fps?: number
+  fps?: number;
   /** Include the device's audio when it has any (default false). */
-  audio?: boolean
+  audio?: boolean;
   /** Ends the stream: `body` then closes cleanly. */
-  signal?: AbortSignal
+  signal?: AbortSignal;
 }
 
 /** A device's live screen: fragmented MP4 (an init segment, then one fragment per frame). */
 export interface VideoStream {
   /** The running frame rate, or 'device' when the device picks it (iOS). */
-  fps: number | 'device'
+  fps: number | "device";
   /** Whether the stream carries an audio track. */
-  audio: boolean
+  audio: boolean;
   /** The tracks' codecs, as MediaSource wants them: `avc3.640028`, `avc3.640028,mp4a.40.2`, `…,ipcm`, `…,fpcm`. */
-  codecs: string
-  body: ReadableStream<Uint8Array>
+  codecs: string;
+  body: ReadableStream<Uint8Array>;
 }
 
 // ---------------------------------------------------------------------------
 // Platform info (GET /info)
 
 export interface PlatformInfo {
-  platform: string
-  osVersion?: string
-  deviceName?: string
-  deviceId?: string
-  isSimulator?: boolean
-  screenWidth?: number
-  screenHeight?: number
-  [key: string]: unknown
+  platform: string;
+  osVersion?: string;
+  deviceName?: string;
+  deviceId?: string;
+  isSimulator?: boolean;
+  screenWidth?: number;
+  screenHeight?: number;
+  [key: string]: unknown;
 }
