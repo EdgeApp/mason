@@ -2179,7 +2179,12 @@ describe('Backup coverage of the 1.x master schema', function () {
       const fingerprint = c.fingerprint('w1')
       master.nodeDevices.replace(localOperator, fingerprint, {
         devices: [
-          { id: 'mock-1', name: 'Restored phone', capabilities: { a: 1 } },
+          {
+            id: 'mock-1',
+            name: 'Restored phone',
+            capabilities: { a: 1 },
+            autoRestart: false,
+          },
           { id: 'mock-2', description: 'Second', leaseMaxSeconds: 600 },
         ],
         engine: { adbPath: '/opt/adb' },

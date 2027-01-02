@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- added: A phone can be restarted through the master and the nodes: `POST /api/v2/test-devices/devices/<id>/restart` for the holder of its lease, who keeps it, or with `testDevices.manage` while nobody holds it; `GET` of the same path follows it, with `testDevices.read`. The listing says whether a phone has a `passcode`, how its last restart ended and what needs a person's hand. See `docs/api.md` (Restarting a phone) (EdgeApp/mason#186).
+- added: A shared phone's `autoRestart` in its node's device configuration: `false` keeps Mason from restarting it by itself. It is on for every phone shared before (EdgeApp/mason#186).
 - fixed: An iPhone no longer fails on another iPhone's error. All iPhones of one Apple team and iOS version wrote one WebDriverAgent start log, so a working phone could read a broken one's `Timed out waiting for all destinations` and be taken out of the pool. Each phone now has its own, `logs/runner-<udid>.log` (EdgeApp/mason#67).
 - fixed: Two iPhones of one Apple team and iOS version that both need WebDriverAgent built no longer build it at the same time in one directory, where the second could fail with an error that was not its own. The second waits for the first's build and uses it, or fails with it when the reason, such as signing, is the same for both (EdgeApp/mason#67).
 - fixed: A phone whose preparation failed or is still running is listed `"ready": false`, in every listing and answer, with the reason in `prep` as before. It used to be listed `ready` while nothing could run on it (EdgeApp/mason#67).

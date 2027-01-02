@@ -504,6 +504,54 @@ describe('/api/v2/test-devices: the proxy on its own', function () {
       status: 403,
       body: { error: LIST_LACKS_LEASE },
     })
+    // Restarting a phone goes through with either permission: the engine
+    // decides which one counts for it. Following one is a read.
+    const restart = '/devices/R5CT@node-1/restart'
+    for (const [permissions, status] of [
+      [['testDevices.lease'], 200],
+      [['testDevices.manage'], 200],
+      [['testDevices.lease', 'testDevices.manage'], 200],
+      [['testDevices.read'], 403],
+    ] as const) {
+      const answer = await ask(
+        { role: 'manager', label: 'key:r', permissions: [...permissions] },
+        'POST',
+        restart,
+      )
+      assert.equal(answer.status, status, permissions.join())
+      if (status === 200) assert.deepEqual(answer.perms, permissions)
+      else assert.deepEqual(answer.body, { error: LIST_LACKS_LEASE })
+    }
+    assert.deepEqual(await ask(tester, 'POST', restart), {
+      status: 403,
+      body: { error: NEEDS_LEASE },
+    })
+    assert.deepEqual((await ask(readOnly, 'GET', restart)).perms, [
+      'testDevices.read',
+    ])
+    assert.deepEqual(
+      await ask(
+        {
+          role: 'manager',
+          label: 'key:n',
+          permissions: ['testDevices.manage'],
+        },
+        'GET',
+        restart,
+      ),
+      {
+        status: 403,
+        body: {
+          error: "This key's permission list does not include testDevices.read",
+        },
+      },
+    )
+    // Nothing else of a manager's goes through beside it.
+    for (const [method, route] of [
+      ['DELETE', restart],
+      ['POST', `${restart}/now`],
+    ] as const)
+      assert.equal((await ask(ender, method, route)).status, 403, route)
     // An admin with no list carries every test-device permission.
     assert.deepEqual(
       (await ask({ role: 'admin', label: 'account:1' }, 'GET', '/devices'))

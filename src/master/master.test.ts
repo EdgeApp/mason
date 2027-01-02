@@ -328,6 +328,25 @@ describe('Master database, setup and import', function () {
     db.close()
   })
 
+  it('migration 66 lets Mason restart the phones shared before, and replays over a database that has the column', () => {
+    const db = new DatabaseSync(path.join(root, 'auto-restart.sqlite'))
+    migrateMaster(db)
+    db.exec(`ALTER TABLE node_devices DROP COLUMN auto_restart;
+      INSERT INTO node_devices(node,device,created_at,updated_at) VALUES('w','phone',0,0);
+      UPDATE meta SET value='65' WHERE key='master_schema';`)
+    migrateMaster(db)
+    assert(MASTER_SCHEMA >= 66)
+    const stored = (): unknown =>
+      db.prepare('SELECT auto_restart FROM node_devices').get()?.auto_restart
+    assert.equal(stored(), 1)
+    db.exec('UPDATE node_devices SET auto_restart=0')
+    // Replaying from 65 keeps the column and its values.
+    db.exec("UPDATE meta SET value='65' WHERE key='master_schema'")
+    migrateMaster(db)
+    assert.equal(stored(), 0)
+    db.close()
+  })
+
   it('migration 59 adds the browser pools’ probe records, one per pool, and replays over a database that has them', () => {
     const db = new DatabaseSync(path.join(root, 'probes.sqlite'))
     migrateMaster(db)

@@ -116,6 +116,7 @@ interface Row {
   capabilities: string | null
   shaping: string | null
   lease_max_seconds: number | null
+  auto_restart: number
   unshare_after_lease: number
   created_at: number
   updated_at: number
@@ -941,6 +942,7 @@ export class NodeDevices {
           : {
               leaseMaxSeconds: Math.min(row.lease_max_seconds, leaseMaxSeconds),
             }),
+        ...(row.auto_restart === 0 ? { autoRestart: false } : {}),
         offered: row.unshare_after_lease === 0,
       }
     })
@@ -1306,6 +1308,7 @@ export class NodeDevices {
       ...(row.lease_max_seconds == null
         ? {}
         : { leaseMaxSeconds: row.lease_max_seconds }),
+      ...(row.auto_restart === 0 ? { autoRestart: false } : {}),
       unshareAfterLease: row.unshare_after_lease === 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -1533,6 +1536,7 @@ export class NodeDevices {
           'capabilities',
           'shaping',
           'leaseMaxSeconds',
+          'autoRestart',
         ].includes(field)
       )
         throw new NodeDevicesRefusal(
@@ -1570,7 +1574,8 @@ export class NodeDevices {
       computer &&
       (value.capabilities != null ||
         value.shaping != null ||
-        value.leaseMaxSeconds != null)
+        value.leaseMaxSeconds != null ||
+        value.autoRestart != null)
     )
       throw new NodeDevicesRefusal(
         "The node's own screen (mac) takes only a name and a description",
@@ -1609,6 +1614,11 @@ export class NodeDevices {
         )
       out.leaseMaxSeconds = seconds
     }
+    if (value.autoRestart != null) {
+      if (typeof value.autoRestart !== 'boolean')
+        throw new NodeDevicesRefusal("A device's autoRestart is true or false")
+      out.autoRestart = value.autoRestart
+    }
     return out
   }
 
@@ -1639,11 +1649,11 @@ export class NodeDevices {
     const now = this.now()
     this.db
       .prepare(
-        `INSERT INTO node_devices(node,device,name,description,capabilities,shaping,lease_max_seconds,unshare_after_lease,created_at,updated_at)
-         VALUES(?,?,?,?,?,?,?,0,?,?)
+        `INSERT INTO node_devices(node,device,name,description,capabilities,shaping,lease_max_seconds,auto_restart,unshare_after_lease,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,?,?,0,?,?)
          ON CONFLICT(node,device) DO UPDATE SET name=excluded.name,description=excluded.description,
            capabilities=excluded.capabilities,shaping=excluded.shaping,lease_max_seconds=excluded.lease_max_seconds,
-           unshare_after_lease=0,updated_at=excluded.updated_at`,
+           auto_restart=excluded.auto_restart,unshare_after_lease=0,updated_at=excluded.updated_at`,
       )
       .run(
         fingerprint,
@@ -1655,6 +1665,7 @@ export class NodeDevices {
           : JSON.stringify(device.capabilities),
         device.shaping == null ? null : JSON.stringify(device.shaping),
         device.leaseMaxSeconds ?? null,
+        device.autoRestart === false ? 0 : 1,
         now,
         now,
       )
