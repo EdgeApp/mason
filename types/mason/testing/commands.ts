@@ -677,7 +677,7 @@ export interface GetMemoryParams {
   timeout?: number
   /** Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353). */
   platform?: string
-  /** Bundle id or package (default, when process is not given either: the session's app) */
+  /** Bundle id or package (default, when process is not given either: the flow file's own app, else the session's) */
   appId?: string
   /** Exact process name, e.g. com.apple.WebKit.WebContent */
   process?: string

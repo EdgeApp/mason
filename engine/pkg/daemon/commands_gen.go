@@ -473,7 +473,7 @@ var CommandSpecs = map[string]CommandSpec{
 		{Key: "label", Type: "string", Doc: ""},
 		{Key: "timeout", Type: "int", Doc: ""},
 		{Key: "platform", Type: "string", Doc: "Platform restricts this step to a single platform; when set and it doesn't match the running driver, the step is skipped (Maestro #1353)."},
-		{Key: "appId", Type: "string", Doc: "Bundle id or package (default, when process is not given either: the session's app)"},
+		{Key: "appId", Type: "string", Doc: "Bundle id or package (default, when process is not given either: the flow file's own app, else the session's)"},
 		{Key: "process", Type: "string", Doc: "Exact process name, e.g. com.apple.WebKit.WebContent"},
 	}},
 	"getMemorySamples": {Name: "getMemorySamples", Scalar: "", ValueLess: false, Compound: false, FreeForm: false, Doc: "Answers the memory sampler's readings after since, oldest first, as {samples: [{seq, at, readMs, targets: {label: {bytes, processes}}} or {seq, at, error}], next, more, running, dropped}, while it goes on and after it stopped. next is the since that reads on from here.", Fields: []FieldSpec{
