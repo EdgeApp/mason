@@ -255,7 +255,7 @@ func TestHoldFrameAnswersLate(t *testing.T) {
 		g.chrome.release("f1")
 		g.wantAnswers("s1", "1", "continue")
 		g.wantFetchCalls("enable disable", "s1", "f1")
-		wantError(t, g.wait("h", 0, 1), "no hold named")
+		wantError(t, g.wait("h", 0, 1), "is over", whyNotArmed)
 	})
 	t.Run("the session closes", func(t *testing.T) {
 		g := newHeldRig(t)

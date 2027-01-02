@@ -78,18 +78,32 @@ type networkHold struct {
 	last      string         // why it has no more the request it had last
 	passed    int            // requests that went on because of limit
 	limit     string
+	// replacing says that arm may put another in its place: it takes none.
+	replacing bool
+	missed    int // requests that went on while it took none
 }
 
 func (h *networkHold) matches(s *fetchSession, p *pausedRequest) bool {
 	return h.tab == s.tab && matchURLPattern(p.Request.URL, h.url) && (h.method == "" || strings.EqualFold(h.method, p.Request.Method))
 }
 
-// note ends an error with the requests that went on at a limit.
-func (h *networkHold) note() string {
-	if h.passed == 0 {
-		return ""
+// wants reports whether h is for r, which a preflight is for OPTIONS alone.
+func (h *networkHold) wants(r *heldRequest) bool {
+	return h.matches(r.s, r.p) && (!r.preflight || strings.EqualFold(h.method, http.MethodOptions))
+}
+
+// pauses reports whether h takes no request for now.
+func (h *networkHold) pauses() bool { return h.replacing || h.all && h.releasing > 0 }
+
+// note ends an error with the requests that went on though h is for them.
+func (h *networkHold) note() (text string) {
+	if h.passed > 0 {
+		text = fmt.Sprintf("; %s went on without being held: %s", count(h.passed, "matching request"), h.limit)
 	}
-	return fmt.Sprintf("; %s went on without being held: %s", count(h.passed, "matching request"), h.limit)
+	if h.missed > 0 {
+		text += fmt.Sprintf("; %s went on while a releaseNetwork or holdNetwork of that name ran, which failed", count(h.missed, "matching request"))
+	}
+	return text
 }
 
 // heldRequest is a request that a hold has, or that waits for a full one.
@@ -105,6 +119,7 @@ type heldRequest struct {
 	// over says that the page gave it up, and canceled that it canceled it.
 	over, canceled bool
 	attempts       []*attempt // those with no answer yet, oldest first
+	refused        error      // why Chrome did not take the last one it refused
 	state          string     // how its hold ended, once it is settled
 }
 
@@ -179,6 +194,7 @@ func (i *interceptor) hold(s *fetchSession, p *pausedRequest, params json.RawMes
 	taker, full := i.taker(r)
 	switch {
 	case taker == nil && len(full) == 0:
+		i.miss(r)
 		return false
 	case i.closing:
 		i.keep(r)
@@ -248,15 +264,25 @@ func (i *interceptor) newRequest(s *fetchSession, p *pausedRequest, params json.
 func (i *interceptor) taker(r *heldRequest) (h *networkHold, full []*networkHold) {
 	for _, h := range i.holds {
 		switch {
-		case !h.matches(r.s, r.p), r.preflight && !strings.EqualFold(h.method, http.MethodOptions):
+		case !h.wants(r):
 		case !h.all && len(h.held) > 0:
 			full = append(full, h)
-		case h.all && h.releasing > 0 && !i.closing:
+		case h.pauses() && !i.closing:
 		default:
 			return h, nil
 		}
 	}
 	return nil, full
+}
+
+// miss has the holds that take no request for now count r, which goes on. They
+// tell of it should they stay in force. mu is held.
+func (i *interceptor) miss(r *heldRequest) {
+	for _, h := range i.holds {
+		if h.pauses() && h.wants(r) {
+			h.missed++
+		}
+	}
 }
 
 // limit is the limit that r would pass, "" for none. mu is held.
@@ -334,6 +360,9 @@ func (i *interceptor) giveWaiting() {
 
 // letPass sends on a request that no hold had. mu is held.
 func (i *interceptor) letPass(r *heldRequest) {
+	if !r.over {
+		i.miss(r)
+	}
 	r.state = holdContinued
 	i.drop(r)
 	i.later(func() { i.pass(r.s, r.p, nil) })
@@ -357,10 +386,11 @@ func (i *interceptor) onward(r *heldRequest) func(func(error)) {
 	return func(then func(error)) { i.pass(r.s, r.p, then) }
 }
 
-// abort fails r as the browser closes, in place of an answer that waits for its
+// abort fails r as the session ends, in place of an answer that waits for its
 // turn. mu is held.
 func (i *interceptor) abort(r *heldRequest) {
 	i.dropQueued(r.p)
+	r.refused = nil
 	i.letGo(r, holdFailed, func(then func(error)) { i.fail(r.s, r.p, proto.NetworkErrorReasonAborted, then) })
 }
 
@@ -399,7 +429,7 @@ func (i *interceptor) answered(r *heldRequest, a *attempt, err error) {
 	case r.over && len(r.attempts) == 0:
 		i.settle(r, r.leftAs())
 	default:
-		a.refused = err
+		a.refused, r.refused = err, err
 		i.show(r)
 	}
 	i.end(a)
@@ -510,10 +540,11 @@ func (i *interceptor) inForce(name string) (*networkHold, error) {
 	return h, nil
 }
 
-// arm puts h in force, in place of one of its name that holds nothing.
+// arm puts h in force, in place of one of its name that holds nothing. When it
+// fails, that one stays in force; with none, h is remembered as over.
 func (i *interceptor) arm(ctx context.Context, h *networkHold) error {
 	i.log.tellOver(i.watch)
-	named := func(other *networkHold) bool { return other.name == h.name }
+	named := func(other *networkHold) bool { return other != h && other.name == h.name }
 	i.mu.Lock()
 	old := i.find(h.name)
 	switch {
@@ -524,7 +555,10 @@ func (i *interceptor) arm(ctx context.Context, h *networkHold) error {
 		i.unlock()
 		return fmt.Errorf("the hold %q has a request now: release it first, or use another name", h.name)
 	}
-	i.holds, i.past = slices.DeleteFunc(i.holds, named), slices.DeleteFunc(i.past, named)
+	i.past = slices.DeleteFunc(i.past, named)
+	if old != nil {
+		old.replacing = true
+	}
 	i.holds = append(i.holds, h)
 	frames := i.holdFrames(h.tab)
 	i.unlock()
@@ -534,24 +568,48 @@ func (i *interceptor) arm(ctx context.Context, h *networkHold) error {
 	}
 	i.mu.Lock()
 	defer i.unlock()
-	if err != nil && !i.closing { // a close fails what matches the hold
-		i.holds = slices.DeleteFunc(i.holds, func(other *networkHold) bool { return other == h })
-		h.ended = whyNotArmed
-		for _, r := range h.held {
-			i.letGo(r, holdContinued, i.onward(r))
+	if i.closing { // what matches the hold is failed
+		return err
+	}
+	i.past = slices.DeleteFunc(i.past, named) // old, if its tab went meanwhile
+	inForce := old != nil && old.ended == ""
+	if err == nil {
+		if inForce {
+			i.dropHold(old)
+			i.turnOffIdle(old.tab)
 		}
+		return nil
+	}
+	if inForce {
+		old.replacing = false
+	}
+	for _, r := range h.held {
+		if inForce && old.wants(r) {
+			old.missed++
+		}
+		i.letGo(r, holdContinued, i.onward(r))
+	}
+	switch {
+	case h.ended != "": // its tab is gone
+	case inForce:
+		h.ended = whyNotArmed
+		i.dropHold(h)
 		i.giveWaiting()
 		i.turnOffIdle(h.tab)
-	}
-	if old != nil && old.tab != h.tab {
-		i.turnOffIdle(old.tab)
+	default:
+		i.endHold(h, whyNotArmed)
 	}
 	return err
 }
 
+// dropHold takes h out of those in force. mu is held.
+func (i *interceptor) dropHold(h *networkHold) {
+	i.holds = slices.DeleteFunc(i.holds, func(other *networkHold) bool { return other == h })
+}
+
 // endHold takes h out of force. Of its requests it keeps nothing. mu is held.
 func (i *interceptor) endHold(h *networkHold, why string) {
-	i.holds = slices.DeleteFunc(i.holds, func(other *networkHold) bool { return other == h })
+	i.dropHold(h)
 	h.ended, h.url, h.method = why, "", ""
 	i.past = append(i.past, h)
 	if len(i.past) > maxEndedHolds {
@@ -781,10 +839,14 @@ func (i *interceptor) hearNews() {
 	}
 }
 
-// ---- the end of the browser ----
+// ---- the end of the session ----
+
+// EndHolds implements core.NetworkHolder.
+func (d *Driver) EndHolds() { d.fetch.close() }
 
 // close fails what is held, and from then on every request that a hold matches,
-// so that none goes out as the browser closes. The waits end.
+// so that none goes out while the session ends and the browser closes. The waits
+// end.
 func (i *interceptor) close() {
 	if i == nil {
 		return
@@ -839,7 +901,15 @@ func (i *interceptor) unsafeToClose(stuck string) string {
 	if len(held) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("it did not confirm within %s that %s failed", closeHoldWait, count(len(held), "held request"))
+	left := count(len(held), "held request")
+	refused := slices.IndexFunc(held, func(r *heldRequest) bool { return r.refused != nil })
+	switch {
+	case i.lost.Err() != nil:
+		return fmt.Sprintf("the connection to it ended before it confirmed that %s failed", left)
+	case refused >= 0:
+		return fmt.Sprintf("it did not fail %s: %s", left, whyRefused(held[refused].refused))
+	}
+	return fmt.Sprintf("it did not confirm within %s that %s failed", closeHoldWait, left)
 }
 
 // ---- the steps ----
@@ -903,7 +973,14 @@ func (i *interceptor) awaitHeld(ctx context.Context, step *flow.WaitForHeldReque
 		i.mu.Unlock()
 		switch {
 		case r != nil:
-			i.tellLog(r.mark) // the log shows it held by the time the step answers
+			// The log shows it held by the time the step answers, or knows that
+			// the page gave it up.
+			if over, canceled := i.tellLog(r.mark); over {
+				i.mu.Lock()
+				i.givenUp(r, canceled)
+				i.unlock()
+				continue
+			}
 			data := r.data
 			return &data, tab, nil
 		case one && step.Index > 0:
@@ -1041,13 +1118,14 @@ func (i *interceptor) tally(ctx context.Context, step *flow.ReleaseNetworkStep, 
 	case unanswered > 0 && ctx.Err() != nil:
 		return 0, fmt.Errorf("%s, and %d got no answer: %w", of, unanswered, context.Cause(ctx))
 	case unanswered > 0:
-		return 0, fmt.Errorf("%s: the browser has not answered for %d, which stay held until it does or their timeout", of, unanswered)
+		return 0, fmt.Errorf("%s: the browser has not answered for %d, which stay held until it does or their timeout%s", of, unanswered, h.note())
 	case refused != nil:
-		return 0, fmt.Errorf("%s: the browser refused the rest, which stay held: %s", of, whyRefused(refused))
+		return 0, fmt.Errorf("%s: the browser refused the rest, which stay held: %s%s", of, whyRefused(refused), h.note())
 	case released == 0:
 		return 0, fmt.Errorf("released nothing of the hold %q: %s%s", step.Name, why, h.note())
 	}
 	if step.All() && h.ended == "" && len(h.held) == 0 {
+		h.missed = 0
 		i.endHold(h, whyReleased)
 	}
 	return released, nil

@@ -276,6 +276,11 @@ func TestHoldOfARequestThePageGivesUp(t *testing.T) {
 				g.wantAnswers("s1", "1", "continue")
 				g.wantState("1", c.want)
 				if c.why == "" { // the session's end is the tab's
+					eventually(t, "Chrome's answer", func() bool {
+						g.i.mu.Lock()
+						defer g.i.mu.Unlock()
+						return g.i.find("h").ended != ""
+					})
 					wantError(t, g.release(releaseOf("h")), "is over", whyClosed)
 					return
 				}
@@ -358,7 +363,7 @@ func TestHoldTakesTheRepeatThatPausesFirst(t *testing.T) {
 func TestHoldReleaseRefused(t *testing.T) {
 	out := captureLog(t)
 	g := newHeldRig(t)
-	g.arm(&networkHold{name: "h", tab: "T1", session: "s1", url: "*/a", timeout: 400 * time.Millisecond})
+	g.arm(&networkHold{name: "h", tab: "T1", session: "s1", url: "*/a", timeout: time.Minute})
 	g.chrome.refuses(func(c fakeCall) error {
 		if c.Method == "Fetch.fulfillRequest" {
 			return &rodcdp.Error{Code: -32602, Message: "Invalid header: X-Key: header-secret"}
@@ -376,6 +381,12 @@ func TestHoldReleaseRefused(t *testing.T) {
 	g.wantHas("h", "1")
 	if got := g.state("1"); got != holdHeld {
 		t.Errorf("the log shows %q", got)
+	}
+	g.i.mu.Lock()
+	running := g.i.find("h").held[0].timer.Reset(0)
+	g.i.mu.Unlock()
+	if !running {
+		t.Error("the timeout does not run on")
 	}
 	g.wantState("1", holdTimedOut)
 	g.wantAnswers("s1", "1", "fulfill", "continue")
@@ -430,7 +441,7 @@ func TestHoldReleaseAnsweredInPart(t *testing.T) {
 func TestHoldFulfillBurst(t *testing.T) {
 	shorten(t, &recordCallWait, 50*time.Millisecond)
 	g := newHeldRig(t)
-	const requests, size = 16, 1 << 20
+	const requests, size = 16, maxAnswerBytes / 8
 	g.hold("h", "a", flow.HoldAll)
 	for n := range requests {
 		g.pause("s1", fmt.Sprint(n), "a")
@@ -589,9 +600,162 @@ func TestHoldNames(t *testing.T) {
 	if err := g.i.arm(context.Background(), &networkHold{name: "other", tab: "T1", session: "s1", url: "*"}); err == nil || !strings.Contains(err.Error(), "not now") {
 		t.Errorf("a refused Fetch.enable: %v", err)
 	}
-	if got := g.has("other"); got != "no hold" {
-		t.Errorf("the hold that failed: %q", got)
+	wantError(t, g.release(releaseOf("other")), `"other" is over`, whyNotArmed)
+	if g.i.holdsIn("T1") {
+		t.Error("the hold that failed is in force")
 	}
+}
+
+// A holdNetwork that fails leaves the hold of that name as it was, and tells of
+// the requests that went on meanwhile.
+func TestHoldNotReplaced(t *testing.T) {
+	g := newHeldRig(t)
+	g.hold("h", "a", flow.HoldOne)
+	g.hold("second", "a", flow.HoldOne)
+	g.chrome.hold("s2")
+	g.chrome.refuses(func(c fakeCall) error {
+		if c.SessionID == "s2" && c.Method == "Fetch.enable" {
+			return errors.New("not now")
+		}
+		return nil
+	})
+	failed := make(chan error, 1)
+	arm := func() {
+		n := g.count("s2", "Fetch.enable")
+		go func() {
+			failed <- g.i.arm(context.Background(), &networkHold{name: "h", tab: "T2", session: "s2", url: "*/a", timeout: time.Minute})
+		}()
+		eventually(t, "Fetch.enable", func() bool { return g.count("s2", "Fetch.enable") > n })
+	}
+	arm()
+	g.pause("s1", "1", "a")
+	g.wantHas("second", "1") // the older one takes none meanwhile
+	g.chrome.release("s2")
+	if err := <-failed; err == nil || !strings.Contains(err.Error(), "not now") {
+		t.Errorf("a refused Fetch.enable: %v", err)
+	}
+	g.pause("s1", "2", "a") // it is still the older of the two
+	g.wantHas("h", "2")
+	g.wantReleased(g.release(releaseOf("h")), 1)
+	g.wantReleased(g.release(releaseOf("second")), 1)
+
+	// With no other hold to take it, a request goes on and is told of.
+	g.hold("h", "a", flow.HoldOne)
+	g.chrome.hold("s2")
+	arm()
+	g.pause("s1", "3", "a")
+	g.wantAnswered("s1", "3", "continue")
+	g.chrome.release("s2")
+	<-failed
+	wantError(t, g.wait("h", 0, 20), whyNone, "1 matching request went on while")
+
+	// So is one that the failed hold had, and the tab's end ends both.
+	g.chrome.hold("s2")
+	arm()
+	g.chrome.end("", "s1")
+	g.chrome.end("", "s2")
+	<-failed
+	wantError(t, g.release(releaseOf("h")), "is over", whyClosed)
+	g.i.mu.Lock()
+	defer g.i.mu.Unlock()
+	for n, h := range g.i.past {
+		if slices.ContainsFunc(g.i.past[n+1:], func(other *networkHold) bool { return other.name == h.name }) {
+			t.Errorf("%s is remembered twice", h.name)
+		}
+	}
+}
+
+// What a failed holdNetwork took goes on, and the hold that stays tells of it.
+func TestHoldNotReplacedLetsGo(t *testing.T) {
+	g := newHeldRig(t)
+	g.chrome.hold("f1") // the step waits for its answer
+	g.hold("h", "a", flow.HoldOne)
+	g.frame("rec1", "F1", sourceIframe)
+	ctx, cancel := context.WithCancel(context.Background())
+	failed := make(chan error, 1)
+	go func() {
+		failed <- g.i.arm(ctx, &networkHold{name: "h", tab: "T1", session: "s1", url: "*/a", timeout: time.Minute})
+	}()
+	eventually(t, "the new hold", func() bool {
+		g.i.mu.Lock()
+		defer g.i.mu.Unlock()
+		return len(g.i.holds) == 2
+	})
+	g.pause("s1", "1", "a")
+	eventually(t, "the new hold to have it", func() bool {
+		g.i.mu.Lock()
+		defer g.i.mu.Unlock()
+		return len(g.i.holds[1].held) == 1
+	})
+	cancel()
+	if err := <-failed; !errors.Is(err, context.Canceled) {
+		t.Errorf("the step ended with %v", err)
+	}
+	g.wantAnswered("s1", "1", "continue")
+	wantError(t, g.wait("h", 0, 20), "1 matching request went on while")
+	g.pause("s1", "2", "a")
+	g.wantHas("h", "2")
+}
+
+// While a release of all is under way its hold takes none. Should it fail, the
+// hold tells of what went on.
+func TestHoldTellsOfWhatAFailedReleaseMissed(t *testing.T) {
+	g := newHeldRig(t)
+	g.hold("h", "a", flow.HoldAll)
+	g.pause("s1", "1", "a")
+	g.wantHas("h", "1")
+	g.chrome.hold("s1")
+	refused := true
+	g.chrome.refuses(func(c fakeCall) error {
+		if refused && strings.Contains(string(c.Params), `"1"`) {
+			return errors.New("not now")
+		}
+		return nil
+	})
+	done := make(chan *core.CommandResult, 1)
+	go func() { done <- g.release(releaseOf("h")) }()
+	g.wantAnswered("s1", "1", "continue")
+	g.pause("s1", "2", "a")
+	g.wantAnswered("s1", "2", "continue")
+	g.chrome.release("s1")
+	wantError(t, <-done, "refused the rest, which stay held", "1 matching request went on while")
+	wantError(t, g.wait("h", 1, 20), "1 matching request went on while")
+	g.chrome.mu.Lock()
+	refused = false
+	g.chrome.mu.Unlock()
+	g.wantReleased(g.release(releaseOf("h")), 1)
+	if r := g.release(releaseOf("h")); strings.Contains(r.Error.Error(), "went on") {
+		t.Errorf("a hold that was released: %v", r.Error)
+	}
+}
+
+// A wait does not answer a request that the log knows is over, though the hold
+// has it still.
+func TestHoldWaitSeesThatItIsOver(t *testing.T) {
+	g := newHeldRig(t)
+	g.hold("h", "a", flow.HoldOne)
+	g.sent("1", "a")
+	g.over("1", true)
+	eventually(t, "the log to know", func() bool {
+		found, _, _, _ := g.l.snapshot(networkFilter{types: []string{entryFailed}}, 1<<40)
+		return len(found) == 1
+	})
+	var p pausedRequest
+	params := json.RawMessage(`{"requestId":"1","networkId":"n1","request":{"url":"http://x/a","method":"GET","headers":{}}}`)
+	if err := json.Unmarshal(params, &p); err != nil {
+		t.Fatal(err)
+	}
+	g.i.mu.Lock()
+	s := g.i.sessions["s1"]
+	g.i.mu.Unlock()
+	r := g.i.newRequest(s, &p, params)
+	g.i.mu.Lock()
+	g.i.keep(r)
+	g.i.give(g.i.find("h"), r)
+	g.i.putOff = nil // the reader has not come to what follows
+	g.i.mu.Unlock()
+	wantError(t, g.wait("h", 0, 50), "within the timeout of 50ms", whyCanceled)
+	g.wantAnswers("s1", "1", "continue")
 }
 
 // Chrome gets a release's answer before what lets go of the request later, and
@@ -625,6 +789,31 @@ func TestHoldReleaseWaitsForItsTurn(t *testing.T) {
 			g.wantAnswers("s1", "1", want...)
 		})
 	}
+}
+
+// From the session's end on no timeout and no step sends a held request on, nor
+// one that pauses later, also while a step runs.
+func TestHoldEndHolds(t *testing.T) {
+	g := newHeldRig(t)
+	g.hold("h", "a", flow.HoldOne)
+	g.sent("1", "a")
+	g.pause("s1", "1", "a")
+	g.wantHas("h", "1")
+	g.i.mu.Lock()
+	timer := g.i.find("h").held[0].timer
+	g.i.mu.Unlock()
+	g.d.EndHolds()
+	g.d.EndHolds()
+	if timer.Stop() {
+		t.Error("the timeout runs on")
+	}
+	g.wantState("1", holdFailed)
+	g.i.clear(context.Background())
+	g.pause("s1", "2", "a")
+	g.wantAnswers("s1", "1", "fail")
+	g.wantAnswers("s1", "2", "fail")
+	wantError(t, g.release(releaseOf("h")), errHoldsClosed.Error())
+	(&Driver{}).EndHolds()
 }
 
 // A request goes on when its time is up. That ends a hold of count 1, and not
@@ -668,6 +857,21 @@ func TestHoldClear(t *testing.T) {
 	}
 	wantError(t, g.release(releaseOf("one")), whyCleared)
 	wantError(t, g.wait("all", 0, 10_000), whyCleared)
+	// It does not wait for answers that cannot come.
+	g.hold("h", "a", flow.HoldOne)
+	g.pause("s1", "4", "a")
+	g.wantHas("h", "4")
+	g.chrome.hold("s1")
+	shorten(t, &recordCallWait, time.Minute)
+	done := make(chan struct{})
+	go func() { g.i.clear(context.Background()); close(done) }()
+	g.wantAnswered("s1", "4", "continue")
+	g.chrome.hangUp()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Error("it waits on after the browser's connection ended")
+	}
 }
 
 // A tab that closes or crashes ends its holds and the waits on them, and no
@@ -877,9 +1081,11 @@ func TestHoldCloseKills(t *testing.T) {
 		before func(g *heldRig)
 		why    string
 	}{
-		"no answer":       {func(g *heldRig) { g.chrome.hold("s1") }, "did not confirm"},
-		"refused":         {func(g *heldRig) { g.chrome.refuses(func(fakeCall) error { return errors.New("no") }) }, "1 held request"},
-		"lost connection": {func(g *heldRig) { g.chrome.hangUp() }, "did not confirm"},
+		"no answer": {func(g *heldRig) { g.chrome.hold("s1") }, "did not confirm"},
+		"refused": {func(g *heldRig) {
+			g.chrome.refuses(func(fakeCall) error { return &rodcdp.Error{Code: -32602, Message: "Not now: secret"} })
+		}, "did not fail 1 held request: Not now\n"},
+		"lost connection": {func(g *heldRig) { g.chrome.hangUp() }, "connection to it ended"},
 		"a stuck step": {func(g *heldRig) {
 			g.d.stall.stuck = &stuckStep{name: "openLink", done: make(chan struct{})}
 		}, "openLink is stuck"},

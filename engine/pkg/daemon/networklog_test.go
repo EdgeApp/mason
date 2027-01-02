@@ -53,6 +53,8 @@ func (netDriver) WaitForHeldRequest(*flow.WaitForHeldRequestStep, int) *core.Com
 		URL: "https://example.test/?token=" + netToken, Method: "POST", Headers: map[string]string{"Cookie": netCookie}, PostData: &body}}
 }
 
+func (netDriver) EndHolds() {}
+
 func (netDriver) ReleaseNetwork(*flow.ReleaseNetworkStep) *core.CommandResult {
 	return &core.CommandResult{Success: true, Data: &core.NetworkReleaseResult{Released: 1}}
 }

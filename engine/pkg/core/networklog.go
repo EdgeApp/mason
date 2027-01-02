@@ -83,6 +83,10 @@ type NetworkHolder interface {
 	WaitForHeldRequest(step *flow.WaitForHeldRequestStep, limit int) *CommandResult
 	// ReleaseNetwork answers a *NetworkReleaseResult.
 	ReleaseNetwork(step *flow.ReleaseNetworkStep) *CommandResult
+	// EndHolds fails what is held, as the session ends: no request that a hold
+	// matches goes out from then on. It waits for no step, and can be called
+	// again.
+	EndHolds()
 }
 
 // HeldRequest is waitForHeldRequest's data: the request as the page sent it.

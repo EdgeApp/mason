@@ -44,6 +44,8 @@ func (h *logDriver) WaitForHeldRequest(s *flow.WaitForHeldRequestStep, limit int
 	return &core.CommandResult{Success: true, Message: "Held", Data: &core.HeldRequest{URL: "u", Method: "POST", Headers: map[string]string{"Cookie": netSecret}, PostData: &h.entry}}
 }
 
+func (h *logDriver) EndHolds() {}
+
 func (h *logDriver) ReleaseNetwork(s *flow.ReleaseNetworkStep) *core.CommandResult {
 	h.releases = append(h.releases, *s)
 	return &core.CommandResult{Success: true, Data: &core.NetworkReleaseResult{Released: 1}}

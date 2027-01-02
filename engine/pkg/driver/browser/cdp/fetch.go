@@ -634,12 +634,16 @@ func (i *interceptor) turn(s *fetchSession, on bool) {
 }
 
 // clear lets go of what is held, drops every hold, mock and block, and turns
-// interception off in every tab.
+// interception off in every tab. Once the session ends it does nothing.
 func (i *interceptor) clear(ctx context.Context) {
 	if i == nil {
 		return
 	}
 	i.mu.Lock()
+	if i.closing {
+		i.unlock()
+		return
+	}
 	i.mocks, i.blocks = nil, nil
 	calls := i.clearHolds()
 	i.unlock()
@@ -661,6 +665,9 @@ func (i *interceptor) clear(ctx context.Context) {
 		}
 	}
 	i.mu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(i.lost, cancel)()
 	i.client.load().wait(ctx, recordCallWait, calls)
 	for n, c := range calls[len(calls)-len(sessions):] {
 		if err := c.failure(); err != nil && sessions[n].ctx.Err() == nil {

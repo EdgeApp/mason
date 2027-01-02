@@ -7,6 +7,7 @@ package cdp
 import (
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -237,10 +238,13 @@ func TestHoldBrowserTimesOut(t *testing.T) {
 		}
 		wantError(t, releaseHold(d, flow.ReleaseNetworkStep{Name: "h" + count}), whyTimedOut)
 		post(t, d, "again", path)
-		if count == flow.HoldAll {
-			heldBy(t, d, "h"+count, 0)
-		}
 		wantOutcome(t, d, "again", "200 null ok")
+		if count == flow.HoldAll { // it was held too
+			eventually(t, "the log to show the next request", func() bool {
+				found, _, _, _ := d.netlog.snapshot(networkFilter{types: []string{entryRequest}, url: "*" + path}, 1<<40)
+				return len(found) == 2 && found[1].Hold.is(holdTimedOut)
+			})
+		}
 	}
 }
 
@@ -473,12 +477,12 @@ func TestHoldBrowserBesideAStuckStep(t *testing.T) {
 	if stallOf(r) == nil {
 		t.Fatalf("openLink did not stall: %+v %v", r, r.Error)
 	}
-	start := time.Now()
+	// openLink returns only after the release, so neither step waited for it.
 	heldBy(t, d, "document", 0)
-	mustPass(t, releaseHold(d, flow.ReleaseNetworkStep{Name: "document"}))
-	if took := time.Since(start); took > d.config.StallTimeout {
-		t.Errorf("the steps took %s", took)
+	if d.stuckName() == "" {
+		t.Error("openLink returned while its document was held")
 	}
+	mustPass(t, releaseHold(d, flow.ReleaseNetworkStep{Name: "document"}))
 	if _, ok := d.waitStuck(20 * time.Second); !ok {
 		t.Fatal("openLink never returned")
 	}
@@ -700,5 +704,41 @@ func TestHoldBrowserFrameClose(t *testing.T) {
 				t.Errorf("Chrome did not exit by itself: %s", text)
 			}
 		})
+	}
+}
+
+// Once the session ends, a held request's timeout sends it no more, however long
+// the rest of the session's end takes. The recording and the log go on till then.
+func TestHoldBrowserEndHolds(t *testing.T) {
+	needFFmpeg(t)
+	d, site, _ := holdDriver(t, false)
+	ms := 1500
+	step := holdAll("h", "*/save*")
+	step.HoldTimeoutMs = &ms
+	mustPass(t, d.HoldNetwork(step))
+	if err := d.StartFrameRecording(); err != nil {
+		t.Fatal(err)
+	}
+	post(t, d, "out", "/save?held")
+	heldBy(t, d, "h", 0)
+	d.EndHolds()
+	wantOutcome(t, d, "out", "TypeError: Failed to fetch")
+	post(t, d, "late", "/save?late")
+	wantOutcome(t, d, "late", "TypeError: Failed to fetch")
+	post(t, d, "other", "/other")
+	wantOutcome(t, d, "other", "200 null ok")
+	time.Sleep(time.Duration(ms) * time.Millisecond)
+	if e := logged(t, d, entryRequest, "/save?held"); !e.Hold.is(holdFailed) {
+		t.Errorf("the log shows %+v", e.Hold)
+	}
+	stats, err := d.StopFrameRecording(filepath.Join(t.TempDir(), "r.mp4"))
+	if err != nil || stats.Frames == 0 {
+		t.Errorf("the recording: %+v, %v", stats, err)
+	}
+	if err := d.Close(); err != nil {
+		t.Error(err)
+	}
+	if held, late := site.count("POST /save?held"), site.count("POST /save?late"); held != 0 || late != 0 {
+		t.Errorf("the server got the held request %d times, and the late one %d", held, late)
 	}
 }
