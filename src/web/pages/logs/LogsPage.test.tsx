@@ -44,7 +44,7 @@ const record = (
 const TYPED = record(1, {
   kind: 'step',
   name: 'inputText',
-  argsRedacted: { text: 'e4-typed-abc' },
+  argsRedacted: { text: { redacted: 12 } },
   flowId: 'f1',
   leaseId: 'l1@w1',
   clientLabel: 'e4',
@@ -133,7 +133,7 @@ const replies = (extra: Record<string, Reply> = {}): Record<string, Reply> =>
   })
 
 describe('The Logs page', () => {
-  it('M4 lists device commands, opens a row’s detail with typed text and a redacted length, and pages with Older', async () => {
+  it('M4 lists device commands, opens a row’s detail with typed text and a secret as their lengths, and pages with Older', async () => {
     const app = renderApp({ path: '/logs', replies: replies() })
     await screen.findByRole('heading', { level: 1, name: 'Logs' })
     const table = await screen.findByRole('region', { name: 'Device commands' })
@@ -146,6 +146,8 @@ describe('The Logs page', () => {
     )
     // The row: device and model, principal and label, the redacted vars value as its length.
     within(table).getByText(argsText(VARS.argsRedacted))
+    assert.match(argsText(TYPED.argsRedacted), /\[redacted, 12 characters\]/)
+    within(table).getByText(argsText(TYPED.argsRedacted))
     assert.match(argsText(VARS.argsRedacted), /"API_HOST":"e4-host"/)
     assert.match(argsText(VARS.argsRedacted), /\[redacted, 12 characters\]/)
     assert.doesNotMatch(argsText(VARS.argsRedacted), /redacted":12/)
@@ -155,7 +157,7 @@ describe('The Logs page', () => {
     within(table).getByText('Unsure')
     within(table).getByText('2.4 s')
     assert.equal(within(table).getAllByText('120 ms').length, 2)
-    // Both details open: every field, typed text kept, the secret as its length.
+    // Both details open: every field, typed text and the secret as their lengths.
     fireEvent.click(
       within(table).getByRole('button', {
         name: `Details of inputText at ${TYPED.at}`,
@@ -169,7 +171,7 @@ describe('The Logs page', () => {
     const detail = (id: string): HTMLElement =>
       within(table).getByLabelText(`Record ${id}`)
     const typedDetail = within(detail(TYPED.id))
-    typedDetail.getByText(/"text": "e4-typed-abc"/)
+    typedDetail.getByText(/"text": "\[redacted, 12 characters\]"/)
     typedDetail.getByText('l1@w1')
     typedDetail.getByText('127.0.0.1')
     typedDetail.getByText('m')

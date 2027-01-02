@@ -199,6 +199,69 @@ describe('LogForwarder', () => {
     assert.equal(forwarder.dropped, 1)
   })
 
+  it('U10 rows that waited since an older version are sent with typed text as its length, and removed by seq, not rewritten', async () => {
+    const outbox = new LogOutbox(memoryLogsDb('worker'))
+    const waiting = (id: string, text: string): OutboxEntry => ({
+      stream: 'device_command',
+      id,
+      at: 1,
+      data: JSON.stringify({
+        id,
+        kind: 'step',
+        name: 'inputText',
+        argsRedacted: { text },
+      }),
+    })
+    // The size checked is the one sent: the long text goes as its length.
+    const long = 'x'.repeat(FORWARD_ROW_MAX_BYTES)
+    outbox.enqueue([
+      waiting('a', 'made-up words'),
+      ...entries('b'),
+      waiting('c', long),
+    ])
+    const before = outbox.batch(10, Infinity)
+    let first = true
+    let held: OutboxRow[] = []
+    const { worker, batches } = linked((rows) => {
+      if (first) held = outbox.batch(10, Infinity)
+      const { seq } = first ? rows[0]! : rows.at(-1)!
+      first = false
+      return { acked: seq }
+    })
+    const lines: string[] = []
+    const forwarder = new LogForwarder({
+      outbox,
+      link: (): Link => worker,
+      log: (line): void => void lines.push(line),
+      clock: new ManualClock(),
+    })
+    await forwarder.send()
+    assert.deepEqual(held, before, 'the rows are not rewritten')
+    assert.deepEqual(outbox.batch(10, Infinity), before.slice(1))
+    await forwarder.send()
+    assert.equal(outbox.count(), 0)
+    const sent = new Map(batches.flat().map((row) => [row.id, row]))
+    for (const [i, length] of [
+      [0, 13],
+      [2, long.length],
+    ] as const) {
+      const row = before[i]!
+      assert.deepEqual(sent.get(row.id), {
+        ...row,
+        data: JSON.stringify({
+          id: row.id,
+          kind: 'step',
+          name: 'inputText',
+          argsRedacted: { text: { redacted: length } },
+        }),
+      })
+    }
+    // A row with no typed text goes byte for byte.
+    assert.deepEqual(sent.get('b'), before[1])
+    assert.equal(forwarder.dropped, 0)
+    assert.deepEqual(lines, [])
+  })
+
   it('stops when the master refuses the node, until the next link up', async () => {
     const outbox = new LogOutbox(memoryLogsDb('host'))
     outbox.enqueue(entries('a'))

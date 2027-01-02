@@ -1,4 +1,5 @@
 import { LinkError, type Link, type MethodTable } from '../link/link.js'
+import { rowWithoutTypedText } from '../shared/typedText.js'
 import type { LocalTail } from './localTail.js'
 import {
   BATCH_BYTES,
@@ -97,7 +98,8 @@ export class LogForwarder {
     while (!this.stopped && !this.refused) {
       const link = this.options.link()
       if (link == null) return
-      const rows = outbox.batch()
+      // Rows an older version left here are brought to this version's form.
+      const rows = outbox.batch().map(rowWithoutTypedText)
       if (rows.length === 0) return
       const tooLarge = rows.filter(
         (row) =>

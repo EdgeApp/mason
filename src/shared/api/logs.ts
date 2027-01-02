@@ -42,7 +42,7 @@ export interface DeviceCommandRecord {
   clientAddress?: string
   kind: 'command' | 'step' | 'flow' | 'install' | 'lease'
   name: string
-  /** The arguments; only a secret-named value is reduced to `{redacted: <length>}`. */
+  /** The arguments; a secret-named value, typed text and a variable the call types are `{redacted: <length>}`. */
   argsRedacted: Record<string, unknown>
   result: 'ok' | 'failed' | 'unsure' | 'refused'
   /** The error text, at most 1,000 characters. */

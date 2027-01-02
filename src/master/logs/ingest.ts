@@ -1,6 +1,10 @@
 import { LinkError, type Link, type MethodTable } from '../../link/link.js'
 import { systemClock, type EngineClock } from '../../node/engine.js'
 import type { LogOutbox, OutboxEntry } from '../../node/logOutbox.js'
+import {
+  rowWithoutTypedText,
+  withoutTypedText,
+} from '../../shared/typedText.js'
 import { LocalLogStore, retentionCutoff } from './localStore.js'
 import type { QueueBound } from './queueBound.js'
 import {
@@ -63,6 +67,24 @@ function isRow(value: unknown): value is OutboxRow {
   )
 }
 
+/** What a delivered row's record says of itself. */
+interface DeliveredRecord {
+  node?: unknown
+  id?: unknown
+  deviceId?: unknown
+  leaseId?: unknown
+}
+
+/** A row's record, or null when its data is not one. */
+function recordOf(row: OutboxRow): DeliveredRecord | null {
+  try {
+    const record = JSON.parse(row.data) as unknown
+    return record != null && typeof record === 'object' ? record : null
+  } catch {
+    return null
+  }
+}
+
 /** A mesh member's name and fingerprint: `ClusterMesh.status().members` lists them. */
 export interface LogMember {
   name: string
@@ -105,6 +127,9 @@ export type QueueGate = Pick<QueueBound, 'atBound' | 'decide'>
  * spool's records holds that spool (`log_meta` `spoolPeer:<spool id>`),
  * and keeps it while it is paired. So a node cannot pass its rows off as
  * another's, nor take ids another spool will use.
+ *
+ * An older node's command record is kept with the text it typed as its
+ * length (`withoutTypedText`).
  */
 export class LogIngest {
   /** Rows that were not outbox rows, dropped. */
@@ -170,17 +195,23 @@ export class LogIngest {
         this.rejected++
         continue
       }
-      const why = this.refusal(row, fingerprint!, owners)
+      // Parsed once: for the checks, and to take typed text out of it.
+      const record = recordOf(row)
+      const why = this.refusal(row, record, fingerprint!, owners)
       if (why != null) {
         refused++
         reason ||= why
         continue
       }
+      const kept =
+        row.stream === 'device_command' && record != null
+          ? withoutTypedText(record)
+          : record
       entries.push({
         stream: row.stream,
         id: row.id,
         at: row.at,
-        data: row.data,
+        data: kept === record ? row.data : JSON.stringify(kept),
       })
     }
     if (refused > 0) {
@@ -199,25 +230,15 @@ export class LogIngest {
     return { acked }
   }
 
-  /** Why the node with `fingerprint` may not deliver `row`, or undefined. Binds a new spool to it. */
+  /** Why the node with `fingerprint` may not deliver `row`, which holds `record`, or undefined. Binds a new spool to it. */
   private refusal(
     row: OutboxRow,
+    record: DeliveredRecord | null,
     fingerprint: string,
     owners: Map<string, string>,
   ): string | undefined {
     // Only the master records SSH sessions: a node's would be forged.
     if (row.stream === 'ssh_session') return 'an SSH session record'
-    let record: {
-      node?: unknown
-      id?: unknown
-      deviceId?: unknown
-      leaseId?: unknown
-    } | null
-    try {
-      record = JSON.parse(row.data) as typeof record
-    } catch {
-      record = null
-    }
     if (row.stream === 'system') {
       if (record == null) return undefined // not a line: the store drops it
     } else if (record?.id !== row.id)
@@ -355,7 +376,8 @@ export class LogDrain {
   private async turn(): Promise<void> {
     const { outbox } = this.options
     while (!this.stopped && !this.held) {
-      const rows = outbox.batch()
+      // Rows an older version left here are brought to this version's form.
+      const rows = outbox.batch().map(rowWithoutTypedText)
       if (rows.length === 0) return
       const seqs = rows.map((row) => row.seq)
       const store = this.options.store()
