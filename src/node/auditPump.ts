@@ -1,3 +1,4 @@
+import { withoutTypedText } from '../shared/typedText.js'
 import { systemClock, type EngineClock, type EngineState } from './engine.js'
 import type { LogOutbox, OutboxEntry } from './logOutbox.js'
 
@@ -196,7 +197,8 @@ export class AuditPump {
         stream: 'device_command',
         id: rest.id,
         at: Number.isFinite(at) ? at : this.clock.now(),
-        data: JSON.stringify(rest),
+        // An older engine's record is brought to this version's form.
+        data: JSON.stringify(withoutTypedText(rest)),
       }
     })
     outbox.transaction(() => {

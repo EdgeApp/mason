@@ -36,6 +36,20 @@ function reading(): { reply: Reply; reads: string[] } {
               result: 'ok',
               durationMs: 0,
             },
+            {
+              id: 's1:0',
+              at: new Date().toISOString(),
+              node: 'w1',
+              deviceId: 'w1-1@w1',
+              deviceModel: '',
+              platform: 'mock',
+              principal: 'key:k1',
+              kind: 'command',
+              name: 'inputText',
+              argsRedacted: { text: { redacted: 12 } },
+              result: 'ok',
+              durationMs: 0,
+            },
           ],
         }),
         { status: 200 },
@@ -81,6 +95,7 @@ describe('Test devices → Test commands', () => {
         ['/api/v2/logs/device-commands?device=w1-1%40w1&node=w1'],
         node,
       )
+      screen.getByText('{"text":"[redacted, 12 characters]"}')
       cleanup()
     }
   })

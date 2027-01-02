@@ -568,7 +568,7 @@ describe('Master web API: the audit log through the master’s app', function ()
       principal: 'key:7',
       kind: 'command',
       name: 'inputText',
-      argsRedacted: { text: 'typed-kept' },
+      argsRedacted: { text: { redacted: 10 } },
       result: 'ok',
       durationMs: 4,
     }
