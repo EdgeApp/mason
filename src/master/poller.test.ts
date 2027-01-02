@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'mocha'
+import { baseEnvironment } from '../builder/config.js'
 import type { PushBranches } from '../pipeline/pushTriggers.js'
 import { MasterDatabase } from './database.js'
+import { listHeads } from './github.js'
 import { Jobs } from './jobs.js'
 import { MAX_AUTOMATIC_BRANCHES, Poller } from './poller.js'
 import { Projects, type Project } from './projects.js'
@@ -31,7 +37,11 @@ interface Setup {
 }
 
 /** A master whose poll passes pushes to a real decision, recording each branch it passes per poll. */
-function setup(rules: BranchRule[], branches: string[]): Setup {
+function setup(
+  rules: BranchRule[],
+  branches: string[],
+  lister?: () => Promise<Map<string, string>>,
+): Setup {
   let clock = 1000
   const master = new MasterDatabase(new DatabaseSync(':memory:'), () => clock)
   const projects = new Projects(master)
@@ -55,7 +65,7 @@ function setup(rules: BranchRule[], branches: string[]): Setup {
         pushes.cached(project, branch),
       latest: (project): PushBranches | undefined => pushes.latest(project),
     },
-    async () => heads,
+    lister ?? (async (): Promise<Map<string, string>> => heads),
   )
   return {
     master,
@@ -240,5 +250,55 @@ describe('Poller', () => {
         .get()!.n,
       0,
     )
+  })
+
+  it('P6 never passes on a pull request’s commit, which GitHub keeps beside the branches', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'poller-pulls-'))
+    try {
+      const git = (...args: string[]): string =>
+        execFileSync('git', ['-C', root, ...args], {
+          encoding: 'utf8',
+          env: {
+            ...baseEnvironment(),
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_CONFIG_NOSYSTEM: '1',
+          },
+        }).trim()
+      git('init', '-q', '--bare', '-b', 'master')
+      const tree = git('hash-object', '-w', '-t', 'tree', '/dev/null')
+      const write = (message: string): string =>
+        git(
+          '-c',
+          'user.name=Fixture',
+          '-c',
+          'user.email=fixture@example.invalid',
+          'commit-tree',
+          tree,
+          '-m',
+          message,
+        )
+      const own = write('own')
+      git('update-ref', 'refs/heads/master', own)
+      const m = setup([{ pattern: '**', mode: 'automatic' }], [], async () =>
+        listHeads(root, baseEnvironment()),
+      )
+      assert.deepEqual(await m.poll(), ['master'])
+      m.succeed()
+      // A fork's branch in a pull request, then its next push.
+      for (const message of ['fork', 'fork again']) {
+        git('update-ref', 'refs/pull/1/head', write(message))
+        git('update-ref', 'refs/pull/1/merge', write(`merge ${message}`))
+        assert.deepEqual(await m.poll(), [])
+      }
+      assert.deepEqual(
+        m.master.db
+          .prepare('SELECT branch,requested_commit FROM jobs')
+          .all()
+          .map((row) => ({ ...row })),
+        [{ branch: 'master', requested_commit: own }],
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
