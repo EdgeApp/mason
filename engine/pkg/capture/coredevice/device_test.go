@@ -144,11 +144,11 @@ func TestDialDeviceBringsUpTunnel(t *testing.T) {
 		up = true
 		return nil
 	})
-	stub(t, &listEndpoints, func(context.Context) []netip.AddrPort {
+	stub(t, &listEndpoints, func(context.Context) ([]netip.AddrPort, error) {
 		if !up {
-			return nil
+			return nil, nil
 		}
-		return []netip.AddrPort{netip.MustParseAddrPort("[" + tunnelA + "]:54527")}
+		return []netip.AddrPort{netip.MustParseAddrPort("[" + tunnelA + "]:54527")}, nil
 	})
 	l, err := dialDevice(context.Background(), d, fakeUDID)
 	if err != nil {
@@ -162,7 +162,7 @@ func TestDialDeviceBringsUpTunnel(t *testing.T) {
 }
 
 func TestDialDeviceTunnelStaysDown(t *testing.T) {
-	stub(t, &listEndpoints, func(context.Context) []netip.AddrPort { return nil })
+	stub(t, &listEndpoints, endpoints())
 	stub(t, &bringUpTunnel, func(context.Context, string) error { return errors.New("devicectl: exit status 1: no device") })
 	_, err := dialDevice(context.Background(), &fakeDialer{t: t}, fakeUDID)
 	if !errors.Is(err, errNoTunnel) || !strings.Contains(err.Error(), "no device") {
@@ -174,8 +174,8 @@ func TestDialDeviceTunnelStaysDown(t *testing.T) {
 func TestDialDeviceOtherError(t *testing.T) {
 	d := &fakeDialer{t: t}
 	serveDirectory(t, d, "["+tunnelA+"]:54527", handshakeFor(t, fakeUDID, ""))
-	stub(t, &listEndpoints, func(context.Context) []netip.AddrPort {
-		return []netip.AddrPort{netip.MustParseAddrPort("[" + tunnelA + "]:54527")}
+	stub(t, &listEndpoints, func(context.Context) ([]netip.AddrPort, error) {
+		return []netip.AddrPort{netip.MustParseAddrPort("[" + tunnelA + "]:54527")}, nil
 	})
 	stub(t, &bringUpTunnel, func(context.Context, string) error { t.Error("devicectl ran"); return nil })
 	if _, err := dialDevice(context.Background(), d, fakeUDID); err == nil || errors.Is(err, errNoTunnel) {
