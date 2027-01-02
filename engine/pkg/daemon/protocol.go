@@ -545,7 +545,8 @@ type DeviceInfo struct {
 	// Ready is whether a run could use the device now. A hub that prepares
 	// its devices answers false while Prep's State is not ready.
 	Ready bool `json:"ready"`
-	// Fault is why a phone that is listed and not ready cannot be used:
+	// Fault is why a phone that is listed cannot be used, also an Android phone
+	// that adb calls ready and whose shell hangs:
 	// untrusted (somebody has to unlock it and trust the computer),
 	// unreachable (it is attached and does not answer) or other. State has
 	// the words.
@@ -677,8 +678,9 @@ const (
 	PrepStepWDA     = "webdriveragent"
 	PrepStepAddress = "address"
 	// PrepStepRestart is a phone being restarted, or one whose restart
-	// failed; PrepStepConnection one that does not answer; PrepStepUnlock an
-	// Android phone that waits for its first unlock since it booted.
+	// failed; PrepStepConnection one that does not answer, which is prepared
+	// once it does; PrepStepUnlock an Android phone that waits for its first
+	// unlock since it booted.
 	PrepStepRestart    = "restart"
 	PrepStepConnection = "connection"
 	PrepStepUnlock     = "unlock"
@@ -715,14 +717,17 @@ type DevicePrep struct {
 
 // NeedsHand is what a person must do at the phone, since when (RFC 3339).
 type NeedsHand struct {
-	Reason  string `json:"reason"` // NeedsPasscode
+	Reason  string `json:"reason"` // NeedsPasscode or NeedsUnreachable
 	Message string `json:"message"`
 	Since   string `json:"since"`
 }
 
-// NeedsPasscode is the NeedsHand.Reason of a phone that waits, or may wait,
-// for its passcode.
-const NeedsPasscode = "passcode"
+// NeedsHand reasons: a phone that waits, or may wait, for its passcode, and one
+// that does not answer and that no command, or not Mason by itself, restarts.
+const (
+	NeedsPasscode    = "passcode"
+	NeedsUnreachable = "unreachable"
+)
 
 // DeviceRecovery is an iPhone's USB recovery (USBAttempts made so far in
 // its episode, the last at LastUSBAttemptAt and the next no sooner than

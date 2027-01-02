@@ -582,3 +582,27 @@ func TestSleep(t *testing.T) {
 		t.Error("slept on")
 	}
 }
+
+func TestAnswersAndReconnect(t *testing.T) {
+	prev := answerMax
+	answerMax = 20 * time.Millisecond
+	t.Cleanup(func() { answerMax = prev })
+	f := newFakePhone()
+	var fails error
+	f.adb = func(time.Duration, string) (string, error) { return "", fails }
+	r := f.runner()
+	if err := r.Answers(context.Background(), testSerial); err != nil {
+		t.Errorf("a shell that works: %v", err)
+	}
+	fails = errHang
+	if err := r.Answers(context.Background(), testSerial); err == nil {
+		t.Error("a shell that hangs answers")
+	}
+	fails = errors.New("device offline")
+	if err := r.Reconnect(context.Background(), testSerial); err == nil {
+		t.Error("a failed reconnect is no error")
+	}
+	if want := []string{"adb -s TESTSERIAL1 shell true", "adb -s TESTSERIAL1 shell true", "adb -s TESTSERIAL1 reconnect"}; strings.Join(f.calls, "|") != strings.Join(want, "|") {
+		t.Errorf("calls %q", f.calls)
+	}
+}

@@ -623,7 +623,10 @@ func (p *preparer) recoveryLocked(id string) *daemon.DeviceRecovery {
 			r.CoreDeviceReset = v
 		}
 	}
-	r.Restart = p.s.restarts.of(id).restart()
+	facts := p.s.restarts.of(id)
+	if r.Restart = facts.restart(); r.Restart != nil {
+		r.Restart.NextAt = rfc3339(p.nextRestartLocked(id, facts.Restart))
+	}
 	if r.USBAttempts == 0 && r.CoreDeviceReset == nil && r.Restart == nil {
 		return nil
 	}
@@ -857,7 +860,7 @@ func (p *preparer) runReset(ids []string, drained bool, start time.Time) {
 	p.mu.Lock()
 	var phones []string
 	for id, rec := range p.recs {
-		if rec.platform == "ios" || rec.state == "" {
+		if (rec.platform == "ios" || rec.state == "") && !p.unreachableLocked(id) {
 			phones = append(phones, id)
 		}
 	}
@@ -894,6 +897,7 @@ func (p *preparer) runReset(ids []string, drained bool, start time.Time) {
 	for _, id := range ids {
 		if ep := p.episodes[id]; ep != nil {
 			ep.resets++
+			ep.failedAfterReset = false
 			ep.drained = ep.drained || drained
 		}
 		// Unhealed until it works; one that stopped being the pool's while

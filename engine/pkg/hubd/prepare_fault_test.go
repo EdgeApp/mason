@@ -69,8 +69,8 @@ func (e *prepEnv) prepareOnce() daemon.DeviceInfo {
 }
 
 // readyIPhone is a prepEnv whose iPhone was prepared and nothing runs.
-func readyIPhone(t *testing.T) *prepEnv {
-	env := newPrepEnv(t)
+func readyIPhone(t *testing.T, mutate ...func(*daemon.Config)) *prepEnv {
+	env := newPrepEnv(t, mutate...)
 	env.waitPrep("IPHONE-1", isState(daemon.PrepReady))
 	env.waitPrep("PIXEL-1", isState(daemon.PrepReady))
 	env.settled()

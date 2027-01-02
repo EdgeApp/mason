@@ -766,7 +766,7 @@ be asked every second. A phone with no restart on record is `DEVICE_NOT_FOUND`.
 | --- | --- |
 | `seen` | what was seen of it so far, in order: `sent` (the phone took the command), `left` (it went away, or runs a newer boot), `returned` (it is back and answers; an Android phone has completed its boot) and `prepared` (it is ready for a lease) |
 | `outcome` | `ok`, `failed` or `unsure`, with the `reason`; omitted while it runs |
-| `needsHand` | what only a person can do now; omitted for nothing |
+| `needsHand` | what only a person can do now, with the `reason` `passcode` or `unreachable`; omitted for nothing |
 | `by` | `person` or `mason` |
 
 ## Cloud providers
