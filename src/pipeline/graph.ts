@@ -93,6 +93,8 @@ export interface GraphStage {
    * means 0.
    */
   priority?: number
+  /** It is stopped for a stage of priority 0 or more that waits for a node, and runs again later. */
+  givesWay?: true
   matrix: Record<string, string | number | boolean>
   approval?: {
     roles: Role[]
@@ -1062,6 +1064,7 @@ export class Recorder {
     )
       throw new GraphError(`${what}: apple.platform is ios, macos or tvos`)
     const priority = checkPriority(options.priority, what)
+    checkGivesWay(options.givesWay, priority, what)
     return {
       ...defaults(stageName, extra.failFast ?? workflow.failFast),
       ...(extra.group == null ? {} : { group: extra.group }),
@@ -1099,6 +1102,7 @@ export class Recorder {
       continueOnError: options.continueOnError === true,
       requireSuccess: options.requireSuccess === true,
       priority,
+      ...(options.givesWay === true ? { givesWay: true } : {}),
       matrix: extra.matrix ?? {},
     }
   }
@@ -1143,6 +1147,17 @@ function checkPriority(value: unknown, what: string): number {
   )
     throw new GraphError(`${what}: priority is an integer from -100 to 100`)
   return priority
+}
+
+/**
+ * `givesWay` is a boolean, or absent as in a graph of an older release. Only
+ * a stage below 0 has it: at 0 it would take back the slot it gave.
+ */
+function checkGivesWay(value: unknown, priority: number, what: string): void {
+  if (value != null && typeof value !== 'boolean')
+    throw new GraphError(`${what}: givesWay is true or false`)
+  if (value === true && priority >= 0)
+    throw new GraphError(`${what}: givesWay needs a priority below 0`)
 }
 
 /** `commitStatus` is a boolean, or absent as in a graph of an older release. */
@@ -1224,7 +1239,11 @@ export function validateGraph(value: unknown, project: ProjectFacts): Graph {
         (stage as { configs?: unknown }).configs,
         `${what} configs`,
       )
-      checkPriority((stage as { priority?: unknown }).priority, what)
+      checkGivesWay(
+        (stage as { givesWay?: unknown }).givesWay,
+        checkPriority((stage as { priority?: unknown }).priority, what),
+        what,
+      )
       if (stage.kind === 'approval') continue
       nodeChoice(stage.on, what)
       tools(stage.tools, what)

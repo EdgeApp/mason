@@ -3,8 +3,9 @@
 ## Unreleased
 
 - added: The workflow option `commitStatus: true` shows each stage's result on the run's commit, and its pull request, on GitHub, as the status `mason/<stage>` with a link to the run. A run that ends before it has stages is `mason/setup`. The master sends them with its own GitHub connection, a token or app that may write commit statuses; a notice says when it cannot.
-- added: `@edge.app/mason-types`: `WorkflowOptions.commitStatus`.
+- added: `@edge.app/mason-types`: `WorkflowOptions.commitStatus` and `StageOptions.givesWay`.
 - changed: A push no longer waits for the branch's run to end where every workflow with a push trigger has `cancelPrevious: true`. Its runs start at once and replace the older ones. Everywhere else a push waits as before.
+- added: The stage option `givesWay: true`, for a stage with a `priority` below 0. When another stage of priority 0 or more finds no free node, the master stops the one that gives way, gives its slot away and runs it again later.
 - changed: Runs are placed oldest first, but a run whose waiting stages all have a `priority` below 0 comes after all others.
 - changed: A push's run of a `build` that has no push trigger, which only reads the Masonfile, is removed a day after it ended and never counts for `keep`. It could push a release's stashes out.
 - fixed: With `cancelPrevious`, an older push whose setup ended last cancelled the newer push's run. Runs are now ordered by their push, and the older one ends as replaced.

@@ -4529,6 +4529,195 @@ describe('Stage priority, and holds while signing is prepared', () => {
     assert.equal(h.row(over, 'low').status, 'queued')
   })
 
+  const mac = (h: SchedulerHarness, name: string, slots = 1): void => {
+    h.worker({ name, os: 'macos', slots, inventory: { xcodes: [xcode] } })
+  }
+  /** A Mac with these checks running on it, each in a run of its own, the last one started last. */
+  const checking = (
+    h: SchedulerHarness,
+    name: string,
+    count: number,
+    extra: Partial<GraphStage> = { givesWay: true },
+  ): string[] =>
+    Array.from({ length: count }, () => {
+      const id = h.run(
+        [{ name: 'check', on: { os: 'macos' }, priority: -50, ...extra }],
+        { states: { check: 'running' }, workers: { check: name } },
+      )
+      h.db
+        .prepare(
+          "UPDATE job_stages SET attempt=1,started=? WHERE job_id=? AND name='check'",
+        )
+        .run((h.clock += 1000), id)
+      return id
+    })
+  const app: HarnessStage = { name: 'app', on: { os: 'macos' } }
+  /** The stages the workers were asked to stop. */
+  const stopped = (h: SchedulerHarness): string[] =>
+    h.sent
+      .filter(({ method }) => method === 'stage.cancel')
+      .map(({ params }) => (params as { key: string }).key)
+
+  it('U10 a stage that gives way is stopped for one that waits, and runs again from its start', async () => {
+    const h = new SchedulerHarness()
+    mac(h, 'mac1', 2)
+    const [older, newer] = checking(h, 'mac1', 2) as [string, string]
+    const build = h.run([app])
+    for (let n = 0; n < 5; n++) await h.pass()
+    // The one that started last, once, however many passes the build waits.
+    assert.deepEqual(stopped(h), [`${newer}/check/1`])
+    assert.equal(h.row(build, 'app').status, 'queued')
+    assert.match(h.row(newer, 'check').reason!, /^Stopped for a build/)
+    h.stageDone(newer, 'check', { status: 'cancelled' })
+    assert.deepEqual(h.row(newer, 'check'), { status: 'queued' })
+    await h.pass()
+    assert.deepEqual(h.row(build, 'app'), { status: 'running', worker: 'mac1' })
+    assert.equal(h.row(older, 'check').status, 'running')
+    assert.equal(h.row(newer, 'check').status, 'queued')
+    // The check that waits stops no other, and goes on when the build is done.
+    await h.pass()
+    assert.equal(stopped(h).length, 1)
+    h.stageDone(build, 'app', { status: 'succeeded' })
+    await h.pass()
+    assert.equal(h.row(newer, 'check').status, 'running')
+    assert.ok(
+      h.sent.some(
+        ({ params }) => (params as { key?: string }).key === `${newer}/check/2`,
+      ),
+    )
+    h.stageDone(newer, 'check', { status: 'succeeded' })
+    await h.pass()
+    assert.equal(h.row(newer, 'check').status, 'succeeded')
+    assert.equal(
+      h.db.prepare('SELECT status FROM jobs WHERE id=?').get(newer)!.status,
+      'succeeded',
+    )
+  })
+
+  it('U10 each waiting stage stops one at most, and counts on a slot that is about to be free', async () => {
+    const h = new SchedulerHarness()
+    mac(h, 'mac1', 3)
+    const [first, second, third] = checking(h, 'mac1', 3) as [
+      string,
+      string,
+      string,
+    ]
+    h.run([app])
+    h.run([app])
+    await h.pass()
+    await h.pass()
+    assert.deepEqual(stopped(h), [`${third}/check/1`, `${second}/check/1`])
+    assert.equal(h.row(first, 'check').reason, undefined)
+    // A stage that ends for another reason frees a slot too.
+    const other = new SchedulerHarness()
+    mac(other, 'mac1', 2)
+    checking(other, 'mac1', 1)
+    const [ending] = checking(other, 'mac1', 1, {}) as [string]
+    other.db
+      .prepare('UPDATE job_stages SET cancel=1 WHERE job_id=?')
+      .run(ending)
+    other.run([app])
+    await other.pass()
+    assert.deepEqual(stopped(other), [])
+  })
+
+  it('U10 stops nothing that would not help', async () => {
+    const quiet = async (
+      what: string,
+      stage: HarnessStage,
+      prepare: (h: SchedulerHarness) => void = () => undefined,
+      extra?: Partial<GraphStage>,
+      expected = 0,
+    ): Promise<void> => {
+      const h = new SchedulerHarness()
+      mac(h, 'mac1', 1)
+      checking(h, 'mac1', 1, extra)
+      prepare(h)
+      h.run([stage])
+      await h.pass()
+      await h.pass()
+      assert.equal(stopped(h).length, expected, what)
+    }
+    // What each of these lacks is all that differs from one that stops it.
+    await quiet('nothing is missing', app, undefined, { givesWay: true }, 1)
+    await quiet('it does not give way', app, undefined, {})
+    await quiet('the one that waits is a check', { ...app, priority: -50 })
+    await quiet('a Linux stage cannot run there', { name: 'app', on: 'linux' })
+    await quiet('it would install first', { ...app, tools: { node: '24' } })
+    await quiet('another Mac is free', app, (h) => {
+      mac(h, 'mac2')
+    })
+    await quiet('its lock is taken', { ...app, lock: ['phone'] }, (h) => {
+      h.db
+        .prepare(
+          "INSERT INTO resource_locks(project_id,name,job_id,stage) VALUES(1,'phone','other','x')",
+        )
+        .run()
+    })
+    await quiet('the Mac takes no stage', app, (h) => {
+      h.scheduler.storeInventory('fp-mac1', {
+        ...h.scheduler.inventoryOf('fp-mac1')!,
+        quarantine: 'broken',
+      })
+    })
+  })
+
+  it('U10 a setup that waits stops a check, but not a push’s setup one of its own project', async () => {
+    for (const [trigger, project, expected] of [
+      ['push', 1, 0],
+      ['request', 1, 1],
+      ['push', 2, 1],
+    ] as const) {
+      const h = new SchedulerHarness()
+      mac(h, 'mac1')
+      checking(h, 'mac1', 1)
+      h.db.exec(
+        "INSERT INTO projects(id,slug,name,repository,format,timeout_seconds,created_at) VALUES(2,'other','Other','https://example.test/other.git','pipeline',3600,0)",
+      )
+      const id = h.setupRun()
+      h.db
+        .prepare('UPDATE jobs SET trigger=?,project_id=? WHERE id=?')
+        .run(trigger, project, id)
+      for (let n = 0; n < 4; n++) {
+        await h.pass()
+        await settled()
+      }
+      assert.equal(stopped(h).length, expected, `${trigger} ${project}`)
+    }
+  })
+
+  it('U10 a stage asked to give way keeps the result it had, and ends with its run', async () => {
+    const asked = async (): Promise<[SchedulerHarness, string]> => {
+      const h = new SchedulerHarness()
+      mac(h, 'mac1')
+      const [check] = checking(h, 'mac1', 1) as [string]
+      h.run([app])
+      await h.pass()
+      assert.equal(stopped(h).length, 1)
+      return [h, check]
+    }
+    for (const status of ['succeeded', 'failed', 'timed_out'] as const) {
+      const [h, check] = await asked()
+      h.stageDone(check, 'check', { status })
+      assert.equal(h.row(check, 'check').status, status)
+    }
+    // Its node lost meanwhile: it runs again all the same.
+    const [lost, gone] = await asked()
+    lost.scheduler.workerGone('fp-mac1', 'The machine stopped')
+    assert.equal(lost.row(gone, 'check').status, 'queued')
+    // Its run cancelled or replaced meanwhile.
+    const [h, check] = await asked()
+    h.scheduler.cancel(check)
+    await h.pass()
+    h.stageDone(check, 'check', { status: 'cancelled' })
+    await h.pass()
+    assert.equal(h.row(check, 'check').status, 'cancelled')
+    assert.equal(
+      h.db.prepare('SELECT status FROM jobs WHERE id=?').get(check)!.status,
+      'cancelled',
+    )
+  })
+
   it('U5 a stage that waits for its lock longer than its own limit still runs and passes', async () => {
     const h = new SchedulerHarness()
     h.worker({ name: 'linux1', slots: 2 })

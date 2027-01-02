@@ -105,6 +105,9 @@ const terminalJob = [
 ]
 const anyJob = ['queued', 'running', ...terminalJob]
 const failures = ['failed', 'timed_out', 'interrupted']
+/** The reason of a running stage that was asked to stop for another: it is queued again, also after a restart of the master. */
+const GAVE_WAY =
+  'Stopped for a build that waits; it runs again when a slot is free'
 /** Why a run ended whose workflow its trigger does not start. */
 const noTrigger = (workflow: string, trigger: string): string =>
   `Workflow ${workflow} has no ${trigger} trigger`
@@ -347,6 +350,10 @@ export interface BusyStage {
   project: string
   /** The run's project's ID. */
   projectId: number
+  /** When it started. */
+  started: number
+  /** Whether it was asked to stop: its slot is free once its worker reports. */
+  ending: boolean
 }
 
 /** A connected worker as one scheduling pass sees it. */
@@ -373,6 +380,8 @@ interface PassView {
   offline: NodeRecord[]
   /** Whether a worker is a tester pool's machine that runs no builds, once asked. */
   testsOnly: Map<string, boolean>
+  /** The slots about to be free that a waiting stage counts on, by worker. */
+  promised: Map<string, number>
   /** Any worker's inventory, a disconnected one's read once when asked. */
   inventory(fingerprint: string): FullInventory | undefined
 }
@@ -384,7 +393,7 @@ interface PassView {
  * keeps its slot until its worker reports, as `busy()` counts it.
  */
 export const busyStagesSql = (workers: number): string =>
-  `SELECT s.worker worker, s.job_id job, s.name stage, j.number number, p.name project, j.project_id projectId
+  `SELECT s.worker worker, s.job_id job, s.name stage, j.number number, p.name project, j.project_id projectId, s.started started, s.cancel ending
   FROM job_stages s CROSS JOIN jobs j CROSS JOIN projects p
   WHERE s.worker IN (${Array.from({ length: workers }, () => '?').join(',')})
     AND s.status IN ('running','preparing')
@@ -687,6 +696,10 @@ export class Scheduler {
   private readonly newest = new Map<number, Map<string, Graph>>()
   /** The stages' priorities of the workflows that active runs have, by graph key and workflow. */
   private priorities = new Map<string, Map<string, number>>()
+  /** The stages that give way in those workflows, for the workflows that have some. */
+  private giving = new Map<string, Set<string>>()
+  /** The same for each active run, by its id. */
+  private givers = new Map<string, Set<string>>()
   /** Writes each waiting stage's placement steps, and setup's, to its log. */
   readonly placement = new PlacementTracker((job, stage, text) => {
     this.appendLog(job, stage, text)
@@ -815,7 +828,10 @@ export class Scheduler {
    */
   private inOrder(jobs: Row[]): Row[] {
     const known = this.priorities
+    const gave = this.giving
     this.priorities = new Map()
+    this.giving = new Map()
+    this.givers = new Map()
     const low = new Set<Row>()
     // The runs with stages on both sides of 0, which their waiting stages decide.
     const mixed = new Map<Row, Map<string, number>>()
@@ -823,14 +839,25 @@ export class Scheduler {
       if (job.graph_key == null) continue
       const key = `${String(job.graph_key)} ${String(job.workflow)}`
       let priorities = this.priorities.get(key) ?? known.get(key)
-      if (priorities == null)
-        priorities = new Map(
-          // An approval takes no machine.
-          this.workflowOf(job)
-            ?.workflow.stages.filter((stage) => stage.kind !== 'approval')
-            .map((stage) => [stage.name, stagePriority(stage)]),
+      let giving = this.giving.get(key) ?? gave.get(key)
+      if (priorities == null) {
+        // An approval takes no machine.
+        const stages = (this.workflowOf(job)?.workflow.stages ?? []).filter(
+          (stage) => stage.kind !== 'approval',
         )
+        priorities = new Map(
+          stages.map((stage) => [stage.name, stagePriority(stage)]),
+        )
+        const names = stages
+          .filter((stage) => stage.givesWay === true)
+          .map((stage) => stage.name)
+        if (names.length > 0) giving = new Set(names)
+      }
       this.priorities.set(key, priorities)
+      if (giving != null) {
+        this.giving.set(key, giving)
+        this.givers.set(String(job.id), giving)
+      }
       const all = [...priorities.values()]
       if (!all.some((priority) => priority < 0)) continue
       if (all.every((priority) => priority < 0)) low.add(job)
@@ -1286,6 +1313,11 @@ export class Scheduler {
         ...(answer == null && reason != null ? { reason } : {}),
       })
       this.waitReason(id, SETUP, reason)
+      // A push's setup stops no stage of its own project, or each push would
+      // end the checks of another.
+      this.makeRoom(({ node }) => node.labels.includes(SETUP_LABEL), {
+        ...(job.trigger === 'push' ? { sparing: Number(job.project_id) } : {}),
+      })
       return
     }
     const attempt = Number(this.stage(id, SETUP)!.attempt) + 1
@@ -2010,6 +2042,8 @@ export class Scheduler {
         number: Number(row.number),
         project: String(row.project),
         projectId: Number(row.projectId),
+        started: Number(row.started ?? 0),
+        ending: row.ending === 1,
       }
       const on = busy.get(entry.worker)
       if (on == null) busy.set(entry.worker, [entry])
@@ -2034,6 +2068,7 @@ export class Scheduler {
       busy,
       offline,
       testsOnly: new Map(),
+      promised: new Map(),
       inventory: (fingerprint) => {
         if (!inventories.has(fingerprint))
           inventories.set(fingerprint, this.inventory(fingerprint))
@@ -2063,6 +2098,8 @@ export class Scheduler {
       number: Number(run?.number ?? 0),
       project: String(run?.project ?? ''),
       projectId: Number(run?.projectId ?? 0),
+      started: this.now(),
+      ending: false,
     }
     const on = view.busy.get(fingerprint)
     if (on == null) view.busy.set(fingerprint, [entry])
@@ -2440,6 +2477,79 @@ export class Scheduler {
       ...(developerDir == null ? {} : { developerDir }),
       ...(blocked == null ? {} : { blocked }),
     }
+  }
+
+  /**
+   * Makes room for a stage that found no free node. Where a worker that could
+   * run it now (`able`) has no free slot, the stage there that gives way and
+   * started last is asked to stop. A slot that is about to be free anyway is
+   * counted on first, by one waiting stage, so each stops one at most.
+   */
+  private makeRoom(
+    able: (worker: ViewWorker) => boolean,
+    {
+      sparing,
+      coming,
+    }: {
+      /** A project whose stages are not stopped for it. */
+      sparing?: number
+      /** Whether a machine is starting for it. */
+      coming?: () => boolean
+    } = {},
+  ): void {
+    if (!this.inPass || this.givers.size === 0) return
+    const view = this.view()
+    let last: BusyStage | undefined
+    let ready: string | undefined
+    for (const worker of view.workers) {
+      const { node, inventory, draining, load } = worker
+      const { fingerprint } = node
+      const busy = view.busy.get(fingerprint) ?? []
+      const giving = busy.filter(
+        (entry) =>
+          entry.projectId !== sparing &&
+          this.givers.get(entry.job)?.has(entry.stage) === true,
+      )
+      if (
+        inventory.quarantine != null ||
+        inventory.stages === false ||
+        draining
+      )
+        continue
+      if (this.options.holds?.(fingerprint) === true || !able(worker)) continue
+      // The slots free once what is ending has ended, without those that
+      // other waiting stages count on or hold.
+      const free =
+        Math.min(node.slots, inventory.slots) -
+        load +
+        busy.filter((entry) => entry.ending).length -
+        this.heldFor(fingerprint).length -
+        (view.promised.get(fingerprint) ?? 0)
+      if (free > 0) {
+        ready = fingerprint
+        break
+      }
+      if (free < 0) continue
+      for (const entry of giving)
+        if (!entry.ending && (last == null || entry.started > last.started))
+          last = entry
+    }
+    if ((ready == null && last == null) || coming?.() === true) return
+    const worker = ready ?? last!.worker
+    view.promised.set(worker, (view.promised.get(worker) ?? 0) + 1)
+    if (ready != null || last == null) return
+    if (
+      this.db
+        .prepare(
+          "UPDATE job_stages SET reason=? WHERE job_id=? AND name=? AND status='running' AND cancel=0",
+        )
+        .run(GAVE_WAY, last.job, last.stage).changes === 0
+    )
+      return
+    last.ending = true
+    this.appendLog(last.job, last.stage, `${GAVE_WAY}.\n`)
+    this.cancelStage(last.job, last.stage)
+    this.options.master.change('job', last.job)
   }
 
   /** Why an Xcode a stage asks for runs on no connected node, when every match fails to launch. */
@@ -2843,7 +2953,8 @@ export class Scheduler {
     }
   }
 
-  private locks(job: Row, stage: GraphStage): boolean {
+  /** Whether a stage's locks are free or its own; takes them unless told not to. */
+  private locks(job: Row, stage: GraphStage, take = true): boolean {
     if (stage.lock.length === 0) return true
     const id = String(job.id)
     return this.options.master.transaction(() => {
@@ -2856,6 +2967,7 @@ export class Scheduler {
         if (row != null && (row.job_id !== id || row.stage !== stage.name))
           return false
       }
+      if (!take) return true
       for (const name of stage.lock)
         this.db
           .prepare(
@@ -2945,6 +3057,20 @@ export class Scheduler {
       this.placement.walked(id, stage.name, { entries, steps })
       // A pool starting or holding a machine for it: the stage shows why it waits.
       this.waitReason(id, stage.name, placement.reason)
+      if (stagePriority(stage) >= 0 && this.locks(job, stage, false))
+        this.makeRoom(
+          ({ node, inventory }) => {
+            if (!this.matches(stage, node, inventory)) return false
+            const fit = this.fit(stage, node, inventory)
+            return fit?.missing.length === 0 && fit.blocked == null
+          },
+          {
+            coming: () =>
+              alternatives(stage.on).some(
+                (entry) => cloud?.starting?.(entry, key) === true,
+              ),
+          },
+        )
       return
     }
     // A signing stage waits for its identity and profiles before it is placed.
@@ -3199,6 +3325,24 @@ export class Scheduler {
         )
         .run(report.status, this.now(), report.reason ?? null, job, name)
       this.setupDone(jobRow, report)
+      this.poke()
+      return
+    }
+    // One that ended by itself before it was stopped keeps its result.
+    if (
+      row.reason === GAVE_WAY &&
+      row.cancel === 1 &&
+      jobRow.cancel !== 1 &&
+      jobRow.status === 'running' &&
+      ['cancelled', 'interrupted'].includes(report.status)
+    ) {
+      this.db
+        .prepare(
+          "UPDATE job_stages SET status='queued',worker=NULL,token=NULL,reason=NULL,cancel=0 WHERE job_id=? AND name=?",
+        )
+        .run(job, name)
+      this.unlock(job, name)
+      this.options.master.change('job', job)
       this.poke()
       return
     }
