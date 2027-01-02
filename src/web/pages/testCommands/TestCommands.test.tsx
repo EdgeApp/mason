@@ -127,6 +127,29 @@ describe('Test commands', () => {
     await until(() => read.reads.length > count, 'a refresh at the top')
   })
 
+  it('U13 shows typed text as its length, in the table and in the detail', async () => {
+    const typed = {
+      ...record(1),
+      name: 'inputText',
+      argsRedacted: { text: { redacted: 12 } },
+    }
+    mount(
+      <TestCommands device="w1-1@w1" every={60_000} />,
+      'manager',
+      counting(() => [typed]).reply,
+    )
+    const table = await screen.findByRole('region', { name: 'Test commands' })
+    await within(table).findByText('{"text":"[redacted, 12 characters]"}')
+    fireEvent.click(
+      within(table).getByRole('button', {
+        name: `Details of inputText at ${typed.at}`,
+      }),
+    )
+    within(within(table).getByLabelText(`Record ${typed.id}`)).getByText(
+      /"text": "\[redacted, 12 characters\]"/,
+    )
+  })
+
   it('M4 keeps older pages while they are shown, and says when a device has none', async () => {
     const read = counting(() => [record(1)], 'p2')
     scrollTo(0)

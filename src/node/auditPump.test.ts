@@ -51,6 +51,8 @@ interface AuditRecord {
   deviceId: string
   kind: string
   name: string
+  argsRedacted?: Record<string, unknown>
+  error?: string
 }
 
 const record = (seq: number, at = '2026-12-02T10:00:00.000Z'): AuditRecord => ({
@@ -180,6 +182,53 @@ describe('AuditPump', () => {
     engine.release()
     await settle()
     assert.deepEqual(lines, [])
+  })
+
+  it('U9 an older engine’s records reach the outbox with typed text as its length, the mark and the ack as before', async () => {
+    const outbox = new LogOutbox(memoryLogsDb('worker'))
+    const engine = new ScriptedEngine()
+    engine.records = [
+      {
+        ...record(1),
+        name: 'inputText',
+        argsRedacted: { text: 'made-up words' },
+        error: 'could not type made-up words',
+      },
+      { ...record(2), name: 'pressKey', argsRedacted: { key: 'q' } },
+      { ...record(3), name: 'pressKey', argsRedacted: { key: 'enter' } },
+      { ...record(4), argsRedacted: { text: 'Sign in' } },
+    ]
+    const pump = new AuditPump({
+      engine,
+      outbox,
+      log: (): void => undefined,
+      clock: new FakeClock(),
+    })
+    pump.start()
+    await settle()
+    const rows = outbox.batch()
+    assert.deepEqual(
+      rows.map((row) => {
+        const { id, argsRedacted, error } = JSON.parse(row.data) as AuditRecord
+        return [row.id, id, argsRedacted, error]
+      }),
+      [
+        [
+          'spool:1',
+          'spool:1',
+          { text: { redacted: 13 } },
+          'could not type <redacted, 13 chars>',
+        ],
+        ['spool:2', 'spool:2', { key: { redacted: 1 } }, undefined],
+        ['spool:3', 'spool:3', { key: 'enter' }, undefined],
+        ['spool:4', 'spool:4', { text: 'Sign in' }, undefined],
+      ],
+    )
+    assert(rows.every((row) => !row.data.includes('made-up')))
+    assert.equal(outbox.meta('engineAckedSeq'), '4')
+    assert.deepEqual(engine.acks, [4])
+    pump.stop()
+    engine.release()
   })
 
   it('on the master at the send queue’s bound, reads no records until the queue is under it', async () => {

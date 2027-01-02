@@ -134,6 +134,30 @@ const rowOf = (seq: number, id: string): OutboxRow => ({
   data: JSON.stringify(record(id)),
 })
 
+/** A row as an older node sends it: an `inputText` whose record holds its text. */
+const typedRow = (seq: number, id: string): OutboxRow => ({
+  ...rowOf(seq, id),
+  data: JSON.stringify({
+    ...record(id),
+    kind: 'step',
+    name: 'inputText',
+    argsRedacted: { text: 'made-up words' },
+    result: 'failed',
+    error: 'could not type made-up words',
+  }),
+})
+
+/** What `typedRow`'s record is kept as. */
+const TYPED_KEPT = {
+  argsRedacted: { text: { redacted: 13 } },
+  error: 'could not type <redacted, 13 chars>',
+}
+
+const keptOf = (data: string): unknown => {
+  const { argsRedacted, error } = JSON.parse(data) as Record<string, unknown>
+  return { argsRedacted, error }
+}
+
 describe('The master’s logs: ingest, drain and service', function () {
   this.timeout(30_000)
 
@@ -334,6 +358,117 @@ describe('The master’s logs: ingest, drain and service', function () {
       { acked: 10 },
     )
     assert.equal(bare.refused, 0)
+  })
+
+  it('U11 an older node’s rows enter the outbox with typed text as its length, parsed once each, and a refused row is refused as before', () => {
+    const outbox = new LogOutbox(memoryLogsDb('master'))
+    const registry = new FakeRegistry()
+    registry.nodes.set('fp-w1', { role: 'worker' })
+    const lines: string[] = []
+    const ingest = new LogIngest({
+      outbox,
+      registry,
+      log: (line): void => void lines.push(line),
+    })
+    const w1 = pair('worker', 'fp-w1', {})
+    const plain = {
+      ...rowOf(2, 's:2'),
+      // Bytes JSON.stringify would not write: kept as they came.
+      data: ` ${JSON.stringify(record('s:2'))} `,
+    }
+    const rows = [
+      typedRow(1, 's:1'),
+      plain,
+      { ...rowOf(3, 'sys:3'), stream: 'system' as const },
+      { ...typedRow(4, 's:4'), id: 's:other' },
+      { ...rowOf(5, 's:5'), data: 'not json' },
+    ]
+    const parse = JSON.parse
+    const parsed: string[] = []
+    JSON.parse = (text: string, ...rest): unknown => {
+      parsed.push(text)
+      return parse(text, ...rest) as unknown
+    }
+    try {
+      assert.deepEqual(ingest.deliver({ rows }, w1.master), { acked: 5 })
+    } finally {
+      JSON.parse = parse
+    }
+    assert.deepEqual(
+      parsed,
+      rows.map((row) => row.data),
+    )
+    const held = outbox.batch()
+    assert.deepEqual(
+      held.map((row) => row.id),
+      ['s:1', 's:2', 'sys:3'],
+    )
+    assert.deepEqual(keptOf(held[0]!.data), TYPED_KEPT)
+    assert.equal(held[1]!.data, plain.data)
+    assert.equal(held[2]!.data, rows[2]!.data)
+    assert.equal(ingest.refused, 2)
+    assert.deepEqual(lines, [
+      'logs.deliver: refused 2 rows from the worker fp-w1: a command record whose id is not its row’s',
+    ])
+  })
+
+  it('U11 rows that waited in the master’s outbox since an older version drain with typed text as its length, into either store; a failed write leaves them', async () => {
+    // The local store, which removes the rows in its own transaction.
+    const outbox = new LogOutbox(memoryLogsDb('master'))
+    outbox.enqueue([typedRow(1, 's:1')])
+    const service = new LogService(outbox, {
+      registry: new FakeRegistry(),
+      log: (): void => undefined,
+      clock: new FakeClock(),
+    })
+    service.start()
+    await service.drain.settled()
+    assert.equal(outbox.count(), 0)
+    const page = await service.activeStore().deviceCommands({ limit: 5 })
+    assert.deepEqual(
+      page.records.map((r) => keptOf(JSON.stringify(r))),
+      [TYPED_KEPT],
+    )
+    await service.stop()
+    // Another store, whose first write fails.
+    const other = new LogOutbox(memoryLogsDb('master'))
+    other.enqueue([typedRow(1, 's:1'), rowOf(2, 's:2')])
+    const before = other.batch()
+    const written: OutboxRow[][] = []
+    let fail = true
+    const clock = new FakeClock()
+    const drain = new LogDrain({
+      outbox: other,
+      store: (): LogStore => ({
+        kind: 'opensearch',
+        write: async (rows): Promise<void> => {
+          if (fail) throw new Error('cluster red')
+          written.push(rows)
+        },
+        deviceCommands: async () => ({ records: [] }),
+        sshSessions: async () => ({ records: [] }),
+        prune: async () => 0,
+        status: async () => ({
+          store: 'opensearch',
+          retentionDays: 30,
+          counts: { deviceCommands: 0, sshSessions: 0 },
+        }),
+        close: async () => undefined,
+      }),
+      log: (): void => undefined,
+      clock,
+    })
+    drain.start()
+    await drain.settled()
+    await settle()
+    assert.deepEqual(other.batch(), before)
+    fail = false
+    await clock.advance(1000)
+    assert.equal(other.count(), 0)
+    assert.equal(written.length, 1)
+    assert.deepEqual(keptOf(written[0]![0]!.data), TYPED_KEPT)
+    assert.deepEqual(written[0]![1], before[1])
+    await drain.stop()
   })
 
   it('the drain writes to the store and deletes; a rejecting store leaves the rows and retries 1, 2, 4 … 60 s', async () => {
