@@ -55,11 +55,7 @@ func logSite(t *testing.T) *httptest.Server {
 			w.Header().Set("Content-Type", "text/javascript")
 		}
 		host, port, _ := net.SplitHostPort(r.Host)
-		other := "localhost"
-		if host != "127.0.0.1" {
-			other = "frames." + otherTestSite
-		}
-		fmt.Fprint(w, strings.ReplaceAll(page, "OTHER", "http://"+other+":"+port))
+		fmt.Fprint(w, strings.ReplaceAll(page, "OTHER", "http://"+otherHost(host)+":"+port))
 	})
 	mux.HandleFunc("/hang", func(_ http.ResponseWriter, r *http.Request) { // answers nothing
 		_, _ = io.Copy(io.Discard, r.Body) // or the server never hears the browser hang up
@@ -129,6 +125,14 @@ func logSite(t *testing.T) *httptest.Server {
 const crashTold = 30 * time.Second
 
 const otherTestSite = "other.test"
+
+// otherHost is the other site of a test server the browser knows as host.
+func otherHost(host string) string {
+	if host == "127.0.0.1" {
+		return "localhost"
+	}
+	return "frames." + otherTestSite
+}
 
 func logDriver(t *testing.T, cfg Config) *Driver {
 	t.Helper()
@@ -203,7 +207,18 @@ func TestNetworkLogBrowserSources(t *testing.T) {
 // another site.
 func isolatedDriver(t *testing.T, path string, keep ...NetworkLogConfig) (d *Driver, base, other string) {
 	t.Helper()
-	srv := logSite(t)
+	base, other = isolatedHosts(t, logSite(t))
+	cfg := Config{WebOnly: true, URL: base + path}
+	if len(keep) > 0 {
+		cfg.NetworkLog = keep[0]
+	}
+	return logDriver(t, cfg), base, other
+}
+
+// isolatedHosts gives srv two names of two sites, which a web-only browser
+// reaches it by.
+func isolatedHosts(t *testing.T, srv *httptest.Server) (base, other string) {
+	t.Helper()
 	name, _ := fakeWebHost(t, srv)
 	lookup := webGuardLookup
 	webGuardLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
@@ -213,12 +228,7 @@ func isolatedDriver(t *testing.T, path string, keep ...NetworkLogConfig) (d *Dri
 		return lookup(ctx, host)
 	}
 	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
-	base = "http://" + name + ":" + port
-	cfg := Config{WebOnly: true, URL: base + path}
-	if len(keep) > 0 {
-		cfg.NetworkLog = keep[0]
-	}
-	return logDriver(t, cfg), base, "http://frames." + otherTestSite + ":" + port
+	return "http://" + name + ":" + port, "http://" + otherHost(name) + ":" + port
 }
 
 // R10 with site isolation on.
@@ -331,9 +341,9 @@ func TestNetworkLogBrowserMarksARedirectToItself(t *testing.T) {
 	d.mockNetwork(&flow.MockNetworkStep{URL: "*/other", Response: flow.MockResponseSpec{Status: 200}})
 	for range 5 {
 		d.netlog.clear()
-		d.networkMu.Lock()
-		d.networkMocks = nil
-		d.networkMu.Unlock()
+		d.fetch.mu.Lock()
+		d.fetch.mocks = nil
+		d.fetch.mu.Unlock()
 		js(t, d, `() => fetch('/me').then(r => String(r.status))`)
 		logged(t, d, "response", "/me")
 		var got []netEntry

@@ -173,11 +173,10 @@ type Driver struct {
 	// Tab management
 	tabLabels map[string]*rod.Page // label → page mapping
 
-	// Network interception
-	networkMocks  []networkMock // active mock rules
-	networkBlocks []string      // blocked URL patterns
-	fetchEnabled  bool          // whether Fetch domain is enabled
-	networkMu     sync.Mutex    // protects mocks, observation scopes and emulation
+	// maestro-d: fetch answers the requests that mocks and blocks pause
+	// (fetch.go).
+	fetch     *interceptor
+	networkMu sync.Mutex // protects observation scopes and emulation
 
 	networkScopes    map[proto.TargetSessionID]*networkScope
 	networkEmulation map[proto.TargetSessionID]*networkEmulationHold
@@ -332,11 +331,13 @@ func New(cfg Config) (*Driver, error) {
 	// maestro-d: the network log records from before the first tab opens.
 	d := &Driver{netlog: newNetworkLog(cfg.NetworkLog), mice: client.mice}
 	d.devtools = newDevtoolsEndpoint(d, client.tap)
+	d.fetch = startInterceptor(client, d.netlog)
 	d.recorder = startRecorder(client, d.netlog, cfg.InitScripts, d.reapplyNetworkConditions)
 	cfg.InitScripts = nil // maestro-d: the recorder keeps them, and a removed one's text goes
 	abandon := func() {
 		d.recorder.stop()
 		abandonLaunch(l, ownsProfile)
+		d.fetch.stop()
 		if guard != nil {
 			guard.Close()
 		}
@@ -866,6 +867,7 @@ func (d *Driver) Close() error {
 		if timedOut && d.launcher != nil {
 			d.closeErr = fmt.Errorf("%w; it was killed", d.closeErr)
 		}
+		d.fetch.stop() // maestro-d: the browser is gone
 		if d.guard != nil {
 			d.guard.Close()
 		}

@@ -366,7 +366,10 @@ func TestNetworkObservationEmulationHoldAndReset(t *testing.T) {
 		t.Fatal("failed reset released emulation hold")
 	}
 	f.fail("Network.emulateNetworkConditions", nil)
-	d.fetchEnabled = true
+	d.fetch = startInterceptor(&recordingClient{postingClient: f}, nil)
+	if err := d.fetch.enable(context.Background(), string(d.page.SessionID)); err != nil {
+		t.Fatal(err)
+	}
 	if r := d.clearNetworkMocks(); !r.Success {
 		t.Fatal(r.Error)
 	}
