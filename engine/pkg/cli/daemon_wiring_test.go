@@ -100,6 +100,15 @@ func TestDriverOutputDirFallsBackToReportDir(t *testing.T) {
 	}
 }
 
+// Only a device a hub shares lets its driver answer Chrome's first-run screen.
+func TestAttachToRunConfigShared(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		if rc := attachToRunConfig("PHONE1", daemon.AttachConfig{Platform: "android", Shared: shared}); rc.SharedDevice != shared {
+			t.Errorf("shared %v: SharedDevice %v", shared, rc.SharedDevice)
+		}
+	}
+}
+
 // A team the daemon's configuration names (Mason's engine: config.json's
 // engine.wda) wins over the caller's team, as the CLI sends its own
 // MAESTRO_TEAM_ID, and over the daemon's environment; its bundle id goes

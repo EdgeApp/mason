@@ -47,10 +47,15 @@
 //       hierarchy is then the native one.
 //   W14. A page of 50,000 nodes, at its end. The hub's log has the time of
 //       each read ("web page: ... read in").
+//   W15. With Chrome's data new, one openBrowser, and again one openLink,
+//       opens the page: no step for Chrome's first-run screens. The page's form
+//       is filled and its button tapped, and the time of the next links is
+//       printed. Chrome must be the phone's default browser: no app is named.
+//       It clears Chrome's data, so it runs only when --only names it, and only
+//       where no account is signed in. It leaves Chrome past its first run.
+//       MAESTRO_D_SCREENSHOTS works as in W6.
 //
 // W13 is hubMesh.e2e.ts on Android Settings.
-//
-// Chrome must be past its first-run screens on the phone.
 //
 // It leases the phone and releases it at the end. It closes the tabs it
 // opened and removes the test app. Each check is printed with the command and
@@ -233,6 +238,14 @@ async function click(bench: Bench, target: string, params: Record<string, unknow
   await sleep(200)
   const got = bench.events.map(({ target, trusted }) => ({ target, trusted }))
   assert.deepEqual(got, [{ target, trusted: true }], `the page got ${JSON.stringify(got)}`)
+}
+
+/** Keeps a screenshot where the run wants them. */
+async function shot(bench: Bench, name: string): Promise<void> {
+  const shots = optional('MAESTRO_D_SCREENSHOTS')
+  if (shots == null) return
+  await mkdir(shots, { recursive: true })
+  await writeFile(path.join(shots, `${name}.png`), await bench.dev.screenshot())
 }
 
 /** The page's answer to a script that returns an object. */
@@ -427,11 +440,7 @@ const scenarios: Record<string, { title: string; run: (bench: Bench) => Promise<
       await click(bench, 'press', { text: 'Press here' })
       await step(bench, 'assertVisible', { text: 'Clicked press' })
       await step(bench, 'assertNotVisible', { text: 'No click yet' })
-      const shots = optional('MAESTRO_D_SCREENSHOTS')
-      if (shots != null) {
-        await mkdir(shots, { recursive: true })
-        await writeFile(path.join(shots, 'W6.png'), await bench.dev.screenshot())
-      }
+      await shot(bench, 'W6')
     }
   },
   W7: {
@@ -602,12 +611,53 @@ const scenarios: Record<string, { title: string; run: (bench: Bench) => Promise<
       await step(bench, 'scrollUntilVisible', { element: { text: 'The last row' }, timeout: 60000 })
       await click(bench, 'last-row', { text: 'The last row' })
     }
+  },
+  W15: {
+    title: "a link while Chrome's data is new",
+    async run(bench) {
+      const counts = accountCounts(await adb('shell', 'dumpsys account'))
+      assert.ok(counts.length > 0, "the phone did not say how many accounts it has: Chrome's data stays")
+      assert.ok(counts.every(count => count === 0), `the phone's users have ${counts.join(', ')} accounts: Chrome's data stays`)
+      say(`no account is on the phone (${String(counts.length)} user)`)
+      const browser = await adb('shell', 'cmd package resolve-activity --brief -a android.intent.action.VIEW -c android.intent.category.DEFAULT -d http://localhost/')
+      assert.match(browser, new RegExp(`^${chrome}/`, 'm'), `the phone opens links in ${browser}`)
+      for (const name of ['openBrowser', 'openLink'] as const) {
+        await answer(`clearState ${chrome}`, async () => await bench.dev.clearState(chrome))
+        await answer(`${name} ${bench.page(name)}`, async () => await bench.dev[name](bench.page(name)))
+        // What Chrome still asks would come over the page within this time.
+        await sleep(5000)
+        const screen = String(await bench.dev.hierarchyRaw())
+        assert.ok(screen.includes('compositor_view_holder'), "Chrome's page view is not on the screen")
+        assert.ok(!/signin_fre_dismiss_button|notification_permission_rationale/.test(screen), 'a screen of the first run is left')
+        say("  5 s later: Chrome's page view is there, no screen of the first run")
+        await step(bench, 'assertVisible', { text: `Mason web page: ${name}` })
+      }
+      for (const name of ['second', 'third']) {
+        await answer(`openLink ${bench.page(name)}`, async () => await bench.dev.openLink(bench.page(name)))
+        await step(bench, 'assertVisible', { text: `Mason web page: ${name}` })
+      }
+      await step(bench, 'tapOn', { text: 'Your name' })
+      await step(bench, 'inputText', { text: '4711' })
+      await step(bench, 'tapOn', { id: 'secret' })
+      await step(bench, 'inputText', { text: '0815' })
+      assert.deepEqual(await ask(bench, 'return [field.value, secret.value]'), ['4711', '0815'])
+      await click(bench, 'press', { text: 'Press here' })
+      await shot(bench, 'W15')
+    }
   }
 }
 
+/** How many accounts each user of the phone has, as `dumpsys account` says; empty when it says nothing. */
+function accountCounts(dump: string): number[] {
+  return [...dump.matchAll(/^\s*Accounts: (\d+)\s*$/gm)].map(match => Number(match[1]))
+}
+
+/** The scenarios a run without --only leaves out: they clear data on the phone. */
+const onlyByName = ['W15']
+
 async function main(): Promise<void> {
   const { values } = parseArgs({ options: { only: { type: 'string' } } })
-  const ids = values.only == null ? Object.keys(scenarios) : values.only.split(',').map(id => id.trim())
+  const ids = values.only == null ? Object.keys(scenarios).filter(id => !onlyByName.includes(id)) : values.only.split(',').map(id => id.trim())
   for (const id of ids) assert.ok(id in scenarios, `no scenario ${id}; there are ${Object.keys(scenarios).join(', ')}`)
 
   const client = (await import(pathToFileURL(path.join(clientRoot, 'dist', 'esm', 'index.js')).href)) as Client

@@ -300,6 +300,7 @@ func createUIAutomator2Driver(cfg *RunConfig, dev *device.AndroidDevice, info de
 	driver := uia2driver.New(client, platformInfo, dev)
 	driver.SetSessionRecovery(uia2RecoveryHook(client, caps, cfg, uia2RestartFunc(dev, uia2Cfg)))
 	driver.SetWebPages(devToolsOpener(cfg, dev.OpenSocketForward)) // maestro-d
+	driver.SetPassFirstRun(cfg.SharedDevice)                       // maestro-d
 
 	// Cleanup function (silent)
 	cleanup := func() {

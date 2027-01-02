@@ -822,6 +822,9 @@ type AttachConfig struct {
 	// Maintenance marks the hub's own maintenance session (MaintenanceStatus):
 	// no screen capture starts. Never read from a request body.
 	Maintenance bool `json:"-"`
+	// Shared marks an Android device its hub shares (hubd's Attach sets it):
+	// its driver may answer Chrome's first-run screens. Never read from a request body.
+	Shared bool `json:"-"`
 	// ImportEnv and PassEnv are the session's (SessionConfig): whether the
 	// start URL's ${NAME} reads the daemon's whole environment, else only
 	// PassEnv's names. The daemon sets them before the driver is made;

@@ -666,6 +666,9 @@ type RunConfig struct {
 	// driver's cleanup, for the next attach of the device in this process
 	// to reuse (ios_capture.go). The daemon's attach sets it.
 	KeepScreenCapture bool
+	// maestro-d: SharedDevice marks a device a hub shares. On Android its
+	// driver answers Chrome's first-run screens when a link opens.
+	SharedDevice bool
 
 	// Record captures a screen recording of every flow (--record / --video).
 	Record bool

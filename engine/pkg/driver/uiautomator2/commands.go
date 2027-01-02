@@ -1184,6 +1184,7 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 		if _, err := d.device.Shell("am force-stop " + appID); err != nil {
 			logger.Warn("failed to force-stop app %s before launch: %v", appID, err)
 		}
+		d.chromeStopped(appID) // maestro-d
 	}
 
 	// Clear state if requested
@@ -1191,6 +1192,7 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 		if _, err := d.device.Shell("pm clear " + appID); err != nil {
 			return errorResult(err, fmt.Sprintf("launchApp: failed to clear app state for '%s' — is the app installed?", appID))
 		}
+		d.chromeStopped(appID) // maestro-d
 	}
 
 	// Apply permissions (default: all allow, like Maestro)
@@ -1450,6 +1452,7 @@ func (d *Driver) stopApp(step *flow.StopAppStep) *core.CommandResult {
 	if _, err := d.device.Shell("am force-stop " + appID); err != nil {
 		return errorResult(err, fmt.Sprintf("Failed to stop app: %v", err))
 	}
+	d.chromeStopped(appID) // maestro-d
 
 	return successResult(fmt.Sprintf("Stopped app: %s", appID), nil)
 }
@@ -1467,6 +1470,7 @@ func (d *Driver) clearState(step *flow.ClearStateStep) *core.CommandResult {
 	if _, err := d.device.Shell("pm clear " + appID); err != nil {
 		return errorResult(err, fmt.Sprintf("Failed to clear state: %v", err))
 	}
+	d.chromeStopped(appID) // maestro-d
 
 	return successResult(fmt.Sprintf("Cleared state for: %s", appID), nil)
 }
@@ -1484,6 +1488,7 @@ func (d *Driver) killApp(step *flow.KillAppStep) *core.CommandResult {
 	if _, err := d.device.Shell("am force-stop " + appID); err != nil {
 		return errorResult(err, fmt.Sprintf("Failed to kill app: %v", err))
 	}
+	d.chromeStopped(appID) // maestro-d
 
 	return successResult(fmt.Sprintf("Killed app: %s", appID), nil)
 }
@@ -1835,8 +1840,14 @@ func (d *Driver) openLink(step *flow.OpenLinkStep) *core.CommandResult {
 
 	browser := step.Browser != nil && *step.Browser
 	pkg, explicit := step.AndroidPackage()
+	firstRun := d.firstRunAhead(link, pkg, browser) // maestro-d
 	if err := core.AndroidOpenLink(d.device, link, pkg, explicit, browser); err != nil {
 		return errorResult(err, err.Error())
+	}
+	if firstRun { // maestro-d
+		if err := d.answerFirstRun(); err != nil {
+			return errorResult(err, err.Error())
+		}
 	}
 
 	// If autoVerify is enabled, wait briefly for page load
@@ -1892,10 +1903,17 @@ func (d *Driver) openBrowser(step *flow.OpenBrowserStep) *core.CommandResult {
 		return errorResult(fmt.Errorf("device not configured"), "openBrowser requires device access")
 	}
 
+	firstRun := d.firstRunAhead(url, "", false) // maestro-d
+
 	// Open URL in default browser
 	cmd := fmt.Sprintf("am start -a android.intent.action.VIEW -d %s", core.ShellQuote(url))
 	if _, err := d.device.Shell(cmd); err != nil {
 		return errorResult(err, fmt.Sprintf("Failed to open browser: %v", err))
+	}
+	if firstRun { // maestro-d
+		if err := d.answerFirstRun(); err != nil {
+			return errorResult(err, err.Error())
+		}
 	}
 
 	return successResult(fmt.Sprintf("Opened browser: %s", url), nil)

@@ -94,6 +94,8 @@ type Driver struct {
 	webPages *webPages
 	// pageReadTook is how long the last search's page read took (webtree.go).
 	pageReadTook time.Duration
+	// firstRun is what is known of Chrome's first run (firstrun.go).
+	firstRun firstRun
 
 	// currentAppID is the package launched by the last launchApp, used to
 	// detect a mid-flow crash/termination so a failing step reports "app
