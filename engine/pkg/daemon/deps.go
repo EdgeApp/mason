@@ -92,6 +92,11 @@ type Deps struct {
 	// off USB while a hub re-enumerates the iPhone udid, until release. It
 	// waits a bounded time for those under way. nil means nothing needs it.
 	AloneOnUSB func(ctx context.Context, udid string) (release func())
+	// DriverBuild reports whether the iPhone udid's WebDriverAgent is being
+	// built, or waits for another phone's build, and, when not, when that last
+	// ended: a hub that prepares devices does not take that time for a driver
+	// that does not start. nil means nothing is ever built.
+	DriverBuild func(udid string) (building bool, ended time.Time)
 
 	// Providers maps a cloud provider's name ("devicefarm") to its
 	// constructor (cloud.go). A plain daemon constructs a provider on first

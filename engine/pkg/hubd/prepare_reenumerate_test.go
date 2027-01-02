@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1077,7 +1078,7 @@ func blockRestartLookup(env *prepEnv, f *usbFake) (entered <-chan struct{}, rele
 	f.mu.Unlock()
 	env.mu.Lock()
 	env.onList = func() {
-		if armed.CompareAndSwap(true, false) {
+		if inRestart() && armed.CompareAndSwap(true, false) {
 			close(in)
 			<-gate
 		}
@@ -1085,6 +1086,22 @@ func blockRestartLookup(env *prepEnv, f *usbFake) (entered <-chan struct{}, rele
 	env.mu.Unlock()
 	var rel sync.Once
 	return in, func() { rel.Do(func() { close(gate) }) }
+}
+
+// inRestart reports whether the recovery's restart is its caller: a listing a
+// client asked for may run at the same time.
+func inRestart() bool {
+	pcs := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, "(*preparer).restart") {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
 }
 
 // blockRelisting makes the relisting wait's first usbmux poll wait for

@@ -222,9 +222,10 @@ func TestAttachFailure_OtherFailuresMarkNothing(t *testing.T) {
 	if _, ok := env.markOf("TV-1"); ok || env.destFailed("TV-1") {
 		t.Fatalf("locked: marked %t, noted %t", ok, env.destFailed("TV-1"))
 	}
-	// On an iPhone it changes no record.
+	// A ready iPhone it takes out, but not on its destination: no USB recovery
+	// and no reset, only a preparation once it is idle.
 	p.noteAttach(context.Background(), "IPHONE-1", daemon.Errorf(daemon.CodeDeviceError, "%s", strings.ReplaceAll(locked, "TV", "iPhone")))
-	if rec, _ := env.recOf("IPHONE-1"); rec.state != daemon.PrepReady {
+	if rec, _ := env.recOf("IPHONE-1"); rec.state != daemon.PrepFailed || rec.destination || rec.reason != "Lab iPhone is locked" || env.destFailed("IPHONE-1") {
 		t.Fatalf("IPHONE-1 %+v", rec)
 	}
 	if v := resetOf(env, "TV-1"); v != nil {

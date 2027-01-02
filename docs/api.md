@@ -5183,6 +5183,12 @@ export const phone: EngineDevice = {
 | `failed`     | No       | 409 `device <id> is not ready (no lease holds it): <reason>`: an iPhone whose WebDriverAgent does not work, retried every 5 minutes and when it reconnects; a USB iPhone failing because Xcode cannot find its destination is re-enumerated on USB and prepared again (below) |
 | `ready`      | Yes      | Without `address`, `prep.reason` says why (`no Wi-Fi IPv4 address; join the test network`); the address is read again every 5 minutes |
 
+`ready` is true only while `prep.state` is `ready`; a connected phone that is
+preparing or failed is listed `ready: false`, its `state` as the node found it
+(`connected`, `device`). A lease by id of an iPhone that the node cannot use,
+such as one that is not paired with the Mac (`state` says so), is
+`DEVICE_ERROR` `device <id> is not ready: <state>`, with `details.state`.
+
 `prep.since` (RFC 3339) is when the phone entered its state: for
 `preparing` and `failed`, when it stopped being ready (a retry that fails
 again keeps it); for `ready`, when it became ready.
@@ -5316,8 +5322,9 @@ The address is read again every 30 minutes while nobody drives the phone,
 and when a lease is released or expires on a phone whose address is that
 old, before it can be leased again; a lease that arrives during a read waits
 for it. A phone that last answered with a failure (its attach found it
-locked, say) is read, or prepared again when its retry is due, as its lease
-ends in any way, a lease request whose own attach failed included; a
+locked, or its WebDriverAgent did not start, say) is listed `ready: false`
+and prepared again as its lease ends in any way, a lease request whose own
+attach failed included; a
 reservation that starts then waits for the result. `POST
 /api/v2/test-devices/devices/<id>/prepare` prepares a phone again now (a
 Retry), and needs `testDevices.manage`; `mason devices prepare <id>` sends

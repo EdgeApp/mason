@@ -921,8 +921,12 @@ func TestCoreDeviceWedge_CutSessionSaysNothing(t *testing.T) {
 		probeHoldMax = 30 * time.Millisecond
 		t.Cleanup(func() { probeHoldMax = prev })
 		env.hangs()
-		env.clock.advance(31 * time.Minute)
-		env.tickSettled()
+		// Begun directly: a tick leaves the wedge's members to the due reset.
+		p := env.s.prep
+		p.mu.Lock()
+		p.startLocked("IPHONE-1", p.recs["IPHONE-1"], true)
+		p.mu.Unlock()
+		env.settled()
 		check(t, env)
 		if rec, _ := env.recOf("IPHONE-1"); rec.state != daemon.PrepReady || rec.address != nil {
 			t.Fatalf("record %+v", rec)
@@ -949,7 +953,7 @@ func TestCoreDeviceWedge_CutSessionSaysNothing(t *testing.T) {
 			p.mu.Unlock()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 			defer cancel()
-			res := p.read(ctx, "IPHONE-1", "ios", false, func() {})
+			res := p.read(ctx, "IPHONE-1", "ios", false, func() {}, func(readResult) {})
 			if !p.apply("IPHONE-1", rec, rec.gen, res) {
 				t.Fatal("not applied")
 			}
@@ -971,7 +975,7 @@ func TestCoreDeviceWedge_CutSessionSaysNothing(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		for range 20 {
-			res := env.s.prep.read(ctx, "IPHONE-1", "ios", false, func() {})
+			res := env.s.prep.read(ctx, "IPHONE-1", "ios", false, func() {}, func(readResult) {})
 			if res.untested == destinationFailure(res.wdaErr.Error()) {
 				t.Fatalf("%+v", res)
 			}

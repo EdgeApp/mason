@@ -259,6 +259,11 @@ export interface DeviceInfo {
   deviceType?: string
   osVersion?: string
   state?: string
+  /**
+   * True for a device a run could use now. False for one that is off or not
+   * paired (`state` says so), and, on a hub that prepares its devices, while
+   * `prep.state` is not `ready`.
+   */
   ready: boolean
   /** 'daemon' when this daemon booted it, 'external' otherwise. */
   bootedBy?: 'daemon' | 'external' | string

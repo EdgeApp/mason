@@ -13,6 +13,7 @@ import (
 	goios "github.com/danielpaulus/go-ios/ios"
 	"github.com/danielpaulus/go-ios/ios/zipconduit"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
+	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	wdadriver "github.com/devicelab-dev/maestro-runner/pkg/driver/wda"
 	"github.com/devicelab-dev/maestro-runner/pkg/flutter"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
@@ -146,7 +147,7 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	if err := runner.Start(ctx); err != nil {
 		logger.Error("WDA start failed: %v", err)
 		runner.Cleanup()
-		return nil, nil, fmt.Errorf("WDA start failed: %w", err)
+		return nil, nil, &daemon.DriverStartError{Err: fmt.Errorf("WDA start failed: %w", err)}
 	}
 	logger.Info("WDA started successfully on port %d", runner.Port())
 	printSetupSuccess("WDA started")

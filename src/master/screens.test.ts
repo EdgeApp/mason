@@ -614,7 +614,7 @@ describe('Every Mason screen at three widths', function () {
       ].map((phone) => ({
         kind: 'device',
         state: 'connected',
-        ready: true,
+        ready: phone.prep.state === 'ready',
         available: phone.prep.state === 'ready',
         ...phone,
       })),

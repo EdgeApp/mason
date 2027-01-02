@@ -31,6 +31,8 @@ type answersRun struct {
 
 const (
 	answersID = "IPHONE-1"
+	// noDriver is a start failure that names no state of the phone.
+	noDriver = "WDA not ready: GET http://localhost:8100/status did not answer ready within 30s"
 	// answersTTL is over the retry of a failed preparation, so a lease that
 	// expires finds it due.
 	answersTTL = 10 * time.Minute
@@ -89,8 +91,10 @@ func (a *answersRun) notLeasable(when string) {
 	p := a.s.prep
 	p.mu.Lock()
 	failed, rec := p.last[answersID].State == daemon.PrepFailed, p.recs[answersID]
+	// As view has it, under the same lock: a preparation that ends now changes both.
+	leasable := rec != nil && rec.state == daemon.PrepReady && !rec.probing && !p.usbHeldLocked(answersID)
 	p.mu.Unlock()
-	if _, _, leasable, _ := p.view(answersID); failed && rec != nil && leasable {
+	if failed && leasable {
 		a.t.Errorf("%s: its last answer is a failure and it is leasable", when)
 	}
 }
@@ -132,7 +136,7 @@ func (a *answersRun) attach(broken string) {
 	a.broken = broken
 	var ae *daemon.Error
 	if broken != "" {
-		ae = daemon.Errorf(daemon.CodeDeviceError, "attach %s: WDA failed to start: %s", answersID, broken)
+		ae = daemon.WrapErr(daemon.CodeDeviceError, fmt.Errorf("attach %s: %w", answersID, &daemon.DriverStartError{Err: errors.New("WDA failed to start: " + broken)}))
 		a.forgot = a.forgot && !destinationFailure(broken)
 	}
 	a.s.prep.noteAttach(context.Background(), answersID, ae)
@@ -182,6 +186,13 @@ var answerEvents = []answerEvent{
 		a.attach(ineligible("Lab iPhone is locked"))
 		return true
 	}},
+	{"attach finds no driver", true, func(a *answersRun) bool {
+		if a.private {
+			return false
+		}
+		a.attach(noDriver)
+		return true
+	}},
 	{"attach works", false, func(a *answersRun) bool {
 		a.attach("")
 		if saved := a.s.prep.readPrepared().Devices[answersID]; !a.private && saved.State != daemon.PrepReady {
@@ -219,6 +230,19 @@ var answerEvents = []answerEvent{
 		if p.apply(answersID, rec, rec.gen, cutRead("ios", false)) {
 			p.persist()
 		}
+		return true
+	}},
+	{"cut session fails on the destination", true, func(a *answersRun) bool {
+		p := a.s.prep
+		p.mu.Lock()
+		rec := p.recs[answersID]
+		p.mu.Unlock()
+		if rec == nil {
+			return false
+		}
+		a.broken, a.forgot = realDest, false
+		p.late(answersID, rec, false, readResult{wdaErr: errors.New(realDest)})
+		a.settled()
 		return true
 	}},
 	{"wake fails", true, func(a *answersRun) bool {
@@ -357,8 +381,14 @@ func (a *answersRun) play(seq []int, end int) bool {
 		a.clock.advance(expires.Sub(a.clock.now()))
 		a.s.sweepLeases()
 		a.tornDown()
-		if started := next.started.Load(); started != works {
-			a.t.Errorf("the reservation started: %t, want %t (%s)", started, works, next.missedWhy)
+		if !works && !next.started.Load() && next.missedWhy == "" {
+			// Its retry is due: the reservation waits for the idle tick's.
+			a.tickSettled()
+			a.s.sweepLeases()
+			a.tornDown()
+		}
+		if started := next.started.Load(); started != works || !works && next.missedWhy == "" {
+			a.t.Errorf("the reservation started: %t, want %t (%q)", started, works, next.missedWhy)
 		}
 		if next.started.Load() {
 			a.lease = next // begin ends it
@@ -374,6 +404,12 @@ func (a *answersRun) play(seq []int, end int) bool {
 		a.tickSettled()
 	}
 	return true
+}
+
+// pairsOnly reports whether event e comes in no sequence of three.
+func pairsOnly(e int) bool {
+	n := answerEvents[e].name
+	return n == "attach finds no driver" || n == "cut session fails on the destination"
 }
 
 func newAnswersRun(t *testing.T) *answersRun {
@@ -400,7 +436,9 @@ func newAnswersRun(t *testing.T) *answersRun {
 // lease; every pair that begins with a failure, with the four ends that differ
 // most; every other pair, and every sequence of three that begins with a
 // failure, with one end each, which take turns. A sequence of three that
-// begins with no failure is left out: a shorter one has what follows.
+// begins with no failure is left out: a shorter one has what follows. So is one
+// with a start failure (pairsOnly), which leaves what a failed attach or a
+// failed preparation does.
 func TestPreparedAnswers_EverySequence(t *testing.T) {
 	a := newAnswersRun(t)
 	ran, turn := 0, 0
@@ -437,6 +475,9 @@ func TestPreparedAnswers_EverySequence(t *testing.T) {
 			for e := range answerEvents {
 				if len(seq) == 2 && !answerEvents[seq[0]].fails {
 					break
+				}
+				if len(seq) == 2 && (pairsOnly(seq[0]) || pairsOnly(seq[1]) || pairsOnly(e)) {
+					continue
 				}
 				walk(append(seq[:len(seq):len(seq)], e))
 			}

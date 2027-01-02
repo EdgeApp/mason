@@ -11799,13 +11799,21 @@ export async function page(ctx: Stage) {
           SHARED.preparing,
           'Pixel 8',
           'android device',
-          { prep: { state: 'preparing', step: 'address' } },
+          {
+            ready: false,
+            state: 'device',
+            prep: { state: 'preparing', step: 'address' },
+          },
         ],
         [
           SHARED.failed,
           'Galaxy Tab S9',
           'android device',
-          { prep: { state: 'failed', reason: 'USB debugging is off' } },
+          {
+            ready: false,
+            state: 'device',
+            prep: { state: 'failed', reason: 'USB debugging is off' },
+          },
         ],
         [
           SHARED.tv,

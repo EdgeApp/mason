@@ -192,6 +192,19 @@ Each listing entry of a prepared phone carries `prep` and `address`:
 | `failed` | No: 409 `device <id> is not ready (no lease holds it): <reason>` | Only an iPhone whose WebDriverAgent did not work with the configured team; retried every 5 minutes, when it reconnects, and when masond's WebDriverAgent build for the node is done; a USB iPhone failing on its destination is re-enumerated (USB recovery, below) |
 | `ready` | Yes | Without an `address`, the reason says why; the address is read again every 5 minutes |
 
+An entry's `ready` is true only while `prep.state` is `ready`, in every
+listing and answer: a connected phone that is preparing or failed is
+`"ready": false` with its `state` (`connected`, `device`) as discovery found
+it. A phone whose address is being read, or whose screen is being woken, is
+`ready` and not `available`. A reservation for later takes a phone that is
+preparing, or has failed, now.
+
+An iPhone or iPad that discovery itself lists not ready, such as one that is
+not paired with the Mac, is not leased by its id either: the lease is
+`DEVICE_ERROR` `device <id> is not ready: <state>`, with `details.state`, or
+`DEVICE_IN_USE` with the holder while a lease or reservation holds it. A
+person has to see to it, so waiting does not help. Selectors pass it over.
+
 `prep.since` (RFC 3339) is when the phone entered its state: for
 `preparing` and `failed`, when it stopped being ready, which a retry that
 fails again keeps; for `ready`, when it became ready. A state restored from
@@ -229,7 +242,9 @@ A selector lease passes over a phone that is not `ready`. A reservation
 whose start comes while its phone is `preparing` waits for it: while the
 preparation waits behind another phone's for its platform's lane, then up
 to 2 minutes from when it has the lane (or from the start, when that is
-later), then ends unstarted; one whose phone is `failed` ends at once, and
+later), then ends unstarted; one whose phone is `failed` ends at once, unless
+a retry of it still runs (Late answers, below), which it waits for the same
+way, and
 one on a machine that drains for a CoreDevice reset or runs one waits for
 it (CoreDevice reset, below).
 
@@ -243,7 +258,9 @@ phone's preparation, is refused 409 "try again") and is then granted, or
 refused if the read found WebDriverAgent broken. A read gets 60 s from when
 it starts, one phone per platform at a time; one that does not finish in it
 counts as finding no address, so a slow session never fails a working
-iPhone; one whose last answer was a failure, forgotten or not, is `failed`. A read that
+iPhone; one whose last answer was a failure, forgotten or not, is `failed`.
+Its session goes on alone, and its answer counts when it comes (Late
+answers, below). A read that
 finds no address clears the old one, which could name another device by
 now. A phone with a lease, an attach, an owner or a step in flight is never
 read. When a released or expired lease ends on a phone whose address is
@@ -280,7 +297,33 @@ A failure on its destination that is forgotten, since the phone was listed
 not ready for more than 30 s, say, leaves it `failed` but wants no reset
 again; one forgotten because the phone was no longer shared leaves it
 `ready` and read once it is idle. The one answer that leaves an idle phone leasable is a failed wake: the
-phone is read as its next lease ends, or when its address is due.
+phone is read under a hold at the next idle tick, within a minute, and that
+read decides.
+
+**Late answers.** A maintenance session that passes its limit (60 s for a
+read, 30 s for a wake, 3 minutes for a preparation) is not stopped: it ends
+alone, and xcodebuild often says only then that it cannot find the phone
+(about 62 s after the start). What the session then says counts. A driver
+that did not start makes the phone `failed` after a read or a preparation:
+on its destination, with the USB recovery and the wedge's count that
+follow, or for another reason, prepared again at the next idle tick; after
+a wake it counts as a failed wake. A session that worked makes the phone
+`ready`. Whatever else a preparation that was cut fails with, such as a
+WebDriverAgent build, becomes the reason of its `failed` phone. Any other
+session that was cancelled, or that failed for anything but the
+driver's start, says nothing, and a slow machine alone so takes no phone
+out. One that has still not ended 5 minutes after its limit counts as a
+driver that does not start, after a wake too; the time it spends building
+WebDriverAgent, or waiting for another phone's build, is not counted. Until it ends, the idle ticker starts no other
+session on that phone. The retry of an iPhone whose driver did not start,
+for anything but its destination, has a read's 60 s too, so phones whose
+start attempts go on for minutes do not hold up the others; its session
+goes on to the 3 minutes alone, and a start that works by then makes the
+phone `ready`. An answer is dropped when the phone's record has gone, or
+while its USB recovery or the CoreDevice reset runs. The reset waits for the
+answer of a session that still starts a driver, up to those 5 minutes.
+A reservation whose start comes on a phone whose retry is due, for anything
+but its destination, or still runs, waits up to 2 minutes for it.
 
 **Reading an Android address now.** `POST /v1/devices/{id}/address` reads
 an Android phone's Wi-Fi address and MAC again at once (the same `adb
@@ -304,7 +347,9 @@ tests; masond passes them to its engine. They are unset in production.
 **Preparing again.** `POST /v1/devices/{id}/prepare` runs preparation again
 at once for an idle phone in any state, and answers the device. A phone
 with a lease, attach, owner or preparation in flight is 409 `device <id>
-is in use`; a device the hub does not prepare is 400 `device <id> is not
+is in use`, and one whose earlier session passed its limit and still runs
+(**Late answers**) `device <id> is still starting WebDriverAgent (no lease holds
+it); try again in a minute`; a device the hub does not prepare is 400 `device <id> is not
 prepared`; during a USB recovery it is 409 `device <id> is re-enumerating
 on USB`. On the admin socket it needs nothing more; on the front socket
 the caller's principal needs `testDevices.manage` (403 otherwise). Like
@@ -462,9 +507,13 @@ within 2 minutes. A screen capture kept between leases does not count:
 nobody holds it, and the restart only makes the next stream dial again.
 While the reset is due and about to run (the machine drains, or nothing
 but the hub's own work keeps it busy), the tick does not retry an iPhone
-that wants it every 5 minutes (the reset prepares it again), so the retries
+that wants it every 5 minutes (the reset prepares it again), nor any other
+failed iPhone once only the hub's own work is in the way, so the retries
 of several such phones, one after another on the iOS lane, never keep it
-off: the machine is idle again within one preparation. Before the reset is
+off: the machine is idle again within one preparation. Nor does it read or
+wake a `ready` member of a wedge (below), unless a lease, or anything else a
+drain can end, still keeps the reset off: a wake that works then ends the
+wedge and its drain. Before the reset is
 due, and while a lease or anything else a drain can end keeps it off with
 no drain, the 5-minute retry goes on: the phone may heal by it first.
 The engine then runs `pkill -U <uid> -x CoreDeviceService` for its own
@@ -518,8 +567,9 @@ preparation, read, wake or attach whose WebDriverAgent answers), a manager's
 Retry clears its mark, it is no longer shared, it is listed as something
 other than an Apple device, or it has been gone from the listings for more
 than 10 minutes. A session cut at its time limit (a read or wake that hangs,
-a preparation that does not finish) says nothing of the phone: it ends no
-want, wedge or episode and forgets no failure. Nor does a preparation on a
+a preparation that does not finish) says nothing of the phone by that: it
+ends no want, wedge or episode and forgets no failure, until its late answer
+comes. Nor does a preparation on a
 hub with no `engine.wda` team, which starts no WebDriverAgent: the phone is
 `ready` and wants no reset, and its USB recovery attempts go on counting
 until an attach works, so its next failure on its destination wants one
@@ -528,11 +578,9 @@ again if they are spent.
 **A wedged CoreDevice.** The engine also notes, for each Apple device of
 its machine, its latest destination failure: a preparation's, an address
 read's under a probe hold (the read at the end of a lease, among others)
-and a wake's session's. A wake counts only when xcodebuild gives its answer
-within the wake's 30 seconds: xcodebuild may take longer to say that the
-destination failed, and a wake cut before that says nothing, so on a wedged
-machine whose iPhones are all `ready` and idle the wedge may show only at
-the next address read or attach. When at least half of the machine's Apple
+and a wake's session's. xcodebuild may take longer than a read's
+or a wake's limit to say that the destination failed; its late answer counts
+the same. When at least half of the machine's Apple
 devices, rounded up and never fewer than 2, have failed on their
 destination within 10 minutes, the machine's CoreDevice looks wedged and
 the reset is wanted at once for those devices, with no USB attempt first.
@@ -550,9 +598,10 @@ healthy device going off can latch the wedge for the failures of the last
 10 minutes. The log says `prepare: this machine's CoreDevice looks wedged:
 <devices> failed on their destination within 10m0s; a CoreDevice reset is
 wanted now, and the machine drains once it is due`. A device that fails on
-its destination while the wedge is latched joins it. USB recovery and the
-5-minute retry of the wedge's members wait for a reset that is due and
-about to run, as above, since it prepares them again; in the gap after a
+its destination while the wedge is latched joins it. USB recovery, the
+5-minute retry and the reads and wakes of the wedge's members wait for a
+reset that is due and about to run, as above, since it prepares them again;
+in the gap after a
 reset that did not heal them, and once the drain is spent with a lease
 still in the way, both go on. The machine drains as soon as the reset is
 due (at once for a first reset, then after the gap and its doubling),
@@ -562,8 +611,9 @@ machine is draining for a CoreDevice reset: this machine's CoreDevice looks
 wedged (<devices>); its Apple devices take no new lease until the reset has
 run …`, and the reset still runs only once they are idle. That drain counts
 toward the same 2 hours: a wedge that ends and latches again before a reset
-has run drains only for what is left. A wake never makes a phone `failed`;
-its failure only counts. A device leaves the wedge, and its failure is
+has run drains only for what is left. A failed wake does not make a phone
+`failed`: it counts, and has the phone read at the next idle tick. Only one
+whose session has not ended 5 minutes after its limit does. A device leaves the wedge, and its failure is
 forgotten, when it works again (a preparation or a read that makes it
 `ready`, a wake whose session works), fails for a reason a restart cannot
 fix (locked, not trusted, Developer Mode off), in a wake too, is no longer
@@ -634,13 +684,21 @@ not trusted or has Developer Mode off, as it starts WebDriverAgent or as it
 builds it) marks nothing and ends all that an earlier destination failure
 of the device left, since only a person can help: the noted failure, its
 mark, its want of the reset and its USB recovery. An iPhone whose record
-had failed on its destination stays `failed`, with that state as its reason
+had failed stays `failed`, with that state as its reason
 (`<name> is locked`), and is prepared again every 5 minutes once it is
-idle; one that was `ready` stays so for its lease, and is read under a hold
-as that lease ends, however it ends, before it is leased again. A wake or a preparation that gives such a reason
-does the same, except that a wake changes no record. One that fails for any
-other reason (the caller's signing, WebDriverAgent not answering in time)
-marks nothing and leaves the failure, and so the wedge, as it was; a lease
+idle; one that was `ready` is `failed` for the rest of its lease, and is
+prepared as that lease ends, however it ends, before it is leased again. A
+wake or a preparation that gives such a reason does the same, except that a
+wake leaves the phone `ready` until the next idle tick has read it.
+
+An attach whose WebDriverAgent does not start for any other reason (it does
+not answer, say) marks no device and leaves an earlier failure, and so the
+wedge, as it was. On a hub with an `engine.wda` team, whose signing every
+session uses, it makes a `ready` iPhone `failed` with that reason: the phone
+is listed `ready: false`, an attach that works under the same lease makes it
+`ready` again, and it is prepared as the lease ends, before it is leased
+again. An attach that fails for the caller's reasons (an app that does not
+install, a WebDriverAgent build that fails) changes nothing. A lease
 that ended during the attach, or an attach cancelled at any point, also
 while the driver starts, says nothing of the device unless it had failed on
 its destination. The attach itself still answers `DEVICE_ERROR` with

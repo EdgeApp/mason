@@ -762,8 +762,9 @@ describe("A node's device configuration", function () {
     assert.equal(said(), 1, h.lines.join('\n'))
     assert.equal(h.reports.length, 0)
     assert.equal(await h.node.ownDevices(), undefined)
-    setFakeAdminListingBody(h.home, undefined)
+    // The listing first: a poll in between would read the fake's own devices.
     setFakeAdminListing(h.home, { devices: [{ id: 'w-1@${name}' }] })
+    setFakeAdminListingBody(h.home, undefined)
     await until(() => h.reports.length === 1, 5000, 'the report after')
     assert.deepEqual(h.reports[0], [{ id: 'w-1' }])
     // Unreadable again: said again, once.

@@ -264,6 +264,15 @@ func Errorf(code Code, format string, args ...any) *Error {
 	return &Error{ErrorBody: ErrorBody{Code: code, Message: fmt.Sprintf(format, args...)}}
 }
 
+// DriverStartError is a driver that did not start on its device, in all its
+// attempts: nothing of the caller's, such as an app to install, was in the way.
+// An attach's *Error carries it as its Cause.
+type DriverStartError struct{ Err error }
+
+func (e *DriverStartError) Error() string { return e.Err.Error() }
+
+func (e *DriverStartError) Unwrap() error { return e.Err }
+
 // WrapErr builds an *Error around err, keeping it as Cause. If err already
 // is an *Error it is returned unchanged.
 func WrapErr(code Code, err error) *Error {
@@ -532,7 +541,9 @@ type DeviceInfo struct {
 	DeviceType string `json:"deviceType,omitempty"` // configured virtual hardware profile
 	OSVersion  string `json:"osVersion,omitempty"`
 	State      string `json:"state,omitempty"` // device | offline | Booted | Shutdown | …
-	Ready      bool   `json:"ready"`
+	// Ready is whether a run could use the device now. A hub that prepares
+	// its devices answers false while Prep's State is not ready.
+	Ready bool `json:"ready"`
 	// BootedBy is "daemon" for devices this daemon booted, "external" for
 	// everything else.
 	BootedBy string `json:"bootedBy,omitempty"`

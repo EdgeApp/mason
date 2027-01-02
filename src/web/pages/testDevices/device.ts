@@ -41,6 +41,9 @@ export type LeaseState =
   | 'noAddress'
   | 'free'
 
+/** What a node calls a phone or an Apple TV that is connected and trusted. */
+const CONNECTED = new Set(['device', 'connected', 'paired'])
+
 /**
  * A device's lease state: a current lease first, whatever else is wrong with
  * the device; then what keeps it from being leased on this page; else free.
@@ -48,9 +51,18 @@ export type LeaseState =
  */
 export function leaseState(device: EngineDevice): LeaseState {
   if (device.lease != null) return 'taken'
-  if (device.state === 'offline' || device.ready === false) return 'offline'
+  // A device whose preparation has not worked is listed `ready: false` as one
+  // that is off or not trusted is; `state` tells them apart.
+  const { state = '' } = device
+  if (
+    state === 'offline' ||
+    (device.ready === false && !CONNECTED.has(state))
+  ) {
+    return 'offline'
+  }
   if (device.prep?.state === 'preparing') return 'preparing'
   if (device.prep?.state === 'failed') return 'notReady'
+  if (device.ready === false) return 'offline'
   if (device.available === false) return 'busy'
   if (device.prep != null && !hasAddress(device)) return 'noAddress'
   return 'free'
