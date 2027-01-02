@@ -836,6 +836,13 @@ Only a phone that was prepared again ends `ok`. An iPhone on a node with no
 Apple team ends `ok` too, without `prepared` in `seen` and with the reason, as
 nothing is prepared on it.
 
+Measured with `e2e/phoneRestart.e2e.ts`, in seconds from the request:
+
+| Phone | Left | Back | Over |
+| --- | --- | --- | --- |
+| iPhone 15 Plus, iOS 26.6, no Apple team | 8 to 9 | 26 to 38 | 26 to 38 |
+| Galaxy S23, Android 17, over an SSH tunnel | 6 to 12 | 32 to 43 | 33 to 47 |
+
 Meanwhile the phone is listed `"state": "restarting"`, `"ready": false`, with
 `prep` `preparing` at step `restart`, also while nothing sees it, and nothing
 else touches it: no lease of it is granted, no preparation, read, wake, USB
