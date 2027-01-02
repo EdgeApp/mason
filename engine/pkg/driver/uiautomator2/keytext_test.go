@@ -534,3 +534,18 @@ func TestPastedNote(t *testing.T) {
 		t.Errorf("emoji note = %q", got)
 	}
 }
+
+// Neither paste error quotes the piece it was pasting: the piece is part of a
+// longer text, which whoever scrubs the error looks for as a whole.
+func TestPasteRunErrorsHoldNoText(t *testing.T) {
+	withFastPaste(t)
+	for want, client := range map[string]*MockUIA2Client{
+		"put 6 characters on the clipboard to paste them: clipboard busy": {setClipboardErr: errors.New("clipboard busy")},
+		"paste 6 characters: no paste":                                    {pressKeyErr: errors.New("no paste")},
+	} {
+		err := New(client, nil, nil).typeKeys("пароль123")
+		if err == nil || err.Error() != want {
+			t.Errorf("typeKeys error = %v, want %q", err, want)
+		}
+	}
+}

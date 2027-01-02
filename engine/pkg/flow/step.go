@@ -1266,9 +1266,10 @@ func (s *RunFlowStep) Describe() string {
 	return "runFlow"
 }
 
-// Describe returns a human-readable description of the press key step.
+// Describe returns a human-readable description of the press key step. A key
+// that types a character is never shown (IsTypedKey).
 func (s *PressKeyStep) Describe() string {
-	return "pressKey: " + s.Key
+	return "pressKey: " + describeKey(s.Key)
 }
 
 // Describe returns a human-readable description of the swipe step.

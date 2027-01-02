@@ -104,7 +104,7 @@ func TestRecorderRecord(t *testing.T) {
 		Kind: KindStep, Name: "inputText", Result: ResultOK, DurationMs: 1500, FlowID: "flow-1",
 	}
 	gotArgs := jsonOf(t, got.ArgsRedacted)
-	if gotArgs != `{"password":{"redacted":8},"text":"hunter2"}` {
+	if gotArgs != `{"password":{"redacted":8},"text":{"redacted":7}}` {
 		t.Errorf("args %s", gotArgs)
 	}
 	if len(got.Error) != MaxErrorChars {

@@ -119,8 +119,8 @@ PUT /v1/hub/cluster on the admin socket: then the engine listens on
 --mesh-listen for the links of the cluster's other nodes, over mutual TLS.
 With --mesh-relay-socket it dials the peers listed via relay through
 masond's relay socket, which carries the links through the master.
-With --audit-dir the engine records every device step there, its
-secret-named values reduced to their length, until masond reads and
+With --audit-dir the engine records every device step there, typed text
+and secret-named values reduced to their length, until masond reads and
 acknowledges the records on the admin socket (GET /v1/audit).
 
 MASON_ENGINE_DISCOVERY=mock lists only the MAESTRO_D_MOCK_DEVICES mocks;

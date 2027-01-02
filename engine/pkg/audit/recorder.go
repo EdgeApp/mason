@@ -4,8 +4,8 @@ package audit
 // its step recorder and hubd's lease actions hand it an Entry (who, on
 // what, what happened); it adds the node's mesh name, the device's model
 // and platform, puts the device and lease ids in the client's
-// <id>@<node> form, redacts the arguments and caps the error, and appends
-// the record to its sink.
+// <id>@<node> form, redacts the arguments, typed text included, and caps the
+// error, and appends the record to its sink.
 
 import (
 	"fmt"
@@ -34,8 +34,9 @@ type Origin struct {
 	LeaseID string
 	// FlowID is the flow id of a step list or flow request.
 	FlowID string
-	// Secrets, when set, are the secret-named variable values of the call,
-	// taken out of the record's error text. They are never recorded.
+	// Secrets, when set, are the secret-named and typed variables of the
+	// call: the typed ones are reduced in the record's env, and the values of
+	// both are taken out of its error text. They are never recorded.
 	Secrets *Secrets
 }
 
@@ -46,7 +47,7 @@ type Entry struct {
 	Device string
 	Kind   Kind
 	Name   string
-	// Args are the arguments, redacted by the recorder (RedactArgs).
+	// Args are the arguments, redacted by the recorder (recordArgs).
 	Args     any
 	Result   Result
 	Error    string
@@ -133,7 +134,7 @@ func (r *Recorder) Build(e Entry) Record {
 		ClientAddress: e.Address,
 		Kind:          e.Kind,
 		Name:          e.Name,
-		ArgsRedacted:  RedactArgs(e.Args),
+		ArgsRedacted:  recordArgs(e.Kind, e.Name, e.Args, e.Secrets),
 		Result:        e.Result,
 		Error:         CapError(e.Secrets.Scrub(e.Error)),
 		DurationMs:    e.Duration.Milliseconds(),
