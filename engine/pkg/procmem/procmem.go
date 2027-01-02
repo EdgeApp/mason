@@ -81,6 +81,12 @@ type Source interface {
 	Close() error
 }
 
+// Checker is a Source that cannot read every kind of target. Check answers
+// the error Read would, without the device.
+type Checker interface {
+	Check(targets []Target) error
+}
+
 // MemorySourcer is a driver whose device's processes can be read.
 // MemorySource opens nothing on the device by itself; it answers a
 // *core.UnsupportedError for a device that cannot be read.

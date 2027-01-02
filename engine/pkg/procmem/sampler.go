@@ -178,10 +178,7 @@ func StartSampler(src Source, targets []LabeledTarget, interval time.Duration, e
 }
 
 func (s *Sampler) loop(ctx context.Context) {
-	plain := make([]Target, len(s.targets))
-	for i, t := range s.targets {
-		plain[i] = t.Target
-	}
+	targets := plain(s.targets)
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -197,7 +194,7 @@ func (s *Sampler) loop(ctx context.Context) {
 			return
 		}
 		rctx, cancel := context.WithTimeout(ctx, ReadTimeout)
-		r, err := s.src.Read(rctx, plain)
+		r, err := s.src.Read(rctx, targets)
 		cancel()
 		if ctx.Err() != nil {
 			continue // stopped meanwhile: not a reading
@@ -349,6 +346,12 @@ func (s *Slot) Start(open func() (Source, error), targets []LabeledTarget, inter
 	if err != nil {
 		return nil, err
 	}
+	if c, ok := src.(Checker); ok {
+		if err := c.Check(plain(targets)); err != nil {
+			_ = src.Close()
+			return nil, err
+		}
+	}
 	var release func()
 	if s.Hold != nil {
 		release = s.Hold()
@@ -373,4 +376,12 @@ func (s *Slot) Close() {
 	if last != nil {
 		last.Stop()
 	}
+}
+
+func plain(targets []LabeledTarget) []Target {
+	out := make([]Target, len(targets))
+	for i, t := range targets {
+		out[i] = t.Target
+	}
+	return out
 }

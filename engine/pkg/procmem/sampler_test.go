@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/devicelab-dev/maestro-runner/pkg/core"
 )
 
 // script is a source whose readings tests write down.
@@ -244,6 +246,13 @@ func TestSlot(t *testing.T) {
 		t.Error("a sampler before the first")
 	}
 	if _, err := slot.Start(func() (Source, error) { return nil, errors.New("no source") }, labeled("a"), time.Hour); err == nil || held != 0 {
+		t.Errorf("%v, held %d", err, held)
+	}
+	// Targets the source can never read are refused, not sampled in vain.
+	sim := func() (Source, error) { return NewSimulator("SIM"), nil }
+	both := []LabeledTarget{{Target: Target{AppID: "a", Process: "b"}}}
+	var unsupported *core.UnsupportedError
+	if _, err := slot.Start(sim, both, time.Hour); !errors.As(err, &unsupported) || held != 0 || slot.Sampler() != nil {
 		t.Errorf("%v, held %d", err, held)
 	}
 	first, err := slot.Start(open, labeled("a"), time.Hour)

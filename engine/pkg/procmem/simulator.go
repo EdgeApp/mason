@@ -36,11 +36,18 @@ type simProc struct {
 	name, app string
 }
 
-func (s *simulator) Read(ctx context.Context, targets []Target) (Reading, error) {
+func (s *simulator) Check(targets []Target) error {
 	for _, t := range targets {
 		if t.AppID != "" && t.Process != "" {
-			return Reading{}, &core.UnsupportedError{Msg: "a simulator does not tell which app a process belongs to: give appId or process, not both"}
+			return &core.UnsupportedError{Msg: "a simulator does not tell which app a process belongs to: give appId or process, not both"}
 		}
+	}
+	return nil
+}
+
+func (s *simulator) Read(ctx context.Context, targets []Target) (Reading, error) {
+	if err := s.Check(targets); err != nil {
+		return Reading{}, err
 	}
 	start := now()
 	jobs, err := core.RunXcrunContext(ctx, "simctl", "spawn", s.udid, "launchctl", "list")
