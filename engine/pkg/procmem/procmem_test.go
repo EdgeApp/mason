@@ -280,3 +280,12 @@ func TestSimulator(t *testing.T) {
 		t.Error("measure or close")
 	}
 }
+
+// The host's ps ends with the reading's time.
+func TestSimulator_PsEndsWithTheReading(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := hostProcesses(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("%v", err)
+	}
+}

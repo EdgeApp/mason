@@ -3,10 +3,12 @@ package procmem
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 )
@@ -26,7 +28,11 @@ func (s *simulator) Close() error    { return nil }
 // their arguments. Tests replace both.
 var (
 	hostFootprint = footprint
-	hostProcesses = func(context.Context) ([]byte, error) { return core.RunHost("ps", "-axo", "pid=,ppid=,comm=") }
+	hostProcesses = func(ctx context.Context) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, "ps", "-axo", "pid=,ppid=,comm=")
+		cmd.WaitDelay = 500 * time.Millisecond
+		return cmd.Output()
+	}
 )
 
 // simProc is a process of the simulator; app is its bundle id, "" for
