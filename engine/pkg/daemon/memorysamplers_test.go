@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -102,6 +103,50 @@ func TestMemorySampler_EndsWithItsLease(t *testing.T) {
 	close(second)
 	waitFor(t, func() bool { return b.Sampler() == nil && !two.Summary().Running })
 	waitFor(t, func() bool { return holds(env.s) == 0 })
+}
+
+// The daemon's stop closes the devices' sources side by side.
+func TestMemorySampler_StopEndsAllAtOnce(t *testing.T) {
+	env := newTestEnv(t, 0)
+	const devices = 4
+	closing, all := make(chan struct{}, devices), make(chan struct{})
+	targets := []procmem.LabeledTarget{{Target: procmem.Target{AppID: "a"}, Label: "a"}}
+	for i := range devices {
+		open := func() (procmem.Source, error) { return meetingSource{closing: closing, all: all}, nil }
+		if _, err := (memoryView{env.s, fmt.Sprint("mock-", i), nil}).Start(open, targets, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		env.s.endMemorySamplers()
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(closing) < devices && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := len(closing); n != devices {
+		t.Errorf("%d of %d sources closing at once", n, devices)
+	}
+	close(all)
+	<-ended
+	if len(env.s.memorySlots) != 0 || holds(env.s) != 0 {
+		t.Errorf("%d samplers left, %d holds", len(env.s.memorySlots), holds(env.s))
+	}
+}
+
+// meetingSource says that it is closing, and closes once all is closed.
+type meetingSource struct {
+	leasedSource
+	closing chan<- struct{}
+	all     <-chan struct{}
+}
+
+func (m meetingSource) Close() error {
+	m.closing <- struct{}{}
+	<-m.all
+	return nil
 }
 
 type leasedSource struct{}

@@ -5,6 +5,7 @@ package daemon
 // running, and the next attach under the lease reads on.
 
 import (
+	"sync"
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/procmem"
@@ -100,7 +101,8 @@ func (s *Server) endMemorySampler(id string, only *memorySlot) {
 	slot.Close()
 }
 
-// endMemorySamplers ends every device's, as the daemon stops.
+// endMemorySamplers ends every device's at once, as the daemon stops: each
+// may wait for its device's connection to close.
 func (s *Server) endMemorySamplers() {
 	s.memoryMu.Lock()
 	ids := make([]string, 0, len(s.memorySlots))
@@ -108,7 +110,13 @@ func (s *Server) endMemorySamplers() {
 		ids = append(ids, id)
 	}
 	s.memoryMu.Unlock()
+	var wg sync.WaitGroup
 	for _, id := range ids {
-		s.endMemorySampler(id, nil)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.endMemorySampler(id, nil)
+		}()
 	}
+	wg.Wait()
 }
