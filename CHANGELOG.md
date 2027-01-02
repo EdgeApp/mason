@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- changed: A screen capture of an iPhone with iOS 27 no longer waits for another iPhone's connection to be made, and never reads the service directory of a phone that this process is connected to, which made CoreDevice lose that phone (EdgeApp/mason#72).
+
 ## 2.19.1 (2027-01-02)
 
 - fixed: The master no longer freezes while test machines' init scripts print. It wrote each line to its database with a commit of its own, which waits for the disk, so that on a disk that takes 40 ms for it 3,000 lines stopped everything else, TLS handshakes and nodes' links included, for two minutes. It now writes what came in 250 ms, of all machines, at once. `mason machine logs --follow` shows a line at most that much later. See `docs/api.md` section 20.

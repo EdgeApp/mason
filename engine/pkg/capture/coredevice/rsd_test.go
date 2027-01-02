@@ -16,12 +16,12 @@ const (
 )
 
 func endpoints(eps ...string) endpointFinder {
-	return func(context.Context) []netip.AddrPort {
+	return func(context.Context) ([]netip.AddrPort, error) {
 		var out []netip.AddrPort
 		for _, e := range eps {
 			out = append(out, netip.MustParseAddrPort(e))
 		}
-		return out
+		return out, nil
 	}
 }
 
@@ -277,7 +277,7 @@ func TestParseNettop(t *testing.T) {
 
 func TestRemotedEndpointsRuns(t *testing.T) {
 	// nettop exists only on macOS; elsewhere the route finds nothing.
-	eps := remotedEndpoints(context.Background())
+	eps, _ := remotedEndpoints(context.Background())
 	if runtime.GOOS != "darwin" && len(eps) != 0 {
 		t.Fatalf("endpoints off macOS: %v", eps)
 	}

@@ -126,9 +126,9 @@ func writeFixture(t *testing.T, name string, flags uint32, id uint64, body map[s
 func liveService(t *testing.T, udid string) *service {
 	t.Helper()
 	t0 := time.Now()
-	eps := remotedEndpoints(context.Background())
+	eps, _ := remotedEndpoints(context.Background())
 	t.Logf("service directory candidates %v (%v)", eps, time.Since(t0).Round(time.Millisecond))
-	svc, err := dialService(context.Background(), tunnelDialer, func(context.Context) []netip.AddrPort { return eps }, udid)
+	svc, err := dialService(context.Background(), tunnelDialer, func(context.Context) ([]netip.AddrPort, error) { return eps, nil }, udid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,8 @@ func TestLiveDisplayService(t *testing.T) {
 	if *update {
 		var rsd *xpcConn
 		var addr string
-		for _, ep := range remotedEndpoints(context.Background()) {
+		eps, _ := remotedEndpoints(context.Background())
+		for _, ep := range eps {
 			x, dir, err := readDirectory(context.Background(), &net.Dialer{}, ep.String())
 			if err == nil && dir.UDID == udid {
 				rsd, addr = x, ep.String()
