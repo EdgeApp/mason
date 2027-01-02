@@ -68,7 +68,7 @@ func TestTVRuntimeSelection(t *testing.T) {
 			if platform == "tvOS" {
 				want += "_tvOS"
 			}
-			args := strings.Join(r.buildArguments("fixture.xcodeproj"), " ")
+			args := strings.Join(r.buildArguments("fixture.xcodeproj", r.destination()), " ")
 			if !strings.Contains(args, "PRODUCT_BUNDLE_IDENTIFIER=fixture.bundle") {
 				t.Fatal(args)
 			}

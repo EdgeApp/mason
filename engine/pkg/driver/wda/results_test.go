@@ -134,7 +134,7 @@ func TestRunnerBuildArgumentsSkipIndexStore(t *testing.T) {
 		{deviceUDID: "U", runtimeChecked: true, buildDir: "/b"},
 		{deviceUDID: "U", runtimeChecked: true, runtimePlatform: "tvOS", buildDir: "/b"},
 	} {
-		if args := r.buildArguments("/p"); !slices.Contains(args, "COMPILER_INDEX_STORE_ENABLE=NO") {
+		if args := r.buildArguments("/p", r.destination()); !slices.Contains(args, "COMPILER_INDEX_STORE_ENABLE=NO") {
 			t.Errorf("buildArguments (platform %q) = %q, want COMPILER_INDEX_STORE_ENABLE=NO", r.runtimePlatform, args)
 		}
 	}
