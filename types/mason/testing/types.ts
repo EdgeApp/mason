@@ -368,6 +368,17 @@ export interface DeviceInfo {
    */
   capabilities?: unknown
   /**
+   * Why a phone that is listed cannot be used: somebody has to unlock it and
+   * trust the computer (`untrusted`), it is attached and does not answer
+   * (`unreachable`), or `other`; `state` has the words.
+   */
+  fault?: 'untrusted' | 'unreachable' | 'other' | string
+  /**
+   * On a Mason node: whether a phone has a passcode, by its last reading. A
+   * restart of one that is not `none` needs `allowPasscode`.
+   */
+  passcode?: 'set' | 'none' | 'unknown' | string
+  /**
    * On a Mason node: a shared physical phone's preparation. A phone is
    * leasable only once it is `ready`.
    */
@@ -396,7 +407,11 @@ export interface DeviceInfo {
  */
 export interface DevicePrep {
   state: 'preparing' | 'ready' | 'failed' | string
-  /** `webdriveragent` or `address`. */
+  /**
+   * `webdriveragent`, `address` or `restart`; for a `failed` phone also
+   * `connection` (it does not answer) or `unlock` (an Android phone that waits
+   * for its first unlock since it booted).
+   */
   step?: string
   reason?: string
   /** RFC 3339: the next attempt, for a `failed` phone or a `ready` one without an address. */
@@ -414,9 +429,59 @@ export interface DevicePrep {
    * for it or runs it.
    */
   recovery?: DeviceRecovery
+  /** Set while only a person can go on. */
+  needsHand?: NeedsHand
 }
 
-/** An iPhone's USB recovery and its machine's CoreDevice reset. */
+/** What a person must do at a phone. */
+export interface NeedsHand {
+  /**
+   * `passcode`: it waits, or may wait, for its passcode. `unreachable`: it does
+   * not answer, and no command, or not Mason by itself, restarts it.
+   */
+  reason: 'passcode' | 'unreachable' | string
+  message: string
+  /** RFC 3339. */
+  since: string
+}
+
+/**
+ * What was seen of a restart, in order: `sent` (the phone took the command),
+ * `left`, `returned` (it is back and answers) and `prepared` (it is ready for a
+ * lease).
+ */
+export type RestartStep = 'sent' | 'left' | 'returned' | 'prepared' | string
+
+/** A phone's last restart, or the one that runs, as its listing has it. */
+export interface PhoneRestart {
+  /** How many Mason made by itself since the phone last worked for an hour. */
+  count: number
+  /** RFC 3339. */
+  lastAt: string
+  /** RFC 3339: the next one Mason makes by itself, no sooner. */
+  nextAt?: string
+  by: 'mason' | 'person' | string
+  why?: string
+  /** Absent while it runs. */
+  outcome?: 'ok' | 'failed' | 'unsure' | string
+  seen?: RestartStep[]
+}
+
+/** How far a phone's restart is, or how it ended. */
+export interface RestartProgress {
+  running: boolean
+  /** RFC 3339. */
+  lastAt: string
+  by: 'mason' | 'person' | string
+  seen: RestartStep[]
+  /** Absent while it runs. */
+  outcome?: 'ok' | 'failed' | 'unsure' | string
+  /** Why it ended so; for `ok`, why nothing was prepared. */
+  reason?: string
+  needsHand?: NeedsHand
+}
+
+/** A phone's recoveries: USB, its machine's CoreDevice reset, its restart. */
 export interface DeviceRecovery {
   /** USB re-enumerations made in this episode. */
   usbAttempts?: number
@@ -425,6 +490,7 @@ export interface DeviceRecovery {
   /** RFC 3339: the next attempt, no sooner. */
   nextUsbAttemptAt?: string
   coreDeviceReset?: CoreDeviceReset
+  restart?: PhoneRestart
 }
 
 /**

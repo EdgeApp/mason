@@ -7,13 +7,14 @@
 # locked (the file "locked"): who removes those files brings it back. Each
 # reboot is a line in the file "reboots", and each reconnect one in
 # "reconnects". With the file "hangs" its shell never answers, until a reboot;
-# with "refuses" a reboot fails.
+# with "refuses" a reboot fails. Each "devices -l" is a line in "lists".
 if [ -n "$STUB_ADB_ERROR" ]; then
   echo "$STUB_ADB_ERROR" >&2
   exit 1
 fi
 state=$(cat "$STUB_PHONE/state" 2>/dev/null)
 if [ "$1" = devices ]; then
+  if [ "$2" = -l ]; then echo list >>"$STUB_PHONE/lists"; fi
   echo 'List of devices attached'
   if [ "$state" = gone ]; then exit 0; fi
   if [ -n "$state" ]; then

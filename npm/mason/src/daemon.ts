@@ -8,8 +8,8 @@ import * as path from 'node:path'
 
 import { randomUUID } from 'node:crypto'
 
-import { MasonError } from './errors.js'
-import { MasonDevice, anySignal } from './device.js'
+import { MasonError, isMasonError } from './errors.js'
+import { MasonDevice, anySignal, type RestartOptions } from './device.js'
 import {
   currentLease,
   dropLease,
@@ -36,6 +36,7 @@ import {
   type DeviceBase,
   isHeaderValue,
   REPLAYED_HEADER,
+  sleep,
   Transport,
   urlPrefix,
 } from './transport.js'
@@ -61,6 +62,7 @@ import type {
   HubStatus,
   Lease,
   LeaseSelector,
+  RestartProgress,
   StatusResult,
 } from '@edge.app/mason-types/testing'
 
@@ -72,6 +74,13 @@ export const ENV_TOKEN = 'MAESTRO_D_TOKEN'
 export const ENV_CA = 'MAESTRO_D_CA'
 /** The port a hub address without one uses. */
 export const DEFAULT_HUB_PORT = 7433
+
+/** How often a phone's restart is asked after. */
+const RESTART_POLL_MS = 2_000
+/** How long the engine may be out of reach meanwhile. */
+const RESTART_SILENCE_MS = 60_000
+/** Bounds the wait: the engine ends every restart sooner. */
+const RESTART_WAIT_MS = 13 * 60_000
 
 export interface ConnectOptions extends SpawnOptions {
   /**
@@ -1479,6 +1488,82 @@ export class Mason {
     return res.device?.deviceMinutes
       ? { deviceMinutes: res.device.deviceMinutes }
       : {}
+  }
+
+  /**
+   * Restart a phone on a Mason node, by handle or id, and wait until it is
+   * ready again: one that this client leases, or, with testDevices.manage, one
+   * that nobody has. The lease stays and its session is closed. Rejects with
+   * COMMAND_FAILED, its `details` the restart, when the phone is not ready
+   * afterwards. With `wait: false` it resolves as the restart begins. Aborting
+   * ends the wait, not the restart.
+   */
+  async restartDevice(
+    target: string | MasonDevice,
+    opts: RestartOptions = {},
+  ): Promise<RestartProgress> {
+    if (!target) throw new TypeError('restartDevice() needs an id')
+    const signal = this.sig(opts.signal)
+    const { id, lease } = await this.lifecycleTarget(target, signal)
+    const url = `/v1/devices/${encodeURIComponent(id)}/restart`
+    const started = await this.transport.json<
+      Envelope & { device: DeviceInfo }
+    >(url, {
+      method: 'POST',
+      body: { allowPasscode: opts.allowPasscode === true },
+      signal,
+      lease,
+    })
+    if (typeof target !== 'string')
+      target.info = { ...target.info, attached: false }
+    if (opts.wait === false) {
+      const begun = started.device.prep?.recovery?.restart
+      return {
+        running: true,
+        lastAt: begun?.lastAt ?? '',
+        by: begun?.by ?? 'person',
+        seen: begun?.seen ?? [],
+      }
+    }
+    const restart = await this.followRestart(id, url, lease, signal)
+    if (restart.outcome === 'ok') return restart
+    const hand = restart.needsHand ? `; ${restart.needsHand.message}` : ''
+    throw MasonError.of(
+      'COMMAND_FAILED',
+      `the restart of ${id} ${restart.outcome === 'unsure' ? 'ended unsure' : 'failed'}: ${restart.reason}${hand}`,
+      { details: { restart } },
+    )
+  }
+
+  /** Ask after a restart until it ends; the engine may be out of reach for a minute. */
+  private async followRestart(
+    id: string,
+    url: string,
+    lease: string | null | undefined,
+    signal?: AbortSignal,
+  ): Promise<RestartProgress> {
+    const began = Date.now()
+    let reached = began
+    for (;;) {
+      await sleep(RESTART_POLL_MS, signal)
+      try {
+        const { restart } = await this.transport.json<
+          Envelope & { restart: RestartProgress }
+        >(url, { signal, lease })
+        if (!restart.running) return restart
+        reached = Date.now()
+      } catch (err) {
+        const unreached =
+          isMasonError(err, 'DAEMON_UNAVAILABLE') ||
+          isMasonError(err, 'PEER_UNAVAILABLE')
+        if (!unreached || Date.now() - reached >= RESTART_SILENCE_MS) throw err
+      }
+      if (Date.now() - began >= RESTART_WAIT_MS)
+        throw MasonError.of(
+          'COMMAND_FAILED',
+          `the restart of ${id} has not ended within 13 minutes`,
+        )
+    }
   }
 
   /**

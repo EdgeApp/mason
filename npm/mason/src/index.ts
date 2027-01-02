@@ -32,6 +32,7 @@ export type {
   CommandMethod,
   CommandMethods,
   FlowOptions,
+  RestartOptions,
   RunOptions,
   Scalar,
   ScreenshotOptions,
