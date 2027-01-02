@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { afterEach, describe, it } from 'mocha'
 import type {
   NodeBrowsersView,
   NodeDevicesView,
 } from '../../../shared/api/testDevices.js'
-import { until, type Harness, type Reply } from '../../test/render.js'
+import { hidePage, until, type Harness, type Reply } from '../../test/render.js'
 import {
   browsersView,
   HOST_BROWSERS,
@@ -718,6 +718,57 @@ describe('Test devices → Nodes → a node’s browsers', () => {
       assert.ok(set.querySelector(':scope > .m-grow[data-open]'))
       assert.deepEqual(titles(form), ['Generic'])
     } finally {
+      settling.ms = saved
+    }
+  })
+
+  it('reads no browsers while the page is hidden, and at once when it shows again', async () => {
+    const saved = settling.ms
+    settling.ms = 30
+    try {
+      let status = 200
+      let reads = 0
+      openNodes({
+        [WORKER_BROWSERS]: () => {
+          reads += 1
+          return new Response(
+            JSON.stringify(
+              status === 200
+                ? browsersView({ pending: true })
+                : { error: 'No' },
+            ),
+            { status },
+          )
+        },
+      })
+      await block('studio')
+      await until(() => reads >= 3, 'polling')
+      const wait = async (ms: number): Promise<void> => {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, ms))
+        })
+      }
+      await hidePage(true)
+      await wait(50)
+      const before = reads
+      await wait(300)
+      assert.equal(reads, before)
+      settling.ms = 60_000
+      await hidePage(false)
+      assert.equal(reads, before + 1)
+      // One a 4xx stopped is not read on return.
+      settling.ms = 30
+      status = 404
+      await hidePage(true)
+      await hidePage(false)
+      await wait(100)
+      const stopped = reads
+      await hidePage(true)
+      await hidePage(false)
+      await wait(100)
+      assert.equal(reads, stopped)
+    } finally {
+      await hidePage(false)
       settling.ms = saved
     }
   })

@@ -8,6 +8,7 @@ import type {
 } from '../../../shared/api/testMachines.js'
 import type { Role } from '../../../shared/permissions.js'
 import {
+  hidePage,
   matchMedia,
   nodeInfo,
   renderApp,
@@ -32,11 +33,12 @@ import { nodeOf, typeOf } from './device.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
 import { glyph } from '../../ui/icons.js'
 import { revealOf, swaps } from '../../test/nodes.js'
+import { holdTimers } from '../../test/push.js'
 import { held } from '../../test/settings.js'
 import { captureState, settling } from './NodesTab.js'
 import { testDevicesTabs, visibleTabs, type TestDevicesTab } from './tabs.js'
 import { shownAt, vmsPoll } from './VmsTab.js'
-import { liveStep, makeRetimer, media, play } from './Viewer.js'
+import { liveStep, makeRetimer, media, play, RECONNECT_MS } from './Viewer.js'
 
 const API = '/api/v2/test-devices'
 
@@ -4097,6 +4099,280 @@ describe('Test devices → Nodes', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Edit mini' }))
     await screen.findByRole('dialog', { name: 'mini’s test devices' })
     assert.equal(document.querySelector('.m-scrim[data-leaving]'), null)
+  })
+})
+
+describe('Test devices while the page is hidden', () => {
+  const prep = { ...prepTiming }
+  const settle = { ...settling }
+  beforeEach(() => {
+    Object.assign(prepTiming, { preparingMs: 30, preparedMs: 30 })
+    Object.assign(settling, { ms: 30, decidedMs: 30 })
+  })
+  afterEach(async () => {
+    await hidePage(false)
+    Object.assign(prepTiming, prep)
+    Object.assign(settling, settle)
+  })
+
+  const preparing = {
+    ok: true,
+    devices: [
+      {
+        id: 'ip@k',
+        hub: 'k',
+        platform: 'ios',
+        kind: 'device',
+        name: 'iPhone',
+        ready: true,
+        available: false,
+        prep: { state: 'preparing', step: 'address' },
+      },
+    ],
+  }
+  const w1 = {
+    id: 2,
+    fingerprint: 'fp-w1',
+    role: 'worker',
+    host: '192.0.2.2',
+    port: 1,
+    name: 'w1',
+    type: 'mac',
+    labels: [],
+    slots: 1,
+    workspaceRoots: [],
+    version: '2.0.0',
+    addedAt: 1,
+    connected: true,
+    status: 'idle',
+    checklist: [],
+    meshName: 'w1',
+  }
+  const VIEW = '/api/v2/nodes/fp-w1/devices'
+  const cases: Array<{
+    name: string
+    tab: string
+    extra: Record<string, Reply>
+    /** What it reads again and again while it shows, and at once on return. */
+    polled: string[]
+    /** What it reads once more on return. */
+    once?: string
+  }> = [
+    {
+      name: 'the devices while a phone prepares',
+      tab: 'devices',
+      extra: { [`${API}/devices`]: preparing },
+      polled: [`GET ${API}/devices`],
+      once: 'GET /api/v2/device-workers',
+    },
+    {
+      name: 'the devices, their leases and the events while the stream is down',
+      tab: 'devices',
+      extra: { [`${API}/events`]: { status: 503, body: { error: 'away' } } },
+      polled: [`GET ${API}/devices`, `GET ${API}/leases`, `GET ${API}/events`],
+    },
+    {
+      name: 'a node that settles',
+      tab: 'nodes',
+      extra: { [VIEW]: workerView({ pending: true }) },
+      polled: [`GET ${VIEW}`],
+    },
+    {
+      name: 'a node whose capture permission is decided',
+      tab: 'nodes',
+      extra: {
+        [VIEW]: workerView({
+          capture: {
+            app: 'MaestroDCapture',
+            screenSharing: 'credentials-missing',
+            checkedAt: '2026-12-07T08:00:00Z',
+            state: 'authorized',
+          },
+        }),
+      },
+      polled: [`GET ${VIEW}`],
+    },
+  ]
+  for (const { name, tab, extra, polled, once } of cases)
+    it(`reads nothing, and at once when it shows again: ${name}`, async () => {
+      const { node } = open(
+        'manager',
+        'master',
+        { '/api/v2/nodes': [w1], [VIEW]: workerView(), ...extra },
+        `/test-devices?tab=${tab}`,
+      )
+      const reads = (request: string): number =>
+        node.requests.filter((made) => made === request).length
+      await until(() => polled.every((path) => reads(path) >= 3), 'polling')
+      await hidePage(true)
+      // An answer under way may still land.
+      await idle(50)
+      const before = node.requests.length
+      for (let i = 0; i < 20; i++) await idle(20)
+      assert.deepEqual(node.requests.slice(before), [])
+      // Long waits now: what is read next is read for the return alone.
+      Object.assign(prepTiming, { preparingMs: 60_000, preparedMs: 60_000 })
+      Object.assign(settling, { ms: 60_000, decidedMs: 60_000 })
+      feedTiming.pollMs = 60_000
+      await hidePage(false)
+      const back = node.requests.slice(before)
+      for (const path of once == null ? polled : [...polled, once])
+        assert(back.includes(path), `${path} in ${back.join(', ')}`)
+    })
+
+  it('keeps its events stream, hears no event of it, and reads once when it shows again', async () => {
+    let opened = 0
+    let say: (node: string) => void = () => undefined
+    const { node } = open('manager', 'master', {
+      [`${API}/events`]: () => {
+        opened += 1
+        const body = new ReadableStream<Uint8Array>({
+          start(controller): void {
+            say = (name): void =>
+              controller.enqueue(
+                new TextEncoder().encode(
+                  `event: device.shared\ndata: {"device":"a-1@${name}"}\n\n`,
+                ),
+              )
+          },
+        })
+        return new Response(body, {
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      },
+    })
+    const reads = (): number =>
+      node.requests.filter((made) => made === `GET ${API}/devices`).length
+    await table()
+    await until(() => reads() === 2, 'the read as the stream opens')
+    await idle(50)
+    // One whose read is still to come as the page hides, and one after it.
+    // Each is of a node not listed yet, for which the workers are read at once.
+    feedTiming.settleMs = 100
+    say('new')
+    await idle(20)
+    const before = node.requests.length
+    await hidePage(true)
+    say('other')
+    await idle(200)
+    assert.deepEqual(node.requests.slice(before), [])
+    const was = reads()
+    await hidePage(false)
+    await idle(200)
+    assert.equal(reads(), was + 1)
+    assert.equal(opened, 1)
+    say('other')
+    await until(() => reads() === was + 2, 'a read after an event')
+  })
+
+  it('opened hidden, reads the devices once, and follows them from when it shows', async () => {
+    await hidePage(true)
+    const { node } = open('manager')
+    const reads = (path: string): number =>
+      node.requests.filter((made) => made === `GET ${API}/${path}`).length
+    await table()
+    await idle(200)
+    assert.deepEqual([reads('devices'), reads('events')], [1, 0])
+    await hidePage(false)
+    await until(() => reads('events') === 1, 'the stream')
+    assert(reads('devices') >= 2)
+  })
+
+  it('asks for a lost screen stream again only once the page shows', async () => {
+    const retry = holdTimers(RECONNECT_MS)
+    try {
+      let asked = 0
+      open('developer', 'master', {
+        [`${API}/devices/m-1%40mini/stream?fps=15&audio=false`]: () => {
+          asked += 1
+          return new Response(JSON.stringify({ error: 'away' }), {
+            status: 503,
+          })
+        },
+      })
+      await table()
+      fireEvent.click(await screen.findByRole('button', { name: 'View m-1' }))
+      await until(() => asked === 1, 'the first try')
+      await idle(20)
+      retry.fire()
+      await until(() => asked === 2, 'a retry while it shows')
+      await idle(20)
+      await hidePage(true)
+      retry.fire()
+      await idle(100)
+      assert.equal(asked, 2)
+      await hidePage(false)
+      await until(() => asked === 3, 'a retry as it shows again')
+      // Closed while hidden, it never asks again.
+      await idle(20)
+      await hidePage(true)
+      retry.fire()
+      await idle(20)
+      cleanup()
+      await hidePage(false)
+      await idle(50)
+      assert.equal(asked, 3)
+    } finally {
+      retry.restore()
+    }
+  })
+
+  it('shows a slow node’s answer after the page shows again, each read waiting for the last', async () => {
+    let reads = 0
+    let under = 0
+    let most = 0
+    let state = 'building'
+    open(
+      'manager',
+      'master',
+      {
+        '/api/v2/nodes': [w1],
+        [VIEW]: async (): Promise<Response> => {
+          reads += 1
+          under += 1
+          most = Math.max(most, under)
+          const body = JSON.stringify(
+            workerView({ wda: { state, builds: [] } }),
+          )
+          await new Promise((resolve) => setTimeout(resolve, 120))
+          under -= 1
+          return new Response(body)
+        },
+      },
+      '/test-devices?tab=nodes',
+    )
+    await screen.findByText('WebDriverAgent building')
+    await hidePage(true)
+    await until(() => under === 0, 'the read under way')
+    const before = reads
+    await idle(200)
+    assert.equal(reads, before)
+    most = 0
+    await hidePage(false)
+    await until(() => reads >= before + 2, 'the read after the first')
+    state = 'ready'
+    await until(
+      () => screen.queryByText('WebDriverAgent building') == null,
+      'the next answer',
+    )
+    assert.equal(most, 1)
+  })
+
+  it('does not read a node on return that it was not reading again', async () => {
+    const { node } = open(
+      'manager',
+      'master',
+      { '/api/v2/nodes': [w1], [VIEW]: workerView() },
+      '/test-devices?tab=nodes',
+    )
+    await screen.findByText('WebDriverAgent ready')
+    const reads = (): number =>
+      node.requests.filter((made) => made === `GET ${VIEW}`).length
+    assert.equal(reads(), 1)
+    await hidePage(true)
+    await hidePage(false)
+    await idle(50)
+    assert.equal(reads(), 1)
   })
 })
 

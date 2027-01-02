@@ -12,6 +12,7 @@ import {
   type EngineDevice,
 } from '../../../shared/api/testDevices.js'
 import { useApi } from '../../api/context.js'
+import { pageShown } from '../../hooks/usePolled.js'
 import { Button } from '../../ui/Button.js'
 import { Sheet } from '../../ui/Sheet.js'
 
@@ -345,6 +346,8 @@ export function Viewer({
             return
         }
         await new Promise((resolve) => setTimeout(resolve, RECONNECT_MS))
+        // A lost stream is not asked for again while nobody sees it.
+        await pageShown(stop.signal)
       }
     }
     void run()

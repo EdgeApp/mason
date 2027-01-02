@@ -5,6 +5,7 @@ import { afterEach, describe, it } from 'mocha'
 import type { DeviceCommandRecord } from '../../../shared/api/logs.js'
 import { ShellContext } from '../../layout/ShellContext.js'
 import {
+  hidePage,
   nodeInfo,
   renderApp,
   sessionFor,
@@ -125,6 +126,40 @@ describe('Test commands', () => {
     // Back at the top: reads again.
     scrollTo(0)
     await until(() => read.reads.length > count, 'a refresh at the top')
+  })
+
+  it('reads nothing while the page is hidden, and at once when it shows again', async () => {
+    const read = counting(() => [record(1)])
+    scrollTo(0)
+    const props = { device: 'w1-1@w1' }
+    const { unmount } = mount(
+      <TestCommands {...props} every={60} />,
+      'manager',
+      read.reply,
+    )
+    try {
+      await until(() => read.reads.length >= 3, 'refreshes')
+      await hidePage(true)
+      const before = read.reads.length
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      assert.equal(read.reads.length, before)
+      await hidePage(false)
+      assert(read.reads.length > before)
+      unmount()
+      // Scrolled down it is not read on return either.
+      const down = counting(() => [record(1)])
+      mount(<TestCommands {...props} every={60_000} />, 'manager', down.reply)
+      await screen.findByText('tap1')
+      await hidePage(true)
+      await hidePage(false)
+      assert.equal(down.reads.length, 2)
+      scrollTo(400)
+      await hidePage(true)
+      await hidePage(false)
+      assert.equal(down.reads.length, 2)
+    } finally {
+      await hidePage(false)
+    }
   })
 
   it('M4 keeps older pages while they are shown, and says when a device has none', async () => {

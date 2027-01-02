@@ -43,6 +43,7 @@ import {
 } from '../../../shared/api/testDevices.js'
 import { useApi } from '../../api/context.js'
 import { NARROW, useMedia } from '../../hooks/useMedia.js'
+import { usePageHidden, useShownAgain } from '../../hooks/usePolled.js'
 import { useResource, type Resource } from '../../hooks/useResource.js'
 import { useShell } from '../../layout/ShellContext.js'
 import { Alert } from '../../ui/Alert.js'
@@ -971,6 +972,13 @@ export function DevicesTab(): JSX.Element {
     workers.reload()
   }
   useDeviceFeed(refresh, onEvent)
+  // Nothing is read while the page is hidden. When it shows again it reads what
+  // the events of that time would have: the workers too.
+  const hidden = usePageHidden()
+  useShownAgain(hidden, () => {
+    refresh()
+    workers.reload()
+  })
   const pollMs = prepPollMs(list)
   const reloadDevices = devices.reload
   // Armed once the last read has landed: a listing that waits for a hub that
@@ -980,7 +988,7 @@ export function DevicesTab(): JSX.Element {
   // are.
   const [polls, setPolls] = useState(0)
   useEffect(() => {
-    if (pollMs == null) return
+    if (pollMs == null || hidden) return
     const timer = setTimeout(
       () => {
         reloadDevices()
@@ -989,7 +997,7 @@ export function DevicesTab(): JSX.Element {
       devices.loading ? settling.stalledMs : pollMs,
     )
     return (): void => clearTimeout(timer)
-  }, [pollMs, devices.loading, polls, reloadDevices])
+  }, [pollMs, hidden, devices.loading, polls, reloadDevices])
   const [leasing, setLeasing] = useState<EngineDevice | undefined>()
   const [ending, setEnding] = useState<Row | undefined>()
   const [viewing, setViewing] = useState<Row | undefined>()

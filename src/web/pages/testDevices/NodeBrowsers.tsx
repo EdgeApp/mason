@@ -29,7 +29,12 @@ import {
 } from '../../../shared/api/testDevices.js'
 import { relativeTime } from '../../../shared/format.js'
 import { useApi } from '../../api/context.js'
-import { lastingFailure, pollDelay } from '../../hooks/usePolled.js'
+import {
+  lastingFailure,
+  pollDelay,
+  usePageHidden,
+  useShownAgain,
+} from '../../hooks/usePolled.js'
 import { useResource, type Resource } from '../../hooks/useResource.js'
 import { Button } from '../../ui/Button.js'
 import { Chip } from '../../ui/Chip.js'
@@ -151,7 +156,9 @@ export const browsersPollDelay = (failures: number): number =>
  * away is not polled (its check cannot end until it is back). A read that
  * failed with a 4xx stops the polling (the block shows the error and its
  * Retry); one that failed otherwise (the master restarting, a network
- * blip) backs off, doubling up to 30 s, until a read lands again.
+ * blip) backs off, doubling up to 30 s, until a read lands again. Nothing is
+ * read again while the page is hidden; what is polled is read at once when the
+ * page shows.
  */
 export function useBrowsersView(
   fingerprint: string,
@@ -168,12 +175,16 @@ export function useBrowsersView(
     if (loading) return
     setFailures((n) => (error == null ? 0 : n + 1))
   }, [loading, error])
-  const stopped = lastingFailure(error)
+  const polled = busy && !lastingFailure(error)
+  const hidden = usePageHidden()
+  useShownAgain(hidden, () => {
+    if (polled) reload()
+  })
   useEffect(() => {
-    if (!busy || loading || stopped) return undefined
+    if (!polled || loading || hidden) return undefined
     const timer = setTimeout(reload, browsersPollDelay(failures))
     return (): void => clearTimeout(timer)
-  }, [busy, loading, stopped, failures, reload])
+  }, [polled, loading, hidden, failures, reload])
   return read
 }
 

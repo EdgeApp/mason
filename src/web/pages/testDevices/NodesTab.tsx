@@ -24,6 +24,7 @@ import {
   nodeDevicesPath,
   type NodeDevicesView,
 } from '../../../shared/api/testDevices.js'
+import { usePageHidden, useShownAgain } from '../../hooks/usePolled.js'
 import { useResource, type Resource } from '../../hooks/useResource.js'
 import { Card } from '../../ui/Card.js'
 import { EmptyState } from '../../ui/EmptyState.js'
@@ -50,7 +51,9 @@ export const settling = { ms: 2_000, decidedMs: 15_000, stalledMs: 30_000 }
  * one, so a revocation or a later grant shows, and while it is `unknown`
  * because the engine's checks keep failing (`checkError`), which the sheet
  * says. While it is read again, a read that gets no answer, as on a
- * connection gone dead, is started again every `settling.stalledMs`.
+ * connection gone dead, is started again every `settling.stalledMs`. Nothing
+ * is read again while the page is hidden; a view that is read again is read at
+ * once when the page shows.
  */
 export function useNodeView(fingerprint: string): Resource<NodeDevicesView> {
   const read = useResource(nodeDevicesPath(fingerprint), asNodeDevicesView)
@@ -71,16 +74,20 @@ export function useNodeView(fingerprint: string): Resource<NodeDevicesView> {
     capture !== 'unsupported'
   const every = busy ? settling.ms : decided ? settling.decidedMs : undefined
   const { reload, loading, data, error } = read
+  const hidden = usePageHidden()
+  useShownAgain(hidden, () => {
+    if (every != null) reload()
+  })
   // The next read starts once the last has landed, since a reload ends the
   // one under way: on a link slower than `every` none would ever land. One
   // that hangs is replaced, again and again (`loading` stays true). An
   // answer that lands before its loading state is drawn is a new `data` or
   // `error`, which arms the next too.
   useEffect(() => {
-    if (every == null) return undefined
+    if (every == null || hidden) return undefined
     const timer = setInterval(reload, loading ? settling.stalledMs : every)
     return (): void => clearInterval(timer)
-  }, [every, loading, data, error, reload])
+  }, [every, hidden, loading, data, error, reload])
   return read
 }
 
