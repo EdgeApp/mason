@@ -324,11 +324,17 @@ func (s *Server) isMock(id string) bool {
 // phone is prepared again when it comes back, and a USB iPhone failing on
 // its destination may be re-enumerated (considerRecovery).
 func (p *preparer) observe(devs []daemon.DeviceInfo, complete bool) {
+	p.observeFrom(time.Now(), devs, complete)
+}
+
+// observeFrom is observe for a listing that began at began, on the real clock.
+func (p *preparer) observeFrom(began time.Time, devs []daemon.DeviceInfo, complete bool) {
 	if complete {
 		// A phone under a restart is there, as it was: its absence ends
-		// nothing.
-		p.s.noteRestartFacts(p.s.withAway(devs, false), true)
-		devs = p.s.withAway(devs, true)
+		// nothing. Nor does its absence from a listing that began during
+		// one that has ended since.
+		p.s.noteRestartFacts(p.s.withAway(began, devs, false), true)
+		devs = p.s.withAway(began, devs, true)
 	} else {
 		p.s.noteRestartFacts(devs, false)
 	}
@@ -871,7 +877,8 @@ func (p *preparer) takeHoldLocked(rec *prepState) {
 // runs then), then tries a failed iPhone again and reads each idle phone
 // that is due.
 func (p *preparer) tick() {
-	p.observe(p.s.Registry().List(""), true)
+	began := time.Now()
+	p.observeFrom(began, p.s.Registry().List(""), true)
 	started := p.maybeReset()
 	// A reset this tick started may have ended by now: the phones are its to
 	// prepare all the same.

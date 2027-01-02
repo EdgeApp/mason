@@ -257,8 +257,8 @@ func New(cfg Config, deps Deps) *Server {
 	s.inventory = newInventory(s.registry.Live, cfg.InventoryFresh, cfg.InventoryWait)
 	s.registry.SetOnChange(s.inventory.invalidate)
 	if cfg.Hub != nil {
-		s.inventory.seen = func(platform string, devs []DeviceInfo) {
-			cfg.Hub.Discovered(s.registry.ListDiscovered(platform, devs), platform == "")
+		s.inventory.seen = func(began time.Time, platform string, devs []DeviceInfo) {
+			cfg.Hub.Discovered(began, s.registry.ListDiscovered(platform, devs), platform == "")
 		}
 	}
 	if deps.BootDevice != nil {

@@ -927,6 +927,53 @@ func TestRestart_KeepsEpisodesAndTheReset(t *testing.T) {
 	}
 }
 
+// A listing that began during a restart and lacks its phone does not count
+// against the phone once the restart has ended; one that began later does.
+func TestRestart_ListingFromBeforeItsEnd(t *testing.T) {
+	for name, look := range map[string]func(*restartEnv){
+		"tick":            func(env *restartEnv) { env.s.prep.tick() },
+		"GET /v1/devices": func(env *restartEnv) { _, _ = env.local.Devices(context.Background(), "") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newRestartEnv(t).ready()
+			env.code("PIXEL-1", phonestate.PasscodeNone)
+			away := env.f.pauseAt(10 * time.Second)
+			env.restart("PIXEL-1")
+			away.wait(t)
+			begun, answer, looked := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var first atomic.Bool
+			env.mu.Lock()
+			env.onList = func() {
+				if first.CompareAndSwap(false, true) {
+					env.unlist("PIXEL-1")
+					close(begun)
+					<-answer
+				}
+			}
+			env.mu.Unlock()
+			go func() { defer close(looked); look(env) }()
+			<-begun
+			away.resume()
+			env.ended("PIXEL-1", daemon.RestartOK, allSeen...)
+			record := func() *prepState {
+				env.s.prep.mu.Lock()
+				defer env.s.prep.mu.Unlock()
+				return env.s.prep.recs["PIXEL-1"]
+			}
+			before := record()
+			close(answer)
+			<-looked
+			if before == nil || record() != before {
+				t.Error("a listing from before the restart's end dropped the phone's record")
+			}
+			look(env)
+			if record() != nil {
+				t.Error("a later listing that lacks the phone left its record")
+			}
+		})
+	}
+}
+
 func TestRestart_Failures(t *testing.T) {
 	for name, tc := range map[string]struct {
 		id     string

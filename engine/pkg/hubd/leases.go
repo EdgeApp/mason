@@ -1211,10 +1211,11 @@ func (s *Server) remoteEvent(ev daemon.Event) (daemon.Event, bool) {
 }
 
 // Discovered shows the preparer what a live discovery found: a phone that
-// appeared and, in a complete one, the phones that went.
-func (s *Server) Discovered(devs []daemon.DeviceInfo, complete bool) {
+// appeared and, in a complete one, the phones that went. It began to look at
+// began.
+func (s *Server) Discovered(began time.Time, devs []daemon.DeviceInfo, complete bool) {
 	if s.prep != nil {
-		s.prep.observe(devs, complete)
+		s.prep.observeFrom(began, devs, complete)
 	}
 }
 

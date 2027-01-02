@@ -87,6 +87,14 @@ type restartHold struct {
 type restartHolds struct {
 	mu   sync.Mutex
 	byID map[string]*restartHold
+	// past are the phones' last holds that ended, at most one each.
+	past map[string]pastHold
+}
+
+// pastHold is a hold that ended at at, on the real clock.
+type pastHold struct {
+	*restartHold
+	at time.Time
 }
 
 func (h *restartHolds) of(id string) *restartHold {
@@ -95,17 +103,33 @@ func (h *restartHolds) of(id string) *restartHold {
 	return h.byID[id]
 }
 
-func (h *restartHolds) set(id string, hold *restartHold) {
+func (h *restartHolds) begin(id string, hold *restartHold) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if hold == nil {
-		delete(h.byID, id)
-		return
-	}
 	if h.byID == nil {
-		h.byID = map[string]*restartHold{}
+		h.byID, h.past = map[string]*restartHold{}, map[string]pastHold{}
 	}
 	h.byID[id] = hold
+}
+
+func (h *restartHolds) end(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.past[id] = pastHold{h.byID[id], time.Now()}
+	delete(h.byID, id)
+}
+
+// since are the holds that run, and those that had not ended at began.
+func (h *restartHolds) since(began time.Time) []*restartHold {
+	out := h.all()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, past := range h.past {
+		if h.byID[id] == nil && !began.After(past.at) {
+			out = append(out, past.restartHold)
+		}
+	}
+	return out
 }
 
 // all are the holds that run, by device id.
@@ -162,10 +186,11 @@ func (s *Server) Away(id string) (daemon.DeviceInfo, bool) {
 	return d, true
 }
 
-// withAway is the whole listing devs with every phone under a restart as it
-// was when that began, listed now or not; with ready, as one that is ready.
-func (s *Server) withAway(devs []daemon.DeviceInfo, ready bool) []daemon.DeviceInfo {
-	holds := s.prep.holds.all()
+// withAway is the whole listing devs, which began at began, with every phone
+// under a restart then or now as it was when that restart began, listed or not;
+// with ready, as one that is ready.
+func (s *Server) withAway(began time.Time, devs []daemon.DeviceInfo, ready bool) []daemon.DeviceInfo {
+	holds := s.prep.holds.since(began)
 	if len(holds) == 0 {
 		return devs
 	}
@@ -444,7 +469,7 @@ func (p *preparer) takeRestartLocked(ask restartAsk, allowPasscode bool) (*resta
 	}
 	now := p.now()
 	h := &restartHold{restartAsk: ask, since: now, began: time.Now()}
-	p.holds.set(id, h)
+	p.holds.begin(id, h)
 	// Barred in the same step: no attach lands between the two.
 	h.lift = s.BarAttach(id, h.refusal)
 	if rec != nil && rec.wakeQueued {
@@ -670,7 +695,7 @@ func (p *preparer) endRestart(h *restartHold, end restartEnd) (goesOn bool) {
 		return false
 	}
 	h.ended = true
-	p.holds.set(id, nil)
+	p.holds.end(id)
 	now := p.now()
 	rec := p.recs[id]
 	if rec == nil && end.step != "" && !p.cd.unshared[id] && s.sharedInfo(h.d) {

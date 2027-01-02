@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/netshape"
 )
@@ -46,7 +47,7 @@ func (h *recordingHub) Gate(mode LeaseMode, next http.HandlerFunc) http.HandlerF
 		h.completed++
 	}
 }
-func (h *recordingHub) Discovered([]DeviceInfo, bool) {}
+func (h *recordingHub) Discovered(time.Time, []DeviceInfo, bool) {}
 func (h *recordingHub) Away(id string) (DeviceInfo, bool) {
 	return DeviceInfo{ID: id, State: StateRestarting}, id == "away"
 }
