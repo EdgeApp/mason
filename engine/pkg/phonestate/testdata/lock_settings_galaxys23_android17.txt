@@ -1,0 +1,74 @@
+Current lock settings service state:
+
+User State:
+  User 0
+    LSKF-based SP protector ID: 3333333333333333
+    LSKF last changed: 2026-09-28 01:57:41 (previous protector: 0000000000000000)
+    Backup protector: 0000000000000000 (set : 1969-12-31 16:00:00, expire : 1969-12-31 16:00:00)
+    SI Checker: 0000000000000000 (For 0000000000000000)
+    Secure Mode: 0
+    SID: 0000000000000000
+    Quality: 0
+    CredentialType: NONE
+    IsLockScreenDisabled: false
+    IsUseOneLockSettingEnabled: true
+    Metrics: known
+    failed attempt = 0
+  
+Keys in namespace:
+  synthetic_password_3333333333333333
+  
+Storage:
+  User 0 [/data/system_de/0/spblob]:
+        60 2026-09-28 01:57:40 0000000000000000.e0
+        32 2026-09-28 01:57:40 0000000000000000.p1
+       186 2026-09-28 01:57:41 3333333333333333.spblob
+         5 2026-09-28 01:57:41 3333333333333333.weaver
+  Backup [/data/sec_backup_de/0/spblob]:
+       186 2026-09-28 01:57:41 3333333333333333.spblob
+         5 2026-09-28 01:57:41 3333333333333333.weaver
+  
+StrongAuth:
+  PrimaryAuthFlags state:
+    userId=0, primaryAuthFlags=0
+    
+  NonStrongBiometricAllowed state:
+    
+  strong auth timeout state:
+    
+  
+RebootEscrow:
+  mRebootEscrowWanted=false
+  mRebootEscrowReady=false
+  mRebootEscrowListener=com.android.server.recoverysystem.RecoverySystemService@abcdef0
+  mLoadEscrowDataErrorCode=0
+  mPendingRebootEscrowKey is not set
+  RebootEscrowProvider type is null
+  Event log:
+    
+  
+SoftwareRateLimiter:
+  Enforcing: false
+  userId=0, protectorId=3333333333333333
+    numFailures=0
+    numDuplicateWrongGuesses=0
+    statsCredentialType=0
+    timeSinceBootOfLastFailure=PT0S
+    lockoutEndTime=PT0S
+    numSavedWrongGuesses=0
+  
+PasswordHandleCount: 0
+ThirdPartyAppsStarted: true
+LSSLog:
+
+----------------- Start Summary state -----------------
+----------------- End Summary state -----------------
+
+----------------- Start Enroll state -----------------
+2026-09-28 08:57:36.817 Start Logging
+2026-09-28 08:57:37.056 !@ Maybe upgrade OS Version! Write Lskf policy 1
+2026-09-28 08:57:38.153 SecurityLog ver updated! empty -> EXAMPLE
+2026-09-28 08:57:38.158 User 0 list updated!
+  User 0 [Not found]
+
+2026-09-28 08:57:40.876 Enroll [User 0 NONE][initializeSP]

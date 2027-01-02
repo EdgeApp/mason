@@ -1,0 +1,43 @@
+Current lock settings service state:
+
+User State:
+  User 0
+    LSKF-based SP protector ID: 1111111111111111
+    LSKF last changed: 2025-07-09 10:00:00 (previous protector: 2222222222222222)
+    SID: 0000000000000000
+    Quality: 0
+    CredentialType: NONE
+    IsLockScreenDisabled: true
+    IsUseOneLockSettingEnabled: false
+    Metrics: known
+  
+Keys in namespace:
+  synthetic_password_1111111111111111
+  
+Storage:
+  User 0 [/data/system_de/0/spblob]:
+       186 2025-07-09 10:00:00 1111111111111111.spblob
+         5 2025-07-09 10:00:00 1111111111111111.weaver
+  
+StrongAuth:
+  PrimaryAuthFlags state:
+    userId=0, primaryAuthFlags=0
+    
+  NonStrongBiometricAllowed state:
+    
+  
+RebootEscrow:
+  mRebootEscrowWanted=false
+  mRebootEscrowReady=false
+  mRebootEscrowListener=com.android.server.recoverysystem.RecoverySystemService@abcdef0
+  mLoadEscrowDataErrorCode=0
+  mPendingRebootEscrowKey is not set
+  RebootEscrowProvider type is null
+  Event log:
+    
+  
+SoftwareRateLimiter:
+  Enforcing: true
+  
+PasswordHandleCount: 0
+ThirdPartyAppsStarted: true
