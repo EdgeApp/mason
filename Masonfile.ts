@@ -448,6 +448,8 @@ export function setup(m: Setup): void {
     'checks',
     {
       triggers: [{ push: true }, { request: true }],
+      // Each stage's result shows on the commit in GitHub.
+      commitStatus: true,
       failFast: false,
       // Waiting for a machine or the Mac lock counts here; each stage has its
       // own limit from its start.
