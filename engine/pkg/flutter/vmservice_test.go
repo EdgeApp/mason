@@ -16,6 +16,7 @@ type mockVMServiceHandler struct {
 	isolateID      string
 	semanticsData  string
 	widgetTreeData string
+	beforeTree     func() // runs before a semantics tree is answered
 }
 
 func (h *mockVMServiceHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -55,6 +56,9 @@ func (h *mockVMServiceHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				},
 			}
 		case "ext.flutter.debugDumpSemanticsTreeInTraversalOrder":
+			if h.beforeTree != nil {
+				h.beforeTree()
+			}
 			result = map[string]interface{}{
 				"data": h.semanticsData,
 			}
@@ -105,7 +109,7 @@ func TestConnect(t *testing.T) {
 	wsURL, cleanup := startMockVMService(t, "SemanticsNode#0\n")
 	defer cleanup()
 
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -117,7 +121,7 @@ func TestConnect(t *testing.T) {
 }
 
 func TestConnect_InvalidURL(t *testing.T) {
-	_, err := Connect("ws://127.0.0.1:1/invalid/ws")
+	_, err := Connect(context.Background(), "ws://127.0.0.1:1/invalid/ws")
 	if err == nil {
 		t.Error("expected error for invalid URL")
 	}
@@ -132,13 +136,13 @@ func TestGetSemanticsTree(t *testing.T) {
 	wsURL, cleanup := startMockVMService(t, expectedDump)
 	defer cleanup()
 
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	defer client.Close()
 
-	dump, err := client.GetSemanticsTree()
+	dump, err := client.GetSemanticsTree(context.Background())
 	if err != nil {
 		t.Fatalf("GetSemanticsTree: %v", err)
 	}
@@ -154,13 +158,13 @@ func TestGetWidgetTree(t *testing.T) {
 	wsURL, cleanup := startMockVMServiceFull(t, "SemanticsNode#0\n", expectedDump)
 	defer cleanup()
 
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	defer client.Close()
 
-	dump, err := client.GetWidgetTree()
+	dump, err := client.GetWidgetTree(context.Background())
 	if err != nil {
 		t.Fatalf("GetWidgetTree: %v", err)
 	}
@@ -218,7 +222,7 @@ func TestConnectNoFlutterIsolate(t *testing.T) {
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-	_, err := Connect(wsURL)
+	_, err := Connect(context.Background(), wsURL)
 	if err == nil {
 		t.Error("expected error when no Flutter isolate found")
 	}
@@ -267,13 +271,10 @@ func TestCallRPCError(t *testing.T) {
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
-	c := &VMServiceClient{
-		conn:   conn,
-		ctx:    ctx,
-		cancel: cancel,
-	}
+	c := newClient(conn)
+	defer c.Close()
 
-	_, err = c.call("someMethod", nil)
+	_, err = c.call(ctx, "someMethod", nil)
 	if err == nil {
 		t.Fatal("expected error from RPC")
 	}
