@@ -3930,13 +3930,15 @@ list and its key's creator's current role must all allow:
 
 | Request                                                                                                                                           | Needs                                       |
 | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `GET` or `HEAD` of `devices`, `devices/<id>`, `devices/<id>/info`, `leases`, `leases/<id>`, `events`, `status` and `hub`                          | `testDevices.read`                          |
+| `GET` or `HEAD` of `devices`, `devices/<id>`, `devices/<id>/info`, `devices/<id>/restart`, `leases`, `leases/<id>`, `events`, `status` and `hub`                          | `testDevices.read`                          |
 | `DELETE leases/<id>`: release a lease or cancel a reservation                                                                                     | `testDevices.lease` or `testDevices.manage` |
+| `POST devices/<id>/restart`: [restart a phone](#restarting-a-phone), leased by the caller or by nobody                                            | `testDevices.lease` or `testDevices.manage` |
+| `POST devices/<id>/prepare`: prepare a phone again                                                                                                | `testDevices.manage`                        |
 | Anything else: lease, reserve and renew, attach, run flows and one-shot commands, install apps, take screenshots, stream, stop or delete a device | `testDevices.lease`                         |
 
 A refusal is 403 `This needs the testDevices.<x> permission`, or `This
 key's permission list does not include testDevices.<x>` for a key whose
-list lacks it (for `DELETE leases/<id>`, `<x>` is `lease`). By default a
+list lacks it (for `DELETE leases/<id>` and a restart, `<x>` is `lease`). By default a
 `tester` lists, a `developer` leases and drives devices, a `manager` also
 ends other people's leases, and an `admin` also runs shell steps. A key's
 project and branch scopes do not restrict test devices.
@@ -4912,10 +4914,16 @@ Each shared device has its engine's local id (a serial, a UDID, an AVD, or
 `mac` for the node's own screen), and optionally a `name` (1–64
 characters; without one the device keeps the name its engine found), a
 `description` (up to 500 characters), `capabilities` (a JSON object up to
-16 KB), traffic `shaping` (`{ "conditioner": <id> }`, below) and a
+16 KB), traffic `shaping` (`{ "conditioner": <id> }`, below), a
 `leaseMaxSeconds` (60 up to the cluster's maximum; a value above it that
 the device already holds, seeded or set before the maximum was lowered, is
-kept, and the push caps it). `mac` takes only a name and a description.
+kept, and the push caps it) and `autoRestart`. `mac` takes only a name and a
+description.
+
+`autoRestart: false` keeps Mason from ever restarting the phone by itself;
+a person still [may](#restarting-a-phone). It is on when left out, and the
+configuration shows and carries it only while it is off. A node of an earlier
+Mason ignores it.
 
 `capabilities` here is what was configured. In the device listing and in
 lease answers, the node also adds the features a physical device has by its
@@ -5334,6 +5342,64 @@ restart keeps the address its phone was prepared with (the engine keeps
 each phone's last read in `prepared.json`), so shaping goes on working in
 it. An iPhone that had failed is `failed` again after the restart, until an
 attach or a preparation of it works.
+
+### Restarting a phone
+
+`POST /api/v2/test-devices/devices/<id>/restart` restarts a physical iPhone,
+iPad or Android phone
+([rest.md](../engine/docs/daemon/rest.md#post-v1devicesidrestart) has every
+refusal). It is for the holder of the phone's lease, who sends it in
+`X-Maestro-Lease` and keeps it, or, while no lease holds the phone, for a
+caller with `testDevices.manage`. Somebody else's lease is refused 409
+`DEVICE_IN_USE`, for a manager too. A phone that has or may have a passcode
+(`passcode` `set` or `unknown` in the listing) is refused unless the body is
+`{"allowPasscode": true}`: after the restart somebody must enter it on the
+phone.
+
+It answers as the restart begins. The phone is then listed with `state`
+`restarting`, `ready` `false` and `prep` `preparing`, step `restart`, also
+while nothing sees it, and its leases and commands are refused 409
+`DEVICE_IN_USE`, `heldBy` `restart`. `GET` of the same path says how far the
+restart is, or how the last one ended. The listing carries the last one as
+`prep.recovery.restart`, and as `prep.needsHand` what only a person at the
+phone can do now:
+
+```ts
+import type { EngineDevice } from "@mason/api";
+
+export const locked: EngineDevice = {
+  id: "<serial>@bench",
+  platform: "android",
+  kind: "device",
+  name: "Pixel 8",
+  available: false,
+  passcode: "set",
+  prep: {
+    state: "failed",
+    step: "unlock",
+    reason: "waits for its first unlock",
+    needsHand: {
+      reason: "passcode",
+      message: "enter the passcode on the phone",
+      since: "2026-12-06T10:01:30Z",
+    },
+    recovery: {
+      restart: {
+        count: 0,
+        lastAt: "2026-12-06T10:00:00Z",
+        by: "person",
+        outcome: "unsure",
+        seen: ["sent", "left", "returned"],
+      },
+    },
+  },
+};
+```
+
+`outcome` is `ok`, `failed` or `unsure`, and is absent while the restart runs;
+`by` is `person` or `mason`; `count` counts only the restarts Mason made by
+itself. A phone that is listed and cannot be used carries `fault`:
+`untrusted`, `unreachable` or `other`.
 
 ### Browsers
 

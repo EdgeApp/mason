@@ -14,14 +14,16 @@ import {
 import path from 'node:path'
 import { mock } from 'node:test'
 import { afterEach, beforeEach, describe, it } from 'mocha'
-import type {
-  BrowserProbe,
-  CapturePermissionView,
-  DiscoveredDevice,
-  TestDevicesConfig,
-  TestDevicesSeed,
-  WdaBuildRequest,
-  WdaBuilt,
+import {
+  asDeviceRestartAnswer,
+  asEngineDevice,
+  type BrowserProbe,
+  type CapturePermissionView,
+  type DiscoveredDevice,
+  type TestDevicesConfig,
+  type TestDevicesSeed,
+  type WdaBuildRequest,
+  type WdaBuilt,
 } from '../shared/api/testDevices.js'
 import {
   fakeAdminRequests,
@@ -635,6 +637,123 @@ describe("A node's device configuration", function () {
         },
         { id: 'U3', prep: { state: 'ready' } },
       ],
+    )
+  })
+
+  it('passes a phone’s restart and need of a hand on without their empty fields, and drops a malformed one alone', () => {
+    const restart = {
+      count: 0,
+      lastAt: '2030-01-01T00:00:00Z',
+      by: 'person',
+      outcome: 'unsure',
+      seen: ['sent', 'left', 'returned'],
+    }
+    const needsHand = {
+      reason: 'passcode',
+      message: 'enter the passcode on the phone',
+      since: '2030-01-01T00:02:00Z',
+    }
+    const prep = { state: 'failed', step: 'unlock', reason: 'x' }
+    const listed = (over: object): unknown =>
+      ownDevices([{ id: 'U1@w', prep: { ...prep, ...over } }], 'w')[0]!.prep
+    assert.deepEqual(listed({ needsHand, recovery: { restart } }), {
+      ...prep,
+      needsHand,
+      recovery: { restart },
+    })
+    // One that runs has no outcome, and one of Mason's the next it may make.
+    const running = {
+      count: 2,
+      lastAt: '2030-01-01T00:00:00Z',
+      nextAt: '2030-01-02T00:00:00Z',
+      by: 'mason',
+      why: 'it did not answer',
+    }
+    assert.deepEqual(
+      listed({ recovery: { usbAttempts: 3, restart: running } }),
+      { ...prep, recovery: { usbAttempts: 3, restart: running } },
+    )
+    for (const over of [
+      { count: '2' },
+      { lastAt: undefined },
+      { by: 'somebody' },
+      { outcome: 'maybe' },
+      { seen: 'sent' },
+    ])
+      assert.deepEqual(
+        listed({
+          needsHand,
+          recovery: { usbAttempts: 3, restart: { ...restart, ...over } },
+        }),
+        { ...prep, needsHand, recovery: { usbAttempts: 3 } },
+        JSON.stringify(over),
+      )
+    for (const over of [{ reason: 1 }, { message: undefined }, { since: 5 }])
+      assert.deepEqual(
+        listed({
+          needsHand: { ...needsHand, ...over },
+          recovery: { restart },
+        }),
+        { ...prep, recovery: { restart } },
+        JSON.stringify(over),
+      )
+    // An engine from before them.
+    assert.deepEqual(listed({}), prep)
+  })
+
+  it('the page’s device keeps its passcode and fault, and drops one it does not know', () => {
+    const device = { id: 'px@w', platform: 'android' }
+    const read = (over: object): unknown =>
+      JSON.parse(JSON.stringify(asEngineDevice({ ...device, ...over })))
+    for (const over of [
+      {},
+      { passcode: 'set' },
+      { passcode: 'none' },
+      { passcode: 'unknown', fault: 'untrusted' },
+      { fault: 'unreachable' },
+      { fault: 'other' },
+    ])
+      assert.deepEqual(read(over), { ...device, ...over })
+    assert.deepEqual(read({ passcode: true, fault: 'later' }), device)
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          asDeviceRestartAnswer({
+            ok: true,
+            device: { ...device, state: 'restarting' },
+            restart: { reattach: true },
+          }),
+        ),
+      ),
+      { device: { ...device, state: 'restarting' } },
+    )
+  })
+
+  it('writes autoRestart into config.json only when it is off, and drops a field it does not know', async () => {
+    const h = await harness('auto-restart')
+    const hubDevices = (): unknown =>
+      json(path.join(h.home, 'config.json')).hubDevices
+    const push = async (revision: number, over: object): Promise<void> => {
+      await h.node.apply(
+        config(revision, {
+          devices: [{ id: 'w-1', offered: true, ...over }],
+        }),
+      )
+    }
+    await push(1, { autoRestart: false })
+    assert.deepEqual(hubDevices(), [{ id: 'w-1', autoRestart: false }])
+    await push(2, { autoRestart: true })
+    assert.deepEqual(hubDevices(), [{ id: 'w-1' }])
+    await push(3, {})
+    assert.deepEqual(hubDevices(), [{ id: 'w-1' }])
+    // As a node from before autoRestart takes the push that has it.
+    await push(4, { later: false })
+    assert.deepEqual(hubDevices(), [{ id: 'w-1' }])
+    assert(
+      !readFileSync(
+        path.join(testDevicesDir(h.dir), 'state.json'),
+        'utf8',
+      ).includes('later'),
     )
   })
 
