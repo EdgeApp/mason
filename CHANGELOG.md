@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- added: On Test devices a phone's row has **Restart**, for the holder of its lease and, while nobody holds it, for a manager. It asks first, and says when somebody will have to enter a passcode on the phone. The row shows the restart as it runs and, while the phone is not ready, how the last one ended. A node's editor has **Mason may restart this phone** for each shared phone (EdgeApp/mason#186).
 - added: A phone can be restarted through the master and the nodes: `POST /api/v2/test-devices/devices/<id>/restart` for the holder of its lease, who keeps it, or with `testDevices.manage` while nobody holds it; `GET` of the same path follows it, with `testDevices.read`. The listing says whether a phone has a `passcode`, how its last restart ended and what needs a person's hand. See `docs/api.md` (Restarting a phone) (EdgeApp/mason#186).
 - added: A shared phone's `autoRestart` in its node's device configuration: `false` keeps Mason from restarting it by itself. It is on for every phone shared before (EdgeApp/mason#186).
 - fixed: An iPhone no longer fails on another iPhone's error. All iPhones of one Apple team and iOS version wrote one WebDriverAgent start log, so a working phone could read a broken one's `Timed out waiting for all destinations` and be taken out of the pool. Each phone now has its own, `logs/runner-<udid>.log` (EdgeApp/mason#67).

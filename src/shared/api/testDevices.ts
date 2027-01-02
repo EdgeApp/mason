@@ -902,6 +902,8 @@ export interface EngineDevice {
   localId?: string
   platform: string
   kind?: string
+  /** The cloud provider that holds it; absent for a device of a node. */
+  provider?: string
   name?: string
   model?: string
   osVersion?: string
@@ -953,6 +955,7 @@ export const asEngineDevice = asObject<EngineDevice>({
   localId: asOptional(asString),
   platform: asOptional(asString, ''),
   kind: asOptional(asString),
+  provider: asOptional(asString),
   name: asOptional(asString),
   model: asOptional(asString),
   osVersion: asOptional(asString),

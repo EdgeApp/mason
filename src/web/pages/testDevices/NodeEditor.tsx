@@ -7,8 +7,8 @@
 // ↑/↓ and Enter); the right column then shows only that device: its name,
 // model and OS version, and id, then its fields (a name, a description, its
 // capabilities as JSON, its traffic shaping — none or a paired UDM
-// conditioner — and a lease maximum) with Unshare, or for an unshared device
-// a sentence and Share.
+// conditioner —, a lease maximum and, for a phone, whether Mason may restart
+// it by itself) with Unshare, or for an unshared device a sentence and Share.
 // "Unshare and end lease" ends the lease first. Save sends the whole device
 // configuration when it changed and the browser counts when they changed,
 // and is greyed out while nothing differs from what was read; a device whose
@@ -66,6 +66,7 @@ import {
   NodeBrowsers,
   useBrowsersView,
 } from './NodeBrowsers.js'
+import { isPhone } from './device.js'
 import {
   appliedState,
   captureState,
@@ -89,6 +90,8 @@ export interface DraftDevice {
   leaseMaxMinutes: string
   /** The seconds the row holds, sent back while the minutes shown for them are unchanged. */
   leaseMaxSeconds?: number
+  /** Whether Mason may restart the phone by itself. */
+  autoRestart: boolean
 }
 
 /** The form's devices from a node's view: not one unshared and waiting for its lease. */
@@ -110,6 +113,7 @@ export function draftOf(view: NodeDevicesView): DraftDevice[] {
       ...(device.leaseMaxSeconds == null
         ? {}
         : { leaseMaxSeconds: device.leaseMaxSeconds }),
+      autoRestart: device.autoRestart !== false,
     }))
 }
 
@@ -146,6 +150,7 @@ export const blankDevice = (id: string, name = ''): DraftDevice => ({
   shapingKind: 'none',
   conditioner: '',
   leaseMaxMinutes: '',
+  autoRestart: true,
 })
 
 /** What a conditioner choice says for an id no paired conditioner has. */
@@ -198,6 +203,7 @@ export function inputOf(
           entry.leaseMaxSeconds = device.leaseMaxSeconds
         else entry.leaseMaxSeconds = Number(minutes) * 60
       }
+      if (!device.autoRestart) entry.autoRestart = false
     }
     out.push(entry)
   }
@@ -403,6 +409,8 @@ function SharedFields({
     (value: string): void =>
       onChange({ ...device, [field]: value })
   const label = device.name || found?.name || device.id
+  // One that is not found now may be a phone.
+  const restarts = found == null || isPhone(found)
   const leased = found?.lease != null || (found?.reservations?.length ?? 0) > 0
   return (
     <fieldset className="m-fieldset m-stack" aria-label={label}>
@@ -468,6 +476,16 @@ function SharedFields({
             mono
             autoComplete="off"
           />
+          <Reveal open={restarts} reach>
+            {restarts && (
+              <CheckboxInput
+                label="Mason may restart this phone"
+                checked={device.autoRestart}
+                onChange={(autoRestart) => onChange({ ...device, autoRestart })}
+                help="Only when it has failed, nobody uses it and it has no passcode. Off: only a person restarts it."
+              />
+            )}
+          </Reveal>
         </>
       )}
       <div className="m-row">
