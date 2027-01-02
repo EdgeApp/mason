@@ -1378,7 +1378,8 @@ starts ends with that flow. One runs per device; a second start is `USAGE`.
 - `stopMemorySampler` answers the summary: `readings`, `failed`, `dropped`,
   `longestGapMs` (between two good readings), and for each label `count`
   (readings that measured all its processes), `partial` (those that left some
-  out, as `more` says), `absent` (not running), and of the readings in
+  out, as `more` says, which is every reading of a target with more than 32
+  processes), `absent` (not running), and of the readings in
   `count` alone `restarts`, `min`, `max`, `mean`, `first` and `last`.
   Stopping again answers the same. The readings stay until the next start or the
   lease's end; another lease never sees them.
