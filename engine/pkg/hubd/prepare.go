@@ -1044,6 +1044,9 @@ func (p *preparer) takeHoldLocked(rec *prepState) {
 	rec.held = make(chan struct{})
 }
 
+// loopTick is probeTick, but in the tests, which tick by hand.
+var loopTick = probeTick
+
 // tick runs on probeTick: it finds the phones that appeared or went,
 // starts a wanted CoreDevice reset when the machine is idle (nothing else
 // runs then), then tries a failed iPhone again and reads each idle phone
@@ -1156,7 +1159,7 @@ func (p *preparer) tickOne(id string, now time.Time, share *wakeShare) {
 // loop ticks until ctx ends: at once (the phones present at hub start),
 // then every probeTick.
 func (p *preparer) loop(ctx context.Context) {
-	t := time.NewTicker(probeTick)
+	t := time.NewTicker(loopTick)
 	defer t.Stop()
 	for {
 		p.tick()
