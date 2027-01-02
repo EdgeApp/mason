@@ -1,54 +1,51 @@
 package flutter
 
 import (
+	"context"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
 // DeviceExecutor abstracts device operations needed for Flutter VM Service discovery.
-// device.AndroidDevice satisfies this interface.
+// device.AndroidDevice satisfies this interface. Each call ends with its context.
 type DeviceExecutor interface {
-	Shell(cmd string) (string, error)
-	ForwardSocket(socketPath string, remotePort int) error
+	ShellContext(ctx context.Context, cmd string) (string, error)
+	// OpenPortForward forwards a Unix socket to a port of the device; remove
+	// ends the forward and removes the socket's file.
+	OpenPortForward(ctx context.Context, socketPath string, remotePort int) (remove func() error, err error)
 }
 
 var reVMService = regexp.MustCompile(`The Dart VM service is listening on http://127\.0\.0\.1:(\d+)/([^\s/]+)/`)
 
-// DiscoverVMService finds the Flutter VM Service from device logcat.
-// Sets up a Unix socket forward via socketPath and returns the VM service token.
-// Returns ("", nil) if no Flutter VM Service is found (not a Flutter app).
-func DiscoverVMService(dev DeviceExecutor, appID, socketPath string) (token string, err error) {
-	// Read Flutter logcat entries
-	out, err := dev.Shell("logcat -d -s flutter")
-	if err != nil {
-		return "", fmt.Errorf("read logcat: %w", err)
-	}
+// maestro-d: vmServiceLogCommand prints the announcements of the VM service in the log.
+// Flutter writes them to the main buffer with the tag flutter. The whole
+// buffer through grep takes a third of the time of logcat's own filter on a
+// phone with a large log.
+const vmServiceLogCommand = `logcat -b main -d | grep -E 'flutter *: The Dart VM service is listening on ' || true`
 
-	// Find the most recent VM service URL (app may have restarted)
-	var lastPort, lastToken string
-	for _, line := range strings.Split(out, "\n") {
-		m := reVMService.FindStringSubmatch(line)
-		if m != nil {
-			lastPort = m[1]
-			lastToken = m[2]
+// DiscoverVMService finds the Flutter VM Service in the device's log and
+// returns its port on the device and its token.
+// Returns (0, "", nil) if no Flutter VM Service is found (not a Flutter app).
+func DiscoverVMService(ctx context.Context, dev DeviceExecutor) (port int, token string, err error) {
+	out, err := dev.ShellContext(ctx, vmServiceLogCommand)
+	if err != nil {
+		return 0, "", fmt.Errorf("read logcat: %w", err)
+	}
+	port, token = lastVMService(out)
+	return port, token, nil
+}
+
+// lastVMService returns the port and token of the last announcement in a log:
+// the app may have restarted. (0, "") without one.
+func lastVMService(log string) (port int, token string) {
+	for _, line := range strings.Split(log, "\n") {
+		if m := reVMService.FindStringSubmatch(line); m != nil {
+			if p, err := strconv.Atoi(m[1]); err == nil {
+				port, token = p, m[2]
+			}
 		}
 	}
-
-	if lastPort == "" {
-		return "", nil // Not a Flutter app
-	}
-
-	// Parse port
-	port := 0
-	for _, ch := range lastPort {
-		port = port*10 + int(ch-'0')
-	}
-
-	// Set up Unix socket forward — no port collision across devices
-	if err := dev.ForwardSocket(socketPath, port); err != nil {
-		return "", fmt.Errorf("socket forward port %d: %w", port, err)
-	}
-
-	return lastToken, nil
+	return port, token
 }

@@ -26,13 +26,13 @@ func (m *mockDriver) Execute(step flow.Step) *core.CommandResult {
 	return core.SuccessResult("ok", nil)
 }
 
-func (m *mockDriver) Screenshot() ([]byte, error)           { return nil, nil }
-func (m *mockDriver) Hierarchy() ([]byte, error)             { return nil, nil }
-func (m *mockDriver) GetState() *core.StateSnapshot          { return &core.StateSnapshot{} }
-func (m *mockDriver) GetPlatformInfo() *core.PlatformInfo    { return &core.PlatformInfo{} }
-func (m *mockDriver) SetFindTimeout(ms int)                  {}
-func (m *mockDriver) SetWaitForIdleTimeout(ms int) error     { return nil }
-func (m *mockDriver) SetContext(context.Context)              {}
+func (m *mockDriver) Screenshot() ([]byte, error)         { return nil, nil }
+func (m *mockDriver) Hierarchy() ([]byte, error)          { return nil, nil }
+func (m *mockDriver) GetState() *core.StateSnapshot       { return &core.StateSnapshot{} }
+func (m *mockDriver) GetPlatformInfo() *core.PlatformInfo { return &core.PlatformInfo{} }
+func (m *mockDriver) SetFindTimeout(ms int)               {}
+func (m *mockDriver) SetWaitForIdleTimeout(ms int) error  { return nil }
+func (m *mockDriver) SetContext(context.Context)          {}
 
 func TestFlutterDriver_PassThrough_Success(t *testing.T) {
 	inner := &mockDriver{
@@ -173,7 +173,7 @@ func TestFlutterDriver_PartlyTypedInLastAttempt_NotTypedAgain(t *testing.T) {
    identifier: "username"
 `)
 	defer cleanup()
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestFlutterDriver_TapOnFallback(t *testing.T) {
 	wsURL, cleanup := startMockVMService(t, semanticsDump)
 	defer cleanup()
 
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -283,7 +283,7 @@ func TestFlutterDriver_AssertVisibleFallback(t *testing.T) {
 	wsURL, cleanup := startMockVMService(t, semanticsDump)
 	defer cleanup()
 
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -331,7 +331,7 @@ func TestFlutterDriver_DoubleTapFallback(t *testing.T) {
 	wsURL, cleanup := startMockVMService(t, semanticsDump)
 	defer cleanup()
 
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -381,7 +381,7 @@ func TestFlutterDriver_LongPressFallback(t *testing.T) {
 	wsURL, cleanup := startMockVMService(t, semanticsDump)
 	defer cleanup()
 
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -431,7 +431,7 @@ func TestFlutterDriver_FindByID(t *testing.T) {
 	wsURL, cleanup := startMockVMService(t, semanticsDump)
 	defer cleanup()
 
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -505,7 +505,7 @@ func TestFlutterDriver_WidgetTreeFallback_HintText(t *testing.T) {
 	wsURL, cleanup := startMockVMServiceFull(t, semanticsDump, widgetTreeDump)
 	defer cleanup()
 
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -558,7 +558,7 @@ func TestFlutterDriver_WidgetTreeFallback_Identifier(t *testing.T) {
 	wsURL, cleanup := startMockVMServiceFull(t, semanticsDump, widgetTreeDump)
 	defer cleanup()
 
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -597,7 +597,7 @@ func TestFlutterDriver_WidgetTreeFallback_NoMatch(t *testing.T) {
 	wsURL, cleanup := startMockVMServiceFull(t, semanticsDump, widgetTreeDump)
 	defer cleanup()
 
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -729,7 +729,7 @@ func TestShouldRejectAsOffscreen(t *testing.T) {
 		want   bool
 	}{
 		{"center of screen", info, 540, 1170, false},
-		{"top of usable area", info, 540, 80, false},     // just past 3% top inset (70)
+		{"top of usable area", info, 540, 80, false},      // just past 3% top inset (70)
 		{"bottom of usable area", info, 540, 2200, false}, // before 5% bottom inset (2223)
 		{"in status bar zone", info, 540, 50, true},
 		{"in nav bar zone (bug repro)", info, 540, 2271, true},
@@ -786,7 +786,7 @@ func TestFlutterDriver_OffscreenRejection(t *testing.T) {
 	wsURL, cleanup := startMockVMService(t, semanticsDump)
 	defer cleanup()
 
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -954,7 +954,7 @@ func TestFlutterDriver_LocateElementFallsBackToFlutter(t *testing.T) {
 `
 	wsURL, cleanup := startMockVMService(t, semanticsDump)
 	defer cleanup()
-	client, err := Connect(wsURL)
+	client, err := Connect(context.Background(), wsURL)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}

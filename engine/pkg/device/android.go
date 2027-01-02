@@ -462,38 +462,53 @@ var forwardRemoveLimit = time.Second
 // that forward without making the file again. The adb commands end with ctx,
 // and the one that removes the forward within forwardRemoveLimit.
 func (d *AndroidDevice) OpenSocketForward(ctx context.Context, socket string, tcp bool) (*SocketForward, error) {
-	open := func(local string) error {
-		_, err := d.adbContext(ctx, "forward", local, "localabstract:"+socket)
-		return err
-	}
-	remove := func(ctx context.Context, local string) error {
-		ctx, cancel := context.WithTimeout(ctx, forwardRemoveLimit)
-		defer cancel()
-		_, err := d.adbContext(ctx, "forward", "--remove", local)
-		if ctx.Err() != nil {
-			return fmt.Errorf("%w: %w", errForwardKept, err)
-		}
-		return err
-	}
+	remote := "localabstract:" + socket
 	if tcp {
 		port, err := findFreePort(portRangeStart, portRangeEnd)
 		if err != nil {
 			return nil, err
 		}
 		local := fmt.Sprintf("tcp:%d", port)
-		if err := open(local); err != nil {
+		if _, err := d.adbContext(ctx, "forward", local, remote); err != nil {
 			return nil, err
 		}
 		return NewSocketForward("tcp", fmt.Sprintf("127.0.0.1:%d", port), func() error {
-			return remove(context.Background(), local)
+			return d.removeForward(context.Background(), local)
 		}), nil
 	}
-	path := d.CDPSocketPath()
+	return d.openUnixForward(ctx, d.CDPSocketPath(), remote)
+}
+
+// maestro-d: OpenPortForward forwards the Unix socket at path to a TCP port of the
+// device, as OpenSocketForward does to a socket, and returns what removes the
+// forward and the socket's file.
+func (d *AndroidDevice) OpenPortForward(ctx context.Context, path string, port int) (remove func() error, err error) {
+	f, err := d.openUnixForward(ctx, path, fmt.Sprintf("tcp:%d", port))
+	if err != nil {
+		return nil, err
+	}
+	return f.Close, nil
+}
+
+// removeForward has adb remove the forward of local within forwardRemoveLimit.
+func (d *AndroidDevice) removeForward(ctx context.Context, local string) error {
+	ctx, cancel := context.WithTimeout(ctx, forwardRemoveLimit)
+	defer cancel()
+	_, err := d.adbContext(ctx, "forward", "--remove", local)
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w: %w", errForwardKept, err)
+	}
+	return err
+}
+
+// openUnixForward forwards the Unix socket at path to remote, after removing
+// what a killed process left there.
+func (d *AndroidDevice) openUnixForward(ctx context.Context, path, remote string) (*SocketForward, error) {
 	local := "localfilesystem:" + path
 	// The file of a forward adb may still have stays, so that the next open
 	// removes both.
 	removeBoth := func(ctx context.Context) (adbErr, fileErr error) {
-		if adbErr = remove(ctx, local); errors.Is(adbErr, errForwardKept) {
+		if adbErr = d.removeForward(ctx, local); errors.Is(adbErr, errForwardKept) {
 			return nil, adbErr
 		}
 		return adbErr, removeSocketFile(path)
@@ -507,7 +522,13 @@ func (d *AndroidDevice) OpenSocketForward(ctx context.Context, socket string, tc
 			logger.Debug("no forward to remove for the stale socket %s: %v", path, adbErr)
 		}
 	}
-	if err := open(local); err != nil {
+	if _, err := d.adbContext(ctx, "forward", local, remote); err != nil {
+		if ctx.Err() != nil {
+			// The killed adb may have made it.
+			if _, err := removeBoth(context.Background()); err != nil {
+				logger.Debug("a forward cut off at %s may be left: %v", path, err)
+			}
+		}
 		return nil, err
 	}
 	return NewSocketForward("unix", path, func() error {

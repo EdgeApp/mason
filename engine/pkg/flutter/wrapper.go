@@ -41,6 +41,7 @@ type FlutterDriver struct {
 	udid          string          // iOS simulator UDID (empty for Android)
 	isIOS         bool            // true = iOS reconnection path
 	attempted     bool            // true after first discovery attempt (avoids retrying every step)
+	lookup        *vmLookup       // the look-up for the VM service in progress, or ended and not yet taken over
 	findTimeoutMs int             // current find timeout set by executor (0 = driver default)
 	ctx           context.Context // Parent context for element-finding operations (runFlow timeout)
 }
@@ -79,11 +80,11 @@ func (d *FlutterDriver) Execute(step flow.Step) *core.CommandResult {
 	// After launchApp, the app restarts — invalidate connection but only
 	// re-discover if the previous attempt succeeded (was actually Flutter).
 	// If the app was already determined to be non-Flutter, don't retry.
+	// maestro-d: a look-up in progress reads the log of before the launch: it ends here,
+	// and the next step starts another.
 	if _, ok := step.(*flow.LaunchAppStep); ok {
-		if d.client != nil {
-			d.client.Close()
-			d.client = nil
-			d.attempted = false // Was Flutter before — re-discover after restart
+		if d.endConnection() {
+			d.attempted = false
 		}
 		return d.inner.Execute(step)
 	}
@@ -106,6 +107,7 @@ func (d *FlutterDriver) Execute(step flow.Step) *core.CommandResult {
 	}
 
 	// No Flutter available → inner only
+	d.takeFinishedLookup()
 	if d.client == nil && d.attempted {
 		return d.inner.Execute(step)
 	}
@@ -121,22 +123,33 @@ func (d *FlutterDriver) Execute(step flow.Step) *core.CommandResult {
 		effectiveTimeout = defaultFindTimeout
 	}
 
+	// maestro-d: only the step that began the look-up repeats it, for an app that starts
+	// late. One that joins another step's takes its answer: otherwise each
+	// step of an app without Flutter could start one more log read.
+	joining := d.lookup != nil
+
 	// --- Parallel search: inner driver (1s polls) + Flutter (continuous goroutine) ---
 
-	// Start Flutter polling in background goroutine
-	searchCtx, searchCancel := context.WithTimeout(d.parentContext(), time.Duration(effectiveTimeout)*time.Millisecond)
+	// Start Flutter polling in background goroutine. maestro-d: searchCtx ends the polling
+	// with the step's time; the round in progress then still answers. roundCtx
+	// ends that round too, for a step that needs no answer.
+	roundCtx, abort := context.WithCancel(d.parentContext())
+	defer abort()
+	searchCtx, searchCancel := context.WithTimeout(roundCtx, time.Duration(effectiveTimeout)*time.Millisecond)
+	defer searchCancel()
 	flutterCh := make(chan *flutterSearchResult, 1)
-	go d.flutterPollLoop(searchCtx, sel, flutterCh)
+	go d.flutterPollLoop(searchCtx, roundCtx, sel, joining, flutterCh)
 
 	// Inner driver polls in 1s increments, checking Flutter between each
 	logger.Debug("Flutter: parallel search (text=%q, id=%q)", sel.Text, sel.ID)
-	deadline := time.Now().Add(time.Duration(effectiveTimeout) * time.Millisecond)
+	started := time.Now()
+	deadline := started.Add(time.Duration(effectiveTimeout) * time.Millisecond)
 	var result *core.CommandResult
 
 	for time.Now().Before(deadline) {
 		// Check if parent context (e.g. runFlow timeout) was cancelled
 		if err := d.parentContext().Err(); err != nil {
-			searchCancel()
+			abort()
 			<-flutterCh
 			d.inner.SetFindTimeout(d.findTimeoutMs)
 			return core.ErrorResult(fmt.Errorf("element %q not found: %w", sel.Describe(), err), "")
@@ -146,7 +159,7 @@ func (d *FlutterDriver) Execute(step flow.Step) *core.CommandResult {
 		result = d.inner.Execute(step)
 
 		if result.Success {
-			searchCancel()
+			abort()
 			<-flutterCh // drain — ensure goroutine exits before next Execute
 			d.inner.SetFindTimeout(d.findTimeoutMs)
 			return result
@@ -154,7 +167,7 @@ func (d *FlutterDriver) Execute(step flow.Step) *core.CommandResult {
 
 		// Non-element-not-found error (network, crash) → stop immediately
 		if !isElementNotFoundError(result) {
-			searchCancel()
+			abort()
 			<-flutterCh
 			d.inner.SetFindTimeout(d.findTimeoutMs)
 			return result
@@ -167,9 +180,14 @@ func (d *FlutterDriver) Execute(step flow.Step) *core.CommandResult {
 			if fr == nil {
 				// Flutter gave up (connection error, etc.) — continue inner-only
 				searchCancel()
+				// maestro-d: a step's own timeout replaces the 1s polls, so the inner
+				// driver has searched for all of it.
+				if own := ownTimeout(step); own > 0 && time.Since(started) >= own {
+					return result
+				}
 				// Run inner driver with remaining time
 				remaining := int(time.Until(deadline).Milliseconds())
-				if remaining > innerPollTimeout {
+				if remaining > 0 {
 					d.inner.SetFindTimeout(remaining)
 					result = d.inner.Execute(step)
 					d.inner.SetFindTimeout(d.findTimeoutMs)
@@ -206,15 +224,36 @@ func (d *FlutterDriver) Execute(step flow.Step) *core.CommandResult {
 	return result
 }
 
+// ownTimeout is the timeout that the step itself names, or 0.
+func ownTimeout(step flow.Step) time.Duration {
+	ms := 0
+	switch s := step.(type) {
+	case *flow.TapOnStep:
+		ms = s.TimeoutMs
+	case *flow.DoubleTapOnStep:
+		ms = s.TimeoutMs
+	case *flow.LongPressOnStep:
+		ms = s.TimeoutMs
+	case *flow.AssertVisibleStep:
+		ms = s.TimeoutMs
+	case *flow.InputTextStep:
+		ms = s.TimeoutMs
+	case *flow.CopyTextFromStep:
+		ms = s.TimeoutMs
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
 // flutterPollInterval paces the Flutter search loop. Chosen to sit under the
 // inner driver's 1s poll so Flutter still answers first when it can, while
 // leaving the VM Service idle in between.
 const flutterPollInterval = 300 * time.Millisecond
 
 // flutterPollLoop continuously searches the Flutter VM Service trees until the
-// element is found, the context is cancelled, or the timeout expires.
+// element is found or ctx ends. A search in progress goes on until round ends.
+// With once it gives up when the look-up finds no VM service.
 // Runs in a goroutine — always writes exactly one result to ch before returning.
-func (d *FlutterDriver) flutterPollLoop(ctx context.Context, sel *flow.Selector, ch chan<- *flutterSearchResult) {
+func (d *FlutterDriver) flutterPollLoop(ctx, round context.Context, sel *flow.Selector, once bool, ch chan<- *flutterSearchResult) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -223,8 +262,12 @@ func (d *FlutterDriver) flutterPollLoop(ctx context.Context, sel *flow.Selector,
 		default:
 		}
 
-		if fr := d.searchFlutterOnce(sel); fr != nil {
+		if fr := d.searchFlutterOnce(round, sel); fr != nil {
 			ch <- fr
+			return
+		}
+		if once && d.client == nil {
+			ch <- nil
 			return
 		}
 
@@ -253,12 +296,12 @@ type flutterSearchResult struct {
 }
 
 // searchFlutterOnce does a single search attempt across semantics and widget trees.
-func (d *FlutterDriver) searchFlutterOnce(sel *flow.Selector) *flutterSearchResult {
+func (d *FlutterDriver) searchFlutterOnce(ctx context.Context, sel *flow.Selector) *flutterSearchResult {
 	// Semantics only to begin with. The widget dump is megabytes on a real app
 	// — 2.9MB was reported — and it is consulted solely when the semantics
 	// search finds nothing, so fetching it up front paid that cost on every
 	// poll of every step, including the ones that matched immediately (#152).
-	semanticsDump, _, err := d.getFlutterTrees(false)
+	semanticsDump, _, err := d.getFlutterTrees(ctx, false)
 	if err != nil {
 		logger.Debug("Flutter fallback: failed to get trees: %v", err)
 		return nil
@@ -283,7 +326,7 @@ func (d *FlutterDriver) searchFlutterOnce(sel *flow.Selector) *flutterSearchResu
 	// Step 2: If not found, try widget tree cross-reference. Fetched here, not
 	// above, so a search the semantics tree can answer never pays for it.
 	if len(nodes) == 0 {
-		_, widgetDump, werr := d.getFlutterTrees(true)
+		_, widgetDump, werr := d.getFlutterTrees(ctx, true)
 		if werr != nil || widgetDump == "" {
 			return nil
 		}
@@ -323,99 +366,35 @@ func (d *FlutterDriver) searchFlutterOnce(sel *flow.Selector) *flutterSearchResu
 }
 
 // getFlutterTrees fetches the semantics tree (and optionally widget tree).
-// If the client is broken, attempts reconnection once.
-func (d *FlutterDriver) getFlutterTrees(needWidgetTree bool) (semanticsDump, widgetDump string, err error) {
-	if d.client == nil {
-		if err := d.tryReconnect(); err != nil {
-			return "", "", err
-		}
-		if d.client == nil {
-			return "", "", fmt.Errorf("no flutter client")
-		}
+// If the client is broken, attempts reconnection once. ctx ends the wait for
+// the look-up or an answer; both the look-up and the connection stay.
+func (d *FlutterDriver) getFlutterTrees(ctx context.Context, needWidgetTree bool) (semanticsDump, widgetDump string, err error) {
+	if err := d.connect(ctx); err != nil {
+		return "", "", err
 	}
 
-	semanticsDump, err = d.client.GetSemanticsTree()
+	semanticsDump, err = d.client.GetSemanticsTree(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", "", err
+		}
 		// Connection might be broken — try reconnecting once
 		logger.Debug("Flutter fallback: semantics tree error, reconnecting: %v", err)
-		if reconnErr := d.tryReconnect(); reconnErr != nil {
-			return "", "", fmt.Errorf("connection lost: %w", err)
+		d.closeClient()
+		if reconnErr := d.connect(ctx); reconnErr != nil {
+			return "", "", fmt.Errorf("connection lost: %w (reconnecting: %w)", err, reconnErr)
 		}
-		if d.client == nil {
-			return "", "", fmt.Errorf("reconnection produced nil client")
-		}
-		semanticsDump, err = d.client.GetSemanticsTree()
+		semanticsDump, err = d.client.GetSemanticsTree(ctx)
 		if err != nil {
 			return "", "", err
 		}
 	}
 
 	if needWidgetTree {
-		widgetDump, _ = d.client.GetWidgetTree() // best-effort
+		widgetDump, _ = d.client.GetWidgetTree(ctx) // best-effort
 	}
 
 	return semanticsDump, widgetDump, nil
-}
-
-// tryReconnect attempts to re-establish the VM Service connection.
-func (d *FlutterDriver) tryReconnect() error {
-	if d.client != nil {
-		d.client.Close()
-		d.client = nil
-	}
-
-	if d.isIOS {
-		return d.tryReconnectIOS()
-	}
-	return d.tryReconnectAndroid()
-}
-
-// tryReconnectAndroid discovers and connects via Unix socket (adb forward).
-func (d *FlutterDriver) tryReconnectAndroid() error {
-	d.attempted = true // Mark as attempted even on failure to avoid retrying every step
-
-	if d.dev == nil {
-		return fmt.Errorf("no device executor")
-	}
-
-	token, err := DiscoverVMService(d.dev, d.appID, d.socketPath)
-	if err != nil {
-		return fmt.Errorf("discovery failed: %w", err)
-	}
-	if token == "" {
-		return fmt.Errorf("no Flutter VM service found")
-	}
-
-	client, err := ConnectUnix(d.socketPath, token)
-	if err != nil {
-		return fmt.Errorf("connect failed: %w", err)
-	}
-
-	d.client = client
-	logger.Info("Flutter VM service reconnected (Android)")
-	return nil
-}
-
-// tryReconnectIOS discovers and connects via direct TCP (simulator localhost).
-func (d *FlutterDriver) tryReconnectIOS() error {
-	d.attempted = true // Mark as attempted even on failure to avoid retrying every step
-
-	wsURL, err := DiscoverVMServiceIOS(d.udid)
-	if err != nil {
-		return fmt.Errorf("iOS discovery failed: %w", err)
-	}
-	if wsURL == "" {
-		return fmt.Errorf("no Flutter VM service found")
-	}
-
-	client, err := Connect(wsURL)
-	if err != nil {
-		return fmt.Errorf("connect failed: %w", err)
-	}
-
-	d.client = client
-	logger.Info("Flutter VM service reconnected (iOS)")
-	return nil
 }
 
 // executeFlutterResult takes a Flutter search result and executes the action.
@@ -566,10 +545,10 @@ func (d *FlutterDriver) executeWithCoordinates(step flow.Step, node *SemanticsNo
 	return core.ErrorResult(fmt.Errorf("unsupported step type for Flutter fallback: %T", step), "")
 }
 
-// Close closes the VM Service client if connected.
+// Close ends the look-up in progress and the VM Service connection, and
+// returns when nothing of them is left.
 func (d *FlutterDriver) Close() {
-	d.client.Close()
-	d.client = nil
+	d.endConnection()
 }
 
 // isElementFindingStep returns true for step types that involve finding an element.
