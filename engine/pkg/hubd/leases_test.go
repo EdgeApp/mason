@@ -1298,16 +1298,28 @@ func TestLeases_SweeperEndsLeasesBesideASlowTeardown(t *testing.T) {
 }
 
 // An expired lease a selector meets before the sweeper is ended in the
-// background, and the selector takes another device.
+// background, and the selector takes another device. That end is held until the
+// selector has answered: once it is over, mock-1 is free to take.
 func TestLeases_SelectorSkipsAnUnsweptExpiredLease(t *testing.T) {
 	env := newHubEnv(t, daemon.Config{})
 	ctx := context.Background()
+	unblock := make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	defer release()
+	env.s.stop = func(daemon.DeviceInfo) error {
+		<-unblock
+		return nil
+	}
 	old := env.lease(env.remote, daemon.LeaseRequest{Device: "mock-1", TTLSec: 5})
+	if !env.s.leases.markBooted("mock-1") {
+		t.Fatal("no live lease on mock-1")
+	}
 	env.clock.advance(6 * time.Second)
 	res, err := env.remote.AcquireLease(ctx, daemon.LeaseRequest{Select: &daemon.LeaseSelector{Platform: "mock"}})
 	if err != nil || res.Lease.Device != "mock-2" {
 		t.Fatalf("selector: %+v %v", res, err)
 	}
+	release()
 	deadline := time.Now().Add(5 * time.Second)
 	ending := func() bool {
 		env.s.leases.mu.Lock()
