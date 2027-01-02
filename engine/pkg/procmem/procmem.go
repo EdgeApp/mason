@@ -52,7 +52,8 @@ type Usage struct {
 	Bytes     int64     `json:"bytes"`
 	Processes []Process `json:"processes"`
 	// More counts the processes found and not measured: those beyond
-	// MaxProcesses, or beyond the time one reading takes on Android.
+	// MaxProcesses, and on Android those beyond the time one reading takes
+	// or without a total in their report.
 	More int `json:"more,omitempty"`
 	// SharedUID says that other packages share the app's Android uid, so
 	// only processes named after the package are counted.

@@ -1325,7 +1325,8 @@ restarts and stops nothing:
   largest. A target that is not running is no error: `running` is false and
   `bytes` 0. One reading measures at most 32 processes, on Android
   for at most 20 s, and counts the rest in `more`.
-- Android (`pss`) reads `dumpsys meminfo` of each process, about 0.6 s each.
+- Android (`pss`) reads `dumpsys meminfo` of each process, native ones
+  included, and counts one that gives no total in `more`.
   An app's processes are those under its uid, whatever `android:process`
   names them, and its isolated ones. When packages share a uid
   (`sharedUid: true`), only those named after the package count.
@@ -1374,12 +1375,14 @@ with the flow. One runs per device; a second start is `USAGE`.
   lease's end; another lease never sees them.
 - It keeps the newest 20000 readings (5.5 hours at one a second) and 16 MB,
   and stops after 12 hours (`endedBy: "limit"`).
-- Its cost: Android runs `ps` and then `dumpsys meminfo`, about 0.6 s a
-  process, and the device is left alone for as long as a reading took. iOS
-  and tvOS send their process table once a second whatever the interval, 1
-  to 25 KB, over one connection that stays open; `devicectl` holds the
-  tunnel meanwhile. After a loss it connects again after 1 s, doubling to
-  30 s. A simulator takes one `launchctl list` and one `ps` a reading.
+- Its cost: Android runs `ps`, about 0.3 s, and then `dumpsys meminfo`,
+  0.1 to 0.3 s for an app's process and 0.02 s for a small native one: on a
+  Pixel 6 Pro 0.7 s a reading for one app and the system UI, and 0.7 s for
+  16 native processes. The device is then left alone for as long as the
+  reading took. iOS and tvOS send their whole process table once a second,
+  1 to 25 KB, whatever the targets and the interval, over one connection
+  that stays open; `devicectl` holds the tunnel meanwhile. After a loss it
+  connects again after 1 s, doubling to 30 s. A simulator takes one `launchctl list` and one `ps` a reading.
 
 **Samplers.** `startSampler` (`{"kind": "cpu"|"memory"|"frames", "appId",
 "intervalMs"}`) answers `{kind, appId, intervalMs}` and samples in the

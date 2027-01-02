@@ -67,8 +67,15 @@ func (a *android) Read(ctx context.Context, targets []Target) (Reading, error) {
 		if err != nil {
 			return Reading{}, fmt.Errorf("dumpsys meminfo: %w", err)
 		}
-		measured = parseMeminfo(out)
-		picked.skip(out)
+		var unmeasured []int
+		measured, unmeasured = parseMeminfo(out)
+		picked.skip(unmeasured)
+		for _, p := range procs {
+			if m, ok := measured[p.pid]; ok {
+				m.Name = p.name
+				measured[p.pid] = m
+			}
+		}
 	}
 	r.Usages = picked.usages(measured)
 	for i, t := range targets {
@@ -125,12 +132,10 @@ func (a *android) readPackages(ctx context.Context, targets []Target) error {
 }
 
 var (
-	packageRow    = regexp.MustCompile(`(?m)^package:(\S+)\s+uid:(\d+)`)
-	meminfoHeader = regexp.MustCompile(`(?m)^\*\* MEMINFO in pid (\d+) \[(.*?)\]`)
-	summaryRow    = regexp.MustCompile(`(?m)^\s*(Java Heap|Native Heap|Code|Stack|Graphics|Private Other|System):\s+(\d+)`)
-	endedProcess  = regexp.MustCompile(`(?m)^(No process found for|NOT MEASURED):.*$`)
-	notMeasured   = regexp.MustCompile(`(?m)^NOT MEASURED: (\d+)`)
-	swapPSS       = regexp.MustCompile(`TOTAL SWAP PSS:\s+(\d+)`)
+	packageRow  = regexp.MustCompile(`(?m)^package:(\S+)\s+uid:(\d+)`)
+	reportStart = regexp.MustCompile(`(?m)^PROCESS (\d+)\r?$`)
+	summaryRow  = regexp.MustCompile(`(?m)^\s*(Java Heap|Native Heap|Code|Stack|Graphics|Private Other|System):\s+(\d+)`)
+	swapPSS     = regexp.MustCompile(`TOTAL SWAP PSS:\s+(\d+)`)
 )
 
 // summaryNames names meminfo's App Summary rows in Process.Breakdown.
@@ -140,26 +145,26 @@ var summaryNames = map[string]string{
 }
 
 // meminfoSeconds is how long one reading goes on measuring: dumpsys takes
-// about 0.6 s a process, and a reading that ran into ReadTimeout would
+// up to 0.6 s a process, and a reading that ran into ReadTimeout would
 // lose what it had.
 const meminfoSeconds = 20
 
 // meminfoCommand measures pids in one shell, as dumpsys meminfo takes one,
-// and names those it has no time left for.
+// each after its pid, since the report of a native process does not name
+// it. A pid it has no time left for gets no report.
 func meminfoCommand(pids []int) string {
 	var b strings.Builder
 	b.WriteString("for p in")
 	for _, p := range pids {
 		b.WriteString(" " + strconv.Itoa(p))
 	}
-	fmt.Fprintf(&b, "; do if [ $SECONDS -ge %d ]; then echo \"NOT MEASURED: $p\"; else dumpsys meminfo $p; fi; done", meminfoSeconds)
+	fmt.Fprintf(&b, "; do echo \"PROCESS $p\"; if [ $SECONDS -lt %d ]; then dumpsys meminfo $p; fi; done", meminfoSeconds)
 	return b.String()
 }
 
-// skip counts the pids the shell had no time left for in their targets' More.
-func (r picks) skip(out string) {
-	for _, m := range notMeasured.FindAllStringSubmatch(out, -1) {
-		pid, _ := strconv.Atoi(m[1]) // digits only, so it parses
+// skip counts the unmeasured pids in their targets' More.
+func (r picks) skip(unmeasured []int) {
+	for _, pid := range unmeasured {
 		for i, ids := range r.targets {
 			if slices.Contains(ids, pid) {
 				r.more[i]++
@@ -184,25 +189,29 @@ func parseAndroidPS(out string) []androidProc {
 	return ps
 }
 
-// parseMeminfo reads one or more dumpsys meminfo reports, by pid. A pid
-// that had ended has no report.
-func parseMeminfo(out string) map[int]Process {
-	// An ended pid's line must not count as part of the report before it.
-	out = endedProcess.ReplaceAllString(out, "")
+// parseMeminfo reads what meminfoCommand printed: the processes measured,
+// by pid, and the pids that were not, since no time was left or the report
+// has no total. A pid that had ended is in neither.
+func parseMeminfo(out string) (map[int]Process, []int) {
 	ps := map[int]Process{}
-	heads := meminfoHeader.FindAllStringSubmatchIndex(out, -1)
+	var unmeasured []int
+	heads := reportStart.FindAllStringSubmatchIndex(out, -1)
 	for i, h := range heads {
 		end := len(out)
 		if i+1 < len(heads) {
 			end = heads[i+1][0]
 		}
 		body := out[h[1]:end]
-		pid, err := strconv.Atoi(out[h[2]:h[3]])
-		kb, ok := core.ParseMeminfoPSS(body)
-		if err != nil || !ok {
+		pid, _ := strconv.Atoi(out[h[2]:h[3]]) // digits only, so it parses
+		if strings.Contains(body, "No process found for:") {
 			continue
 		}
-		p := Process{PID: pid, Name: out[h[4]:h[5]], Bytes: kb * 1024, Breakdown: map[string]int64{}}
+		kb, ok := core.ParseMeminfoPSS(body)
+		if !ok {
+			unmeasured = append(unmeasured, pid)
+			continue
+		}
+		p := Process{PID: pid, Bytes: kb * 1024, Breakdown: map[string]int64{}}
 		if _, summary, ok := strings.Cut(body, "App Summary"); ok {
 			for _, m := range summaryRow.FindAllStringSubmatch(summary, -1) {
 				p.Breakdown[summaryNames[m[1]]] = kilobytes(m[2])
@@ -213,7 +222,7 @@ func parseMeminfo(out string) map[int]Process {
 		}
 		ps[pid] = p
 	}
-	return ps
+	return ps, unmeasured
 }
 
 // kilobytes is digits kB in bytes.

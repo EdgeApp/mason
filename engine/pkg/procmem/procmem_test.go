@@ -37,13 +37,13 @@ const (
 )
 
 func report(pid, name, pss string) string {
-	return "Applications Memory Usage (in Kilobytes):\n\n** MEMINFO in pid " + pid + " [" + name + "] **\n App Summary\n   TOTAL PSS:   " + pss + "   TOTAL RSS: 9\n"
+	return "PROCESS " + pid + "\nApplications Memory Usage (in Kilobytes):\n\n** MEMINFO in pid " + pid + " [" + name + "] **\n App Summary\n   TOTAL PSS:   " + pss + "   TOTAL RSS: 9\n"
 }
 
 func newFakeShell() *fakeShell {
 	return &fakeShell{errs: map[string]error{}, answers: map[string]string{"ps": androidPS, "pm": androidPackages,
 		"for": report("3210", "com.example.app", "100") + report("3211", "com.example.app:push", "300") +
-			"No process found for: 3212\n" + report("3213", "com.example.app:sandboxed_process0:x:0", "200") + report("3300", "com.shared.one", "50")}}
+			"PROCESS 3212\nNo process found for: 3212\n" + report("3213", "com.example.app:sandboxed_process0:x:0", "200") + report("3300", "com.shared.one", "50")}}
 }
 
 func read(t *testing.T, s Source, targets ...Target) []Usage {
@@ -81,7 +81,7 @@ func TestAndroid_TargetsAndProcesses(t *testing.T) {
 		t.Errorf("absent: %+v", u[4])
 	}
 	// Every pid once, in one shell, with the globally named one among them.
-	if want := "for p in 3210 3211 3212 3213 3300; do if [ $SECONDS -ge 20 ]"; len(sh.cmds) != 3 || !strings.HasPrefix(sh.cmds[2], want) {
+	if want := "for p in 3210 3211 3212 3213 3300; do echo \"PROCESS $p\"; if [ $SECONDS -lt 20 ]"; len(sh.cmds) != 3 || !strings.HasPrefix(sh.cmds[2], want) {
 		t.Errorf("commands %q", sh.cmds)
 	}
 	if s.Measure() != MeasurePSS || s.Close() != nil {
@@ -123,7 +123,7 @@ func TestAndroid_CommandsPerReading(t *testing.T) {
 
 func TestAndroid_OutOfTime(t *testing.T) {
 	sh := newFakeShell()
-	sh.answers["for"] = report("3210", "com.example.app", "100") + "NOT MEASURED: 3211\nNOT MEASURED: 3212\nNOT MEASURED: 3213\n"
+	sh.answers["for"] = report("3210", "com.example.app", "100") + "PROCESS 3211\nPROCESS 3212\nPROCESS 3213\n"
 	u := read(t, NewAndroid(sh), Target{AppID: "com.example.app"}, Target{Process: "com.example.app:push"})
 	if u[0].Bytes != 100*1024 || u[0].More != 3 || u[1].More != 1 || !u[1].Running() {
 		t.Errorf("%+v", u)
@@ -159,9 +159,10 @@ func TestParseMeminfo_Recorded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := parseMeminfo(string(out))[3210]
+	ps, _ := parseMeminfo("PROCESS 3210\n" + string(out))
+	p := ps[3210]
 	want := map[string]int64{"javaHeap": 36216, "nativeHeap": 54832, "code": 51492, "stack": 2400, "graphics": 21008, "privateOther": 12912, "system": 33224, "swapPss": 4715}
-	if p.Name != "com.example.app" || p.Bytes != 212084*1024 || len(p.Breakdown) != len(want) {
+	if p.Bytes != 212084*1024 || len(p.Breakdown) != len(want) {
 		t.Fatalf("%+v", p)
 	}
 	for k, kb := range want {
@@ -169,8 +170,24 @@ func TestParseMeminfo_Recorded(t *testing.T) {
 			t.Errorf("%s = %d", k, p.Breakdown[k])
 		}
 	}
-	if got := parseMeminfo("** MEMINFO in pid 5 [x] **\n garbage"); len(got) != 0 {
-		t.Errorf("garbage: %v", got)
+	if got, un := parseMeminfo("PROCESS 5\n garbage"); len(got) != 0 || len(un) != 1 || un[0] != 5 {
+		t.Errorf("garbage: %v %v", got, un)
+	}
+}
+
+// A native process's report has no MEMINFO line that names it, and one
+// that runs but gives no total is not taken for one that ended.
+func TestAndroid_NativeProcesses(t *testing.T) {
+	sh := newFakeShell()
+	sh.answers["ps"] = "  PID   UID NAME\n  683  1000 surfaceflinger\n  700  1000 silent\n"
+	sh.answers["for"] = "PROCESS 683\nApplications Memory Usage (in Kilobytes):\nUptime: 1 Realtime: 1\n App Summary\n  TOTAL PSS:   41292   TOTAL RSS: 9\n" +
+		"PROCESS 700\n*** SERVICE 'meminfo' DUMP TIMEOUT (10000ms) EXPIRED ***\n"
+	u := read(t, NewAndroid(sh), Target{Process: "surfaceflinger"}, Target{Process: "silent"})
+	if p := u[0].Processes; len(p) != 1 || p[0].PID != 683 || p[0].Name != "surfaceflinger" || p[0].Bytes != 41292*1024 {
+		t.Errorf("native: %+v", u[0])
+	}
+	if !u[1].Running() || u[1].More != 1 || len(u[1].Processes) != 0 {
+		t.Errorf("silent: %+v", u[1])
 	}
 }
 
