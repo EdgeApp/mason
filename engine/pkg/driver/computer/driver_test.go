@@ -565,7 +565,7 @@ func TestExecute_Keys(t *testing.T) {
 		t.Errorf("bad combo %q", got)
 	}
 	s.ResetEvents()
-	if got := run(t, d, `inputText: "ab🙂c"`); !strings.Contains(got, "only characters up to U+FFFF") {
+	if got := run(t, d, `inputText: "ab🙂c"`); !strings.Contains(got, "cannot type a character beyond U+FFFF (character 3 of 4); nothing was typed") {
 		t.Errorf("non-BMP text: %q", got)
 	}
 	if got := run(t, d, "pressKey: Meta+🙂"); !strings.Contains(got, "beyond U+FFFF") {

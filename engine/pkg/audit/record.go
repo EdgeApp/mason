@@ -1,6 +1,6 @@
 // Package audit is the engine's record of every device step: the record
-// itself, the redaction of secret-named values, the disk spool masond reads
-// over the admin socket, and the recorder that builds a record from a
+// itself, the redaction of typed text and secret-named values, the disk
+// spool masond reads over the admin socket, and the recorder that builds a record from a
 // request's context and its outcome (Mason's engine). A daemon without an
 // audit sink (maestro-d's own daemon and hub) records nothing.
 package audit

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1423,7 +1424,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		if compoundStep(step) {
 			o = s.beginFlow(w, r)
 		}
-		ctx = s.stepRecorder(ctx, &o, a.id)
+		ctx = s.stepRecorder(ctx, &o, a.id, []flow.Step{step})
 	}
 	start := time.Now()
 	out := a.session.Execute(ctx, step)
@@ -1495,7 +1496,7 @@ func (s *Server) handleSteps(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	// Each executed step is one step record under the request's flow id.
 	rc := s.beginFlow(w, r)
-	ctx = s.stepRecorder(ctx, &rc, a.id)
+	ctx = s.stepRecorder(ctx, &rc, a.id, steps)
 	outs := a.session.ExecuteAll(ctx, steps, req.ContinueOnError)
 	results := make([]StepResult, 0, len(outs))
 	for _, o := range outs {
@@ -1614,7 +1615,11 @@ func (s *Server) handleFlow(w http.ResponseWriter, r *http.Request) {
 	// the request's flow id. The flow record's args are the parsed flow's
 	// (--env merged), never the request's yaml text.
 	o := s.beginFlow(w, r)
-	ctx = s.stepRecorder(ctx, &o, a.id)
+	env := []map[string]string{f.Config.Env}
+	if req.Test != nil {
+		env = append(env, req.Test.Env)
+	}
+	ctx = s.stepRecorder(ctx, &o, a.id, slices.Concat(f.Config.OnFlowStart, f.Steps, f.Config.OnFlowComplete), env...)
 	var flowArgs map[string]any
 	if s.audit.Enabled() {
 		flowArgs = flowRecordArgs(f, req)

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -493,8 +494,8 @@ func (s *Session) runFlowLocked(ctx context.Context, f flow.Flow, opts *TestFlow
 		defer func() {
 			if r := recover(); r != nil {
 				panicked = true
-				logger.Error("session: panic in runFlow %s: %v\n%s", name, r, debug.Stack())
-				result = &core.CommandResult{Success: false, Error: fmt.Errorf("driver panic: %v", r), Message: fmt.Sprintf("driver panic: %v", r)}
+				result = panicResult(r, slices.Concat(f.Config.OnFlowStart, f.Steps, f.Config.OnFlowComplete)...)
+				logger.Error("session: %s in runFlow %s\n%s", result.Message, name, debug.Stack())
 			}
 		}()
 		if opts != nil {
@@ -832,8 +833,8 @@ func (s *Session) executeLocked(ctx context.Context, step flow.Step) *StepOutcom
 		defer func() {
 			if r := recover(); r != nil {
 				panicked = true
-				logger.Error("session: panic in %s: %v\n%s", desc, r, debug.Stack())
-				result = &core.CommandResult{Success: false, Error: fmt.Errorf("driver panic: %v", r), Message: fmt.Sprintf("driver panic: %v", r)}
+				result = panicResult(r, step)
+				logger.Error("session: %s in %s\n%s", result.Message, desc, debug.Stack())
 			}
 		}()
 		// Compound steps and takeScreenshot take the top-level route

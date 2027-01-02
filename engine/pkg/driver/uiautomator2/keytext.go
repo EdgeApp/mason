@@ -3,6 +3,7 @@ package uiautomator2
 import (
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
@@ -94,13 +95,15 @@ func (d *Driver) typeKeys(text string) error {
 }
 
 // pasteRun pastes run into the focused field and lets the paste land, so the
-// next clipboard write cannot be the one the app reads.
+// next clipboard write cannot be the one the app reads. run can be part of a
+// longer text, which a caller that scrubs the whole text from an error would
+// not find, so an error says how many characters run has and quotes none.
 func (d *Driver) pasteRun(run string) error {
 	if err := d.client.SetClipboard(run); err != nil {
-		return fmt.Errorf("put %q on the clipboard to paste it: %w", run, err)
+		return fmt.Errorf("put %d characters on the clipboard to paste them: %w", utf8.RuneCountInString(run), err)
 	}
 	if err := d.client.PressKeyCode(keyCodePaste); err != nil {
-		return fmt.Errorf("paste %q: %w", run, err)
+		return fmt.Errorf("paste %d characters: %w", utf8.RuneCountInString(run), err)
 	}
 	time.Sleep(pasteSettleWait)
 	return nil

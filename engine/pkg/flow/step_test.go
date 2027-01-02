@@ -1,6 +1,9 @@
 package flow
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestBaseStep_Type(t *testing.T) {
 	b := BaseStep{StepType: StepTapOn}
@@ -597,15 +600,44 @@ func TestTypedTexts(t *testing.T) {
 		{&SetClipboardStep{Text: "copied secret"}, []string{"copied secret"}},
 		{&AnswerJavascriptDialogStep{PromptText: "Grace"}, []string{"Grace"}},
 		{&TapOnStep{Selector: Selector{Text: "Sign in"}}, nil},
+		{&PressKeyStep{Key: "Q"}, []string{"Q", "q"}},
+		{&KeyDownStep{Key: "shift+É"}, []string{"shift+É", "É", "shift+é", "é"}},
+		{&KeyUpStep{Key: "Shift"}, nil},
 	}
 	for _, c := range cases {
 		got := TypedTexts(c.step)
-		if len(got) != len(c.want) || (len(got) == 1 && got[0] != c.want[0]) {
+		if strings.Join(got, "|") != strings.Join(c.want, "|") {
 			t.Errorf("TypedTexts(%T) = %q, want %q", c.step, got, c.want)
 		}
 	}
 	if got := RedactText("pässwörd"); got != "<redacted, 8 chars>" {
 		t.Errorf("RedactText counts characters, not bytes: %q", got)
+	}
+}
+
+// A key that types a character is described by its length, the whole value's;
+// a named key and a shortcut by their names.
+func TestKeySteps_Describe(t *testing.T) {
+	for key, want := range map[string]string{
+		"x": "<redacted, 1 chars>", "shift+a": "<redacted, 7 chars>", "shift++": "<redacted, 7 chars>", "Enter": "Enter", "cmd+a": "cmd+a", "${K}": "${K}",
+	} {
+		for name, step := range map[string]Step{"pressKey": &PressKeyStep{Key: key}, "keyDown": &KeyDownStep{Key: key}, "keyUp": &KeyUpStep{Key: key}} {
+			if got := step.Describe(); got != name+": "+want {
+				t.Errorf("%s of %q is described %q", name, key, got)
+			}
+		}
+	}
+}
+
+func TestTypedTextsIn(t *testing.T) {
+	typed := func(s string) []Step { return []Step{&InputTextStep{Text: s}} }
+	steps := []Step{
+		&RunFlowStep{Steps: typed("one"), ElseSteps: typed("two")},
+		&RepeatStep{Steps: []Step{&RetryStep{Steps: typed("three")}}},
+		&BackStep{}, &PressKeyStep{Key: "k"},
+	}
+	if got := strings.Join(TypedTextsIn(steps), " "); got != "one two three k" {
+		t.Errorf("TypedTextsIn = %q", got)
 	}
 }
 

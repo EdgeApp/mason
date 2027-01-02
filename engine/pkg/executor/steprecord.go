@@ -14,8 +14,10 @@ package executor
 // arguments are taken as written, before ExpandStep rewrites it in place,
 // once per step per call. A step that runs after the caller's policy
 // denied the call is recorded refused, with the denial's reason. The
-// recorder's Secrets take in the call's secret-named variables as its
-// steps run, so the records can take their values out of error text.
+// recorder's Secrets take in the call's variables as its steps run, and
+// which of them the steps of a flow file type when the file is parsed
+// (parseSubFlow), so the records hold neither a secret-named value nor a
+// typed one.
 
 import (
 	"context"
@@ -33,7 +35,8 @@ type StepRecord struct {
 	Depth int
 	// Name is the step type (tapOn, inputText, …).
 	Name string
-	// Args are the step's fields as written, redacted (audit.RedactStep).
+	// Args are the step's fields as written, redacted (audit.RedactStep):
+	// the text it types is its length.
 	Args map[string]any
 	// Success and Error are the step's result. Error is the step's own
 	// text; the recorder's Secrets hold the values to take out of it.
@@ -63,8 +66,8 @@ type stepRecorderValue struct {
 
 // WithStepRecorder puts rec on ctx for the call ctx is passed to
 // (ExecuteAll, RunFlow, RunTestFlow, Execute). secrets, when not nil,
-// take in the call's secret-named variables: at the call's start and end
-// and at each step record.
+// take in the call's secret-named and typed variables, at the call's start
+// and end and at each step record, and the steps of each flow file it runs.
 func WithStepRecorder(ctx context.Context, rec StepRecorder, secrets *audit.Secrets) context.Context {
 	return context.WithValue(ctx, stepRecorderKey{}, stepRecorderValue{rec: rec, secrets: secrets})
 }
@@ -87,11 +90,11 @@ type callRecorder struct {
 	// policy is the call's caller policy (nil for a caller without one):
 	// a step that ends after it denied the call is refused.
 	policy *CallerPolicy
-	// secrets take in the call's secret-named variables.
+	// secrets take in the call's secret-named and typed variables.
 	secrets *audit.Secrets
 }
 
-// collect adds se's secret-named variables to the call's secrets.
+// collect adds se's secret-named and typed variables to the call's secrets.
 func (c *callRecorder) collect(se *ScriptEngine) {
 	if c == nil || c.secrets == nil || se == nil {
 		return
@@ -114,7 +117,7 @@ func (c *callRecorder) asWritten(step flow.Step) map[string]any {
 }
 
 // record fires the recorder for one executed step, after taking in the
-// secret-named variables of se, the script engine it ran under.
+// variables of se, the script engine it ran under.
 func (c *callRecorder) record(depth int, se *ScriptEngine, step flow.Step, args map[string]any, result *core.CommandResult, start time.Time) {
 	if c == nil || result == nil {
 		return
@@ -142,7 +145,7 @@ func (c *callRecorder) record(depth int, se *ScriptEngine, step flow.Step, args 
 // call only, beside beginPolicy; the returned func clears it. top marks a
 // step list, whose steps executeLocked records; Execute's one-shot step is
 // its caller's. It runs after beginPolicy, whose policy it keeps for the
-// call's denial. The call's secret-named variables are taken in at its
+// call's denial. The call's variables are taken in at its
 // start and end too: a one-shot fires no step record of its own. Caller
 // holds s.mu.
 func (s *Session) beginRecord(ctx context.Context, top bool) func() {

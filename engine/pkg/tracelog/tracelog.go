@@ -11,9 +11,13 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -83,31 +87,142 @@ func RedactText(s string) string {
 	return fmt.Sprintf("<redacted, %d chars>", len([]rune(s)))
 }
 
+// MinScrubLen is the shortest typed text that is replaced wherever it occurs
+// in a message. Replacing a shorter one everywhere would garble the words it
+// happens to occur in, so that is replaced only where it stands alone
+// (ReplaceAlone).
+const MinScrubLen = 4
+
 // RedactIn replaces every occurrence of each secret in s, raw or as it
-// appears inside a Go-quoted (%q) string, by its RedactText placeholder.
-// Where two secrets start at the same place, the one given first is replaced.
-// Secrets are replaced whatever their length, so callers leave out values
-// shorter than MinScrubLen.
+// appears inside a Go-quoted (%q) string, by its RedactText placeholder, by
+// the rules of Replace. Secrets are replaced whatever their length, so callers
+// leave out values shorter than MinScrubLen.
 func RedactIn(s string, secrets ...string) string {
-	var pairs []string
+	var rs []Replacement
 	for _, sec := range secrets {
-		if sec == "" {
-			continue
-		}
-		ph := RedactText(sec)
-		pairs = append(pairs, sec, ph)
-		if q := strconv.Quote(sec); q[1:len(q)-1] != sec {
-			pairs = append(pairs, q[1:len(q)-1], ph)
+		for _, r := range TypedReplacements(sec) {
+			r.Alone = false
+			rs = append(rs, r)
 		}
 	}
-	// One pass, so no secret is looked for inside another's placeholder.
-	return strings.NewReplacer(pairs...).Replace(s)
+	SortReplacements(rs)
+	return Replace(s, rs)
 }
 
-// MinScrubLen is the shortest typed text worth scrubbing from free text:
-// replacing a one-letter value would garble every message it happens to occur
-// in, and such a value is never a credential. Part of a longer text can be.
-const MinScrubLen = 4
+// ReplaceAlone replaces typed texts in a failed step's message by their
+// RedactText placeholders: one of MinScrubLen or more characters everywhere, a
+// shorter one only where it stands alone, so "Type '12'" and "unknown key: x"
+// lose the text and "id=username" keeps its letters.
+func ReplaceAlone(s string, texts ...string) string {
+	var rs []Replacement
+	for _, text := range texts {
+		rs = append(rs, TypedReplacements(text)...)
+	}
+	SortReplacements(rs)
+	return Replace(s, rs)
+}
+
+// Replacement is one text to take out of a message and what stands for it.
+type Replacement struct {
+	Text string
+	With string
+	// Alone replaces Text only where it stands alone: after the start, white
+	// space, a quote or an opening bracket, and before the end, white space, a
+	// quote, a closing bracket or one of , ; : . A Text that is only white
+	// space is replaced only between quotes.
+	Alone bool
+}
+
+// TypedReplacements are the replacements that take one typed text out of a
+// message, raw and as it appears inside a Go-quoted (%q) string, by
+// ReplaceAlone's rule. It has none for an empty text.
+func TypedReplacements(text string) []Replacement {
+	if text == "" {
+		return nil
+	}
+	with, alone := RedactText(text), utf8.RuneCountInString(text) < MinScrubLen
+	rs := []Replacement{{text, with, alone}}
+	if q := strconv.Quote(text); q[1:len(q)-1] != text {
+		rs = append(rs, Replacement{q[1 : len(q)-1], with, alone})
+	}
+	return rs
+}
+
+// SortReplacements puts rs in the order Replace needs: the longest text
+// first, so a text that contains another is taken out whole.
+func SortReplacements(rs []Replacement) {
+	sort.SliceStable(rs, func(i, j int) bool {
+		if len(rs[i].Text) != len(rs[j].Text) {
+			return len(rs[i].Text) > len(rs[j].Text)
+		}
+		return rs[i].Text < rs[j].Text
+	})
+}
+
+// placeholders finds what RedactText wrote.
+var placeholders = regexp.MustCompile(`<redacted, [0-9]+ chars>`)
+
+// Replace applies rs, ordered by SortReplacements, to s in one pass, so
+// nothing is looked for inside what replaced another text. A placeholder that
+// is already in s is left whole.
+func Replace(s string, rs []Replacement) string {
+	var present []Replacement
+	for _, r := range rs {
+		if r.Text != "" && strings.Contains(s, r.Text) {
+			present = append(present, r)
+		}
+	}
+	if len(present) == 0 {
+		return s
+	}
+	var out strings.Builder
+	at := 0
+	for _, span := range append(placeholders.FindAllStringIndex(s, -1), []int{len(s), len(s)}) {
+		for at < span[0] {
+			n, with := replaceAt(s, at, span[0], present)
+			if n == 0 {
+				_, n = utf8.DecodeRuneInString(s[at:])
+				with = s[at : at+n]
+			}
+			out.WriteString(with)
+			at += n
+		}
+		out.WriteString(s[span[0]:span[1]])
+		at = span[1]
+	}
+	return out.String()
+}
+
+// replaceAt is the length of the first of rs that is at s[at:end], and what
+// stands for it; 0 when none is.
+func replaceAt(s string, at, end int, rs []Replacement) (int, string) {
+	for _, r := range rs {
+		if strings.HasPrefix(s[at:end], r.Text) && (!r.Alone || standsAlone(s, at, at+len(r.Text))) {
+			return len(r.Text), r.With
+		}
+	}
+	return 0, ""
+}
+
+const (
+	quotes          = "\"'`“”‘’"
+	openingBrackets = "([{<"
+	closingBrackets = ")]}>"
+)
+
+// standsAlone reports whether s[from:to] is a word of its own in s (see
+// Replacement.Alone).
+func standsAlone(s string, from, to int) bool {
+	before, n := utf8.DecodeLastRuneInString(s[:from])
+	start := n == 0
+	after, n := utf8.DecodeRuneInString(s[to:])
+	end := n == 0
+	if strings.TrimSpace(s[from:to]) == "" {
+		return !start && !end && strings.ContainsRune(quotes, before) && strings.ContainsRune(quotes, after)
+	}
+	return (start || unicode.IsSpace(before) || strings.ContainsRune(quotes+openingBrackets, before)) &&
+		(end || unicode.IsSpace(after) || strings.ContainsRune(quotes+closingBrackets+",;:.", after))
+}
 
 // redactedKeys are the JSON fields that carry typed or pasted text:
 // element values, per-key action values and clipboard content.
