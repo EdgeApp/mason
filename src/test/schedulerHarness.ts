@@ -84,6 +84,8 @@ export class SchedulerHarness {
       cloud?: false | SchedulerOptions['cloud']
       /** The project's fields that differ from the plain one (no app IDs, no rules). */
       project?: Partial<Project>
+      /** Parts of the master that need its database, instead of the stubs. */
+      parts?: (master: MasterDatabase) => Partial<SchedulerOptions>
     } = {},
   ) {
     this.master = new MasterDatabase(this.db, () => this.clock)
@@ -123,7 +125,7 @@ export class SchedulerHarness {
         ])
       },
     } as unknown as NodeRegistry
-    const { cloud, ...rest } = options
+    const { cloud, parts, ...rest } = options
     delete (rest as { project?: unknown }).project
     this.scheduler = new Scheduler({
       master: this.master,
@@ -161,6 +163,7 @@ export class SchedulerHarness {
             },
           }),
       ...rest,
+      ...parts?.(this.master),
     })
   }
 
@@ -302,11 +305,14 @@ export class SchedulerHarness {
 
   /** A worker's report for a run's running setup, as `stage.result` applies it. */
   setupDone(job: string, report: RunReport): void {
+    this.stageDone(job, '@setup', report)
+  }
+
+  /** A worker's report for a running stage, as `stage.result` applies it. */
+  stageDone(job: string, name: string, report: RunReport): void {
     const row = this.db
-      .prepare(
-        "SELECT attempt FROM job_stages WHERE job_id=? AND name='@setup'",
-      )
-      .get(job) as { attempt: number }
+      .prepare('SELECT attempt FROM job_stages WHERE job_id=? AND name=?')
+      .get(job, name) as { attempt: number }
     ;(
       this.scheduler as unknown as {
         stageDone: (
@@ -316,7 +322,7 @@ export class SchedulerHarness {
           report: RunReport,
         ) => void
       }
-    ).stageDone(job, '@setup', Number(row.attempt), report)
+    ).stageDone(job, name, Number(row.attempt), report)
   }
 
   /** Keeps a worker busy with a running stage of its own run, one per call. */

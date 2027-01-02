@@ -204,7 +204,7 @@ export class CommitStatuses {
    */
   private expected(job: Row): boolean {
     const project = Number(job.project_id)
-    const graph =
+    const newest =
       newestGraph(this.master, project, String(job.branch)) ??
       newestGraph(
         this.master,
@@ -217,7 +217,7 @@ export class CommitStatuses {
       )
     const any = job.trigger === 'push' && job.workflow === 'build'
     return (
-      graph?.workflows.some(
+      newest?.graph.workflows.some(
         (workflow) =>
           workflow.commitStatus === true &&
           (any || workflow.name === job.workflow),

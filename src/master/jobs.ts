@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
 import { asRequest, commitHash } from '../builder/config.js'
 import type { MasterDatabase } from './database.js'
+import { newestGraph } from './graphs.js'
 import { ruleFor } from './rules.js'
 import type { Projects, Project } from './projects.js'
 import { allow, allowRole } from './permissions.js'
@@ -63,6 +64,81 @@ export class IdempotencyConflict extends Error {
 
 const hash = (value: string): string =>
   createHash('sha256').update(value).digest('hex')
+
+/** Whether a branch has a queued or running run, of any workflow and trigger. */
+function busy(
+  master: MasterDatabase,
+  project: Project,
+  branch: string,
+): boolean {
+  return (
+    master.db
+      .prepare(
+        "SELECT 1 FROM jobs WHERE project_id=? AND branch=? AND status IN ('queued','running') LIMIT 1",
+      )
+      .get(project.id, branch) != null
+  )
+}
+
+/**
+ * Whether a newer push replaces a branch's runs: its newest graph, else the
+ * default branch's, has a push trigger, and every workflow with one has
+ * `cancelPrevious`.
+ */
+function replaces(
+  master: MasterDatabase,
+  project: Project,
+  branch: string,
+): boolean {
+  const newest =
+    newestGraph(master, project.id, branch) ??
+    newestGraph(master, project.id, project.defaultBranch)
+  const pushed = (newest?.graph.workflows ?? []).filter((workflow) =>
+    workflow.triggers.some((trigger) => 'push' in trigger),
+  )
+  return (
+    pushed.length > 0 &&
+    pushed.every((workflow) => workflow.concurrency.cancelPrevious)
+  )
+}
+
+/**
+ * Whether a push of `commit` to `branch` waits for the branch's runs, by
+ * webhook or poll alike; undefined when it starts now.
+ *
+ * - `busy`: the branch has a run, and its pushes wait for one another. The
+ *   commit is kept for when the run ends.
+ * - `tried`: a newer push replaces the branch's runs, one of them is active,
+ *   and this commit had its run already: it is that run's, or a late word
+ *   of an older one. It changes nothing; if the branch was put back to it,
+ *   the first poll after the run starts it.
+ */
+export function heldBranch(
+  master: MasterDatabase,
+  project: Project,
+  branch: string,
+  commit: string,
+): 'busy' | 'tried' | undefined {
+  if (!busy(master, project, branch)) return undefined
+  if (!replaces(master, project, branch)) return 'busy'
+  return master.db
+    .prepare(
+      'SELECT 1 FROM automatic_attempts WHERE project_id=? AND branch=? AND commit_sha=?',
+    )
+    .get(project.id, branch, commit) == null
+    ? undefined
+    : 'tried'
+}
+
+/** What a push's run of `build` was asked for, besides its app and branch. */
+interface PushRequest {
+  /** The commit had a run before, and another commit of the branch had one since. */
+  pushedAgain?: true
+}
+
+/** Whether a run is of a commit pushed again after another one of its branch. */
+export const pushedAgain = (job: Record<string, unknown>): boolean =>
+  (JSON.parse(String(job.request)) as PushRequest).pushedAgain === true
 
 /** The master's jobs: one run of one workflow of a project at one commit. */
 export class Jobs {
@@ -185,8 +261,8 @@ export class Jobs {
   }
 
   /**
-   * A job for a new commit on an automatic branch: one pending job per
-   * project and branch, and at most three attempts per commit.
+   * A job for a new commit on an automatic branch, unless {@link heldBranch}
+   * holds it: at most three attempts per commit.
    */
   automatic(
     project: Project,
@@ -195,14 +271,10 @@ export class Jobs {
   ): JobView | undefined {
     commitHash(commit)
     return this.master.transaction(() => {
-      if (
-        this.db
-          .prepare(
-            "SELECT 1 FROM jobs WHERE project_id=? AND branch=? AND status IN ('queued','running')",
-          )
-          .get(project.id, branch) != null
-      ) {
-        // The branch is busy: remember the commit for when its run ends.
+      const held = heldBranch(this.master, project, branch, commit)
+      if (held === 'tried') return undefined
+      if (held === 'busy') {
+        // Remember the commit for when the branch's run ends.
         this.db
           .prepare(
             'INSERT INTO automatic_branches(project_id,branch,observed_commit) VALUES(?,?,?) ON CONFLICT(project_id,branch) DO UPDATE SET observed_commit=excluded.observed_commit',
@@ -220,13 +292,30 @@ export class Jobs {
         (attempt.succeeded === 1 || Number(attempt.attempts) >= 3)
       )
         return undefined
+      const last = this.db
+        .prepare(
+          'SELECT b.last_attempted_commit,j.created FROM automatic_branches b LEFT JOIN jobs j ON j.id=b.last_job_id WHERE b.project_id=? AND b.branch=?',
+        )
+        .get(project.id, branch)
+      const again: PushRequest =
+        attempt != null && last?.last_attempted_commit !== commit
+          ? { pushedAgain: true }
+          : {}
       const job = this.insert(
         project,
         branch,
         'push',
-        JSON.stringify(asRequest({ app: project.slug, branch })),
+        JSON.stringify({
+          ...asRequest({ app: project.slug, branch }),
+          ...again,
+        }),
         {
           commit,
+          // A branch's pushes keep their order, two in one millisecond too.
+          created: Math.max(
+            this.master.now(),
+            last?.created == null ? 0 : Number(last.created) + 1,
+          ),
         },
       )
       this.db
@@ -236,11 +325,23 @@ export class Jobs {
         .run(project.id, branch, commit)
       this.db
         .prepare(
-          'INSERT INTO automatic_branches(project_id,branch,last_attempted_commit,last_job_id) VALUES(?,?,?,?) ON CONFLICT(project_id,branch) DO UPDATE SET last_attempted_commit=excluded.last_attempted_commit,last_job_id=excluded.last_job_id',
+          'INSERT INTO automatic_branches(project_id,branch,observed_commit,last_attempted_commit,last_job_id) VALUES(?,?,?,?,?) ON CONFLICT(project_id,branch) DO UPDATE SET observed_commit=excluded.observed_commit,last_attempted_commit=excluded.last_attempted_commit,last_job_id=excluded.last_job_id',
         )
-        .run(project.id, branch, commit, job.id)
+        .run(project.id, branch, commit, commit, job.id)
       return job
     })
+  }
+
+  /** Whether a newer commit of the branch had its run since this one's. */
+  overtaken(project: Project, branch: string, commit: string): boolean {
+    const row = this.db
+      .prepare(
+        'SELECT last_attempted_commit FROM automatic_branches WHERE project_id=? AND branch=?',
+      )
+      .get(project.id, branch)
+    return (
+      row?.last_attempted_commit != null && row.last_attempted_commit !== commit
+    )
   }
 
   /**
@@ -267,7 +368,10 @@ export class Jobs {
     return commit == null ? undefined : this.automatic(project, branch, commit)
   }
 
-  /** Records a successful automatic build so its commit is not built again. */
+  /**
+   * Records a successful automatic build so its commit is not built again.
+   * It is the branch's last success unless a newer commit had its run since.
+   */
   succeeded(id: string): void {
     const row = this.db.prepare('SELECT * FROM jobs WHERE id=?').get(id)
     if (row == null || row.trigger !== 'push' || row.requested_commit == null)
@@ -283,12 +387,14 @@ export class Jobs {
       )
     this.db
       .prepare(
-        'UPDATE automatic_branches SET last_successful_commit=? WHERE project_id=? AND branch=?',
+        'UPDATE automatic_branches SET last_successful_commit=? WHERE project_id=? AND branch=? AND COALESCE(last_attempted_commit,?)=?',
       )
       .run(
         String(row.requested_commit),
         Number(row.project_id),
         String(row.branch),
+        String(row.requested_commit),
+        String(row.requested_commit),
       )
   }
 
@@ -312,6 +418,8 @@ export class Jobs {
       restartFrom?: string
       graphKey?: string
       appId?: string
+      /** When the push it belongs to was scheduled, by which runs are ordered; now otherwise. */
+      created?: number
     } = {},
   ): JobView {
     return this.master.transaction(() =>
@@ -333,6 +441,7 @@ export class Jobs {
             : { restartFrom: options.restartFrom }),
           ...(options.graphKey == null ? {} : { graphKey: options.graphKey }),
           ...(options.appId == null ? {} : { appId: options.appId }),
+          ...(options.created == null ? {} : { created: options.created }),
         },
       ),
     )
@@ -354,6 +463,7 @@ export class Jobs {
       restartFrom?: string
       graphKey?: string
       appId?: string
+      created?: number
     },
   ): JobView {
     const count = Number(
@@ -392,7 +502,7 @@ export class Jobs {
         branch,
         options.commit ?? null,
         trigger,
-        this.master.now(),
+        options.created ?? this.master.now(),
         request,
         options.token ?? null,
         options.clientIp ?? null,

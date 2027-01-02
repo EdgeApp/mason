@@ -4484,6 +4484,82 @@ describe('Stage priority, and holds while signing is prepared', () => {
     assert.deepEqual(h.row(id, 'android/compile'), { status: 'queued' })
   })
 
+  it('U5 a run whose waiting stages are all below 0 is placed after every other, on a node or a pool’s machine', async () => {
+    const check = { name: 'check', on: 'linux', priority: -50 }
+    const h = new SchedulerHarness()
+    const older = h.run([check])
+    const second = h.run([check])
+    const later = h.run([{ name: 'app', on: 'linux' }])
+    // No node yet: all three wait for the pool's machine.
+    h.pools.linux = { reason: 'Waiting for a machine', serving: true }
+    await h.pass()
+    assert.equal(h.row(older, 'check').reason, 'Waiting for a machine')
+    h.worker({ name: 'pool1', type: 'linux' })
+    await h.pass()
+    assert.equal(h.row(later, 'app').status, 'running')
+    assert.equal(h.row(older, 'check').status, 'queued')
+    // Of two alike the older goes first, and a running check is not stopped.
+    h.stageDone(later, 'app', { status: 'succeeded' })
+    await h.pass()
+    assert.equal(h.row(older, 'check').status, 'running')
+    const latest = h.run([{ name: 'app', on: 'linux' }])
+    await h.pass()
+    assert.equal(h.row(older, 'check').status, 'running')
+    assert.equal(h.row(latest, 'app').status, 'queued')
+    h.stageDone(older, 'check', { status: 'succeeded' })
+    await h.pass()
+    assert.equal(h.row(latest, 'app').status, 'running')
+    assert.equal(h.row(second, 'check').status, 'queued')
+  })
+
+  it('U5 a run with one waiting stage at 0 keeps its age, until only stages below 0 wait', async () => {
+    const h = new SchedulerHarness()
+    const stages = [
+      { name: 'low', on: 'linux', priority: -50 },
+      { name: 'plain', on: 'linux' },
+    ]
+    const older = h.run(stages)
+    const over = h.run(stages, { states: { plain: 'succeeded' } })
+    const later = h.run([{ name: 'app', on: 'linux' }])
+    h.worker({ name: 'linux1', slots: 3 })
+    await h.pass()
+    assert.equal(h.row(older, 'plain').status, 'running')
+    assert.equal(h.row(older, 'low').status, 'running')
+    assert.equal(h.row(later, 'app').status, 'running')
+    assert.equal(h.row(over, 'low').status, 'queued')
+  })
+
+  it('U5 a stage that waits for its lock longer than its own limit still runs and passes', async () => {
+    const h = new SchedulerHarness()
+    h.worker({ name: 'linux1', slots: 2 })
+    const stage = {
+      name: 'mac',
+      on: 'linux',
+      lock: ['mac-checks'],
+      timeout: 60,
+    }
+    const first = h.run([stage])
+    const second = h.run([stage])
+    await h.pass()
+    assert.equal(h.row(first, 'mac').status, 'running')
+    for (let n = 0; n < 5; n++) {
+      h.clock += 20_000
+      await h.pass()
+      assert.equal(
+        h.row(second, 'mac').reason,
+        'Waiting for its locks: mac-checks',
+      )
+    }
+    h.stageDone(first, 'mac', { status: 'succeeded' })
+    await h.pass()
+    assert.equal(h.row(second, 'mac').status, 'running')
+    h.clock += 50_000
+    await h.pass()
+    h.stageDone(second, 'mac', { status: 'succeeded' })
+    await h.pass()
+    assert.equal(h.row(second, 'mac').status, 'succeeded')
+  })
+
   it('does not place a stage gathered in a pass that an approval timing out later in that pass cancelled', async () => {
     const h = new SchedulerHarness()
     h.worker({ name: 'linux1' })

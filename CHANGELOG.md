@@ -4,6 +4,11 @@
 
 - added: The workflow option `commitStatus: true` shows each stage's result on the run's commit, and its pull request, on GitHub, as the status `mason/<stage>` with a link to the run. A run that ends before it has stages is `mason/setup`. The master sends them with its own GitHub connection, a token or app that may write commit statuses; a notice says when it cannot.
 - added: `@edge.app/mason-types`: `WorkflowOptions.commitStatus`.
+- changed: A push no longer waits for the branch's run to end where every workflow with a push trigger has `cancelPrevious: true`. Its runs start at once and replace the older ones. Everywhere else a push waits as before.
+- changed: Runs are placed oldest first, but a run whose waiting stages all have a `priority` below 0 comes after all others.
+- changed: A push's run of a `build` that has no push trigger, which only reads the Masonfile, is removed a day after it ended and never counts for `keep`. It could push a release's stashes out.
+- fixed: With `cancelPrevious`, an older push whose setup ended last cancelled the newer push's run. Runs are now ordered by their push, and the older one ends as replaced.
+- fixed: An older run that ends last no longer becomes the branch's last successful commit when a newer commit was tried.
 - fixed: An iPhone no longer fails on another iPhone's error. All iPhones of one Apple team and iOS version wrote one WebDriverAgent start log, so a working phone could read a broken one's `Timed out waiting for all destinations` and be taken out of the pool. Each phone now has its own, `logs/runner-<udid>.log` (EdgeApp/mason#67).
 - fixed: Two iPhones of one Apple team and iOS version that both need WebDriverAgent built no longer build it at the same time in one directory, where the second could fail with an error that was not its own. The second waits for the first's build and uses it, or fails with it when the reason, such as signing, is the same for both (EdgeApp/mason#67).
 - fixed: A phone whose preparation failed or is still running is listed `"ready": false`, in every listing and answer, with the reason in `prep` as before. It used to be listed `ready` while nothing could run on it (EdgeApp/mason#67).
