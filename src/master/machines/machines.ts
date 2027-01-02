@@ -99,6 +99,18 @@ export const OUTPUT_BYTES = 4 * 1_048_576
 export const OUTPUT_CUT =
   '\n[mason] The init output passed 4 MiB; the rest is dropped.\n'
 
+/** How long init output waits to be written, so that one commit holds all that came meanwhile. */
+export const OUTPUT_FLUSH_MS = 250
+
+/** How long init output waits after a write that failed: each try may then be a commit a machine. */
+export const OUTPUT_RETRY_MS = 2000
+
+/** SQLite's answer that another connection holds the database: SQLITE_BUSY or SQLITE_LOCKED. */
+const isLocked = (error: Error): boolean => {
+  const { errcode } = error as { errcode?: unknown }
+  return typeof errcode === 'number' && [5, 6].includes(errcode & 0xff)
+}
+
 /** A request the route answers with its own status: 413, 422, 502 or 503. */
 export class MachineRefusal extends Error {
   constructor(
@@ -828,6 +840,11 @@ export class TestMachines extends EventEmitter {
   private readonly lastFailure = new Map<string, string>()
   /** Output bytes kept, by machine. */
   private readonly outputBytes = new Map<string, number>()
+  /** Output not written yet, by machine, in the order it came. */
+  private readonly waiting = new Map<string, string[]>()
+  private flushing: NodeJS.Timeout | undefined
+  /** The machines whose output could not be written at the last try; the log says so. */
+  private readonly unwritten = new Set<string>()
   /**
    * Orphans the previous listing of each account found, by
    * `<account> <provider id>`, with the account.
@@ -1142,7 +1159,12 @@ export class TestMachines extends EventEmitter {
     ).map((row) => `test machine ${row.id}`)
   }
 
-  /** The init output after `after`, at most 1000 chunks. */
+  /**
+   * The init output after `after`, at most 1000 chunks. Output reaches it
+   * within `OUTPUT_FLUSH_MS`, or `OUTPUT_RETRY_MS` while writes fail. `done`
+   * is false while some still waits, but not for writes that fail: who waits
+   * for it would wait as long as the disk is full.
+   */
   logs(actor: Actor, id: string, after: number): TestMachineLogs {
     const row = this.access(actor, id)
     const chunks = this.db
@@ -1156,6 +1178,7 @@ export class TestMachines extends EventEmitter {
       done:
         row.state !== 'creating' &&
         row.state !== 'initializing' &&
+        (this.unwritten.has(id) || !this.waiting.has(id)) &&
         chunks.length < 1000,
     }
   }
@@ -2212,7 +2235,12 @@ export class TestMachines extends EventEmitter {
         .run(outcome.exit ?? null, outcome.reason, id)
   }
 
-  /** Appends output, up to the cap; past it one line says so. */
+  /**
+   * Takes output, up to the cap; past it one line says so. It only waits
+   * here for `flushOutput`: a script's lines come as a packet each, hundreds
+   * in one turn of the event loop, and a commit for each, which waits for
+   * the disk, would hold up everything else the master does.
+   */
   private append(id: string, data: string): void {
     if (data === '' || this.stopped) return
     let kept = this.outputBytes.get(id)
@@ -2229,11 +2257,77 @@ export class TestMachines extends EventEmitter {
     const bytes = Buffer.byteLength(data, 'utf8')
     const text = kept + bytes > OUTPUT_BYTES ? OUTPUT_CUT : data
     this.outputBytes.set(id, text === OUTPUT_CUT ? Infinity : kept + bytes)
-    this.db
-      .prepare(
-        'INSERT INTO test_machine_output(machine,seq,at,data) VALUES(?,(SELECT COALESCE(MAX(seq),0)+1 FROM test_machine_output WHERE machine=?),?,?)',
+    const texts = this.waiting.get(id)
+    if (texts == null) this.waiting.set(id, [text])
+    else texts.push(text)
+    this.flushSoon()
+  }
+
+  private flushSoon(): void {
+    this.flushing ??= setTimeout(
+      () => this.flushOutput(),
+      this.unwritten.size > 0 ? OUTPUT_RETRY_MS : OUTPUT_FLUSH_MS,
+    )
+  }
+
+  /**
+   * Writes all output that waits in one transaction. When that fails, each
+   * machine's is written alone, so that one that does not fit holds up no
+   * other; not when the database is locked, which each would wait out. What
+   * still fails waits for the next try; a master that stops makes none.
+   */
+  private flushOutput(): void {
+    clearTimeout(this.flushing)
+    this.flushing = undefined
+    if (this.waiting.size === 0) return
+    let failure = this.writeOutput([...this.waiting])
+    if (failure != null && !isLocked(failure) && this.waiting.size > 1) {
+      failure = undefined
+      for (const entry of [...this.waiting])
+        failure = this.writeOutput([entry]) ?? failure
+    }
+    if (failure == null) return
+    if (this.stopped) {
+      this.waiting.clear()
+      this.log(
+        `The last init output of test machines could not be written, and is lost: ${failure.message}`,
       )
-      .run(id, id, this.now(), text)
+      return
+    }
+    if (this.unwritten.size === 0)
+      this.log(
+        `The init output of test machines could not be written, and is kept for the next try: ${failure.message}`,
+      )
+    for (const id of this.waiting.keys()) this.unwritten.add(id)
+    this.flushSoon()
+  }
+
+  /**
+   * Writes these machines' output in one transaction, a chunk a machine, and
+   * the line that says its output was cut as a chunk of its own. Answers why
+   * it could not; the output then still waits.
+   */
+  private writeOutput(entries: Array<[string, string[]]>): Error | undefined {
+    try {
+      this.options.database.transaction(() => {
+        const insert = this.db.prepare(
+          'INSERT INTO test_machine_output(machine,seq,at,data) VALUES(?,(SELECT COALESCE(MAX(seq),0)+1 FROM test_machine_output WHERE machine=?),?,?)',
+        )
+        for (const [id, texts] of entries) {
+          const cut = texts.at(-1) === OUTPUT_CUT
+          const text = (cut ? texts.slice(0, -1) : texts).join('')
+          if (text !== '') insert.run(id, id, this.now(), text)
+          if (cut) insert.run(id, id, this.now(), OUTPUT_CUT)
+        }
+      })
+    } catch (error) {
+      return error as Error
+    }
+    for (const [id] of entries) {
+      this.waiting.delete(id)
+      this.unwritten.delete(id)
+    }
+    return undefined
   }
 
   /**
@@ -2359,6 +2453,10 @@ export class TestMachines extends EventEmitter {
       return {
         reason: `the connection to the machine was lost while the init script ran: ${(error as Error).message}`,
       }
+    } finally {
+      // Before the machine's end state: who reads that reads all the output,
+      // unless the write fails.
+      this.flushOutput()
     }
   }
 
@@ -3155,6 +3253,7 @@ export class TestMachines extends EventEmitter {
 
   async stop(): Promise<void> {
     this.stopped = true
+    this.flushOutput()
     for (const wake of [...this.sleepers]) wake()
     for (const wake of [...this.backoffs.values()]) wake()
     for (const wake of [...this.probeWaits.values()]) wake()

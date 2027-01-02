@@ -58,7 +58,8 @@ export class MasterDatabase {
       this.db.exec('COMMIT')
       return out
     } catch (error) {
-      this.db.exec('ROLLBACK')
+      // A full disk ends the transaction by itself; a rollback would then throw in place of the error.
+      if (this.db.isTransaction) this.db.exec('ROLLBACK')
       throw error
     }
   }
