@@ -218,7 +218,7 @@ func IOSSampleProbe(udid string, simulator bool, kind, appID string) (SampleFunc
 		return nil, fmt.Errorf("unknown sampler kind %q", kind)
 	}
 	if !simulator {
-		return nil, &UnsupportedError{Msg: kind + " sampling on a physical iOS device needs Instruments (xctrace), which maestro-d does not run; use a simulator"}
+		return nil, &UnsupportedError{Msg: kind + " sampling on a physical iOS device is not available here: getMemory and startMemorySampler read its memory"}
 	}
 	return func() (float64, error) {
 		out, err := RunXcrun("simctl", "spawn", udid, "launchctl", "list")

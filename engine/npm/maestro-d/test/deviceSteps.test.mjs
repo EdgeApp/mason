@@ -213,7 +213,7 @@ describe('device step data', () => {
     md.close()
   })
 
-  test('getMemory sends its fields and returns its data', async () => {
+  test('the memory commands send their fields and return their data', async () => {
     const md = await connect()
     const dev = await md.attach({ device: 'mock-1' })
     const sent = (name) => requests.filter((r) => r.url.endsWith(`/commands/${name}`)).at(-1).body
@@ -224,6 +224,28 @@ describe('device step data', () => {
     answers.getMemory = { data: reading }
     assert.deepEqual((await dev.getMemory({ appId: 'app.x', process: 'web' })).data, reading)
     assert.deepEqual(sent('getMemory'), { appId: 'app.x', process: 'web' })
+    const targets = [{ process: 'web', label: 'page' }]
+    const started = { platform: 'ios', measure: 'footprint', intervalMs: 2000, startedAt: reading.at, targets }
+    answers.startMemorySampler = { data: started }
+    assert.deepEqual((await dev.startMemorySampler({ targets, intervalMs: 2000 })).data, started)
+    assert.deepEqual(sent('startMemorySampler'), { targets, intervalMs: 2000 })
+    const page = {
+      samples: [
+        { seq: 3, at: reading.at, readMs: 12, targets: { page: { bytes: 5, processes: [{ pid: 360, bytes: 5 }] } } },
+        { seq: 4, at: reading.at, error: 'no new values from the device' },
+      ],
+      next: 4, more: false, running: true, dropped: 0,
+    }
+    answers.getMemorySamples = { data: page }
+    assert.deepEqual((await dev.getMemorySamples({ since: 2, limit: 10 })).data, page)
+    assert.deepEqual(sent('getMemorySamples'), { since: 2, limit: 10 })
+    const summary = {
+      measure: 'footprint', startedAt: reading.at, intervalMs: 2000, running: false, endedBy: 'stop',
+      readings: 4, failed: 1, dropped: 0, longestGapMs: 2000,
+      targets: { page: { process: 'web', count: 3, partial: 0, absent: 0, restarts: 0, min: 5, max: 5, mean: 5, first: 5, last: 5 } },
+    }
+    answers.stopMemorySampler = { data: summary }
+    assert.deepEqual((await dev.stopMemorySampler()).data, summary)
     md.close()
   })
 

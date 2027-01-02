@@ -13,6 +13,7 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
+	"github.com/devicelab-dev/maestro-runner/pkg/procmem"
 	"github.com/devicelab-dev/maestro-runner/pkg/report"
 )
 
@@ -28,6 +29,7 @@ type FlowRunner struct {
 	script      *ScriptEngine
 	depth       int  // Nesting depth for runFlow reporting
 	networkData int  // maestro-d: bytes of network data this call has answered (networklog.go)
+	memoryData  int  // maestro-d: bytes of memory samples this call has answered (memory.go)
 	answers     bool // maestro-d: the running step's data goes into the call's answer
 	flowIdx     int  // Current flow index (0-based)
 	totalFlows  int  // Total number of flows
@@ -51,6 +53,10 @@ type FlowRunner struct {
 	undo sessionUndo
 	// maestro-d: the running startSampler samplers (devicesteps.go)
 	samplers *samplerSet
+	// maestro-d: the place for the device's memory sampler (memory.go): the
+	// daemon's, or ownMemory, which this runner made and ends.
+	memory    MemorySamplers
+	ownMemory *procmem.Slot
 	// maestro-d: the call's step recorder, nil when none (steprecord.go);
 	// recordedByCaller tells executeNestedStep that executeLocked records
 	// the step it is about to run.
@@ -196,6 +202,7 @@ func (fr *FlowRunner) runWithScript(script *ScriptEngine) FlowResult {
 	// Mark flow as started
 	fr.flowWriter.Start()
 	defer func() { _ = fr.finishRecording() }() // maestro-d: a recording left running ends with the flow
+	defer fr.endOwnMemorySampler()              // maestro-d: and so does a memory sampler of the flow's own
 
 	// Declared before the recording defer below so that defer can read the
 	// outcome — a recording kept only on failure cannot know, at the time it
@@ -616,6 +623,12 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		result = fr.executeDarkModeStep(step)
 	case *flow.GetMemoryStep: // maestro-d: the driver's memory source (memory.go)
 		result = fr.executeGetMemory(s)
+	case *flow.StartMemorySamplerStep: // maestro-d (memory.go)
+		result = fr.executeStartMemorySampler(s)
+	case *flow.GetMemorySamplesStep: // maestro-d (memory.go)
+		result = fr.executeGetMemorySamples(s)
+	case *flow.StopMemorySamplerStep: // maestro-d (memory.go)
+		result = fr.executeStopMemorySampler()
 	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
 		result = fr.executeSamplerStep(step)
 	case *flow.HoverOnStep, *flow.HoldOnStep, *flow.DragPathStep: // maestro-d: pointer gestures (pointer.go)
@@ -1808,6 +1821,12 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		result = fr.executeDarkModeStep(step)
 	case *flow.GetMemoryStep: // maestro-d: the driver's memory source (memory.go)
 		result = fr.executeGetMemory(s)
+	case *flow.StartMemorySamplerStep: // maestro-d (memory.go)
+		result = fr.executeStartMemorySampler(s)
+	case *flow.GetMemorySamplesStep: // maestro-d (memory.go)
+		result = fr.executeGetMemorySamples(s)
+	case *flow.StopMemorySamplerStep: // maestro-d (memory.go)
+		result = fr.executeStopMemorySampler()
 	case *flow.StartSamplerStep, *flow.StopSamplerStep: // maestro-d: the driver's probe on a ticker (devicesteps.go)
 		result = fr.executeSamplerStep(step)
 	case *flow.HoverOnStep, *flow.HoldOnStep, *flow.DragPathStep: // maestro-d: pointer gestures (pointer.go)

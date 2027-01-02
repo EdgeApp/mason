@@ -98,7 +98,7 @@ func TestUsesFrame(t *testing.T) {
 		assertNoJSErrors setCookies getCookies saveAuthState loadAuthState waitForDownload grantPermissions
 		resetPermissions openTab switchTab closeTab mockNetwork blockNetwork setNetworkConditions waitForRequest
 		clearNetworkMocks takeScreenshot assertScreenshot startRecording stopRecording addMedia removeMedia pressKey
-		defineVariables setTrafficShape resetTrafficShape setStatusBar keyboardVisible startSampler stopSampler getMemory
+		defineVariables setTrafficShape resetTrafficShape setStatusBar keyboardVisible startSampler stopSampler getMemory startMemorySampler getMemorySamples stopMemorySampler
 		setDisplayDensity resetDisplayDensity setTextSize resetTextSize setDeviceEmulation resetDeviceEmulation
 		getDeviceEmulation dragPath pointerDown pointerMove pointerUp keyDown keyUp moveMouse clickOn scrollAt
 		javascriptDialog answerJavascriptDialog switchFrame setViewport getNetworkLog clearNetworkLog waitForResponse
