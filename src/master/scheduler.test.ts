@@ -1644,6 +1644,10 @@ export async function report(ctx: Stage) { return ctx.run.app ?? 'none' }
 
   it('U7.38 schedules and the request parameter check follow a graph without an app ID, not a newer one an app ID recorded, its runs pruned or not', async () => {
     const A = 'app.example.scoped-a'
+    // Half a day off: the master's own pass over the schedules starts nothing.
+    const hour = (new Date().getUTCHours() + 12) % 24
+    const scheduler = c.master.master!.scheduler
+    ;(scheduler.options as { timeZone?: string }).timeZone = 'UTC'
     await project(
       'scoped',
       {
@@ -1653,7 +1657,7 @@ export function setup(m: Setup) {
   m.apiVersion(1)
   m.stage('build', { on: 'linux', publishes: ['${A}'], run: quick })
   if (m.app == null)
-    m.workflow('nightly', { triggers: [{ schedule: '0 3 * * *', branches: ['master'] }] }, (w) => {
+    m.workflow('nightly', { triggers: [{ schedule: '0 ${hour} * * *', branches: ['master'] }] }, (w) => {
       w.stage('n', { on: 'linux', run: quick })
     })
   m.workflow('tuned', { triggers: [{ request: true }], params: m.app == null ? { level: { type: 'string', default: 'x' } } : {} }, (w) => {
@@ -1678,9 +1682,7 @@ export async function quick(ctx: Stage) {}
       assert.equal(run.status, 'succeeded', JSON.stringify(run))
     }
 
-    const scheduler = c.master.master!.scheduler
-    ;(scheduler.options as { timeZone?: string }).timeZone = 'UTC'
-    scheduler.schedules(Date.UTC(2026, 9, 21, 3, 0, 0))
+    scheduler.schedules(Date.UTC(2026, 9, 21, hour, 0, 0))
     assert.equal(runs('nightly').length, 1, 'the unscoped graph’s schedule')
     for (const run of runs('nightly')) await finished(c, run.id)
 
@@ -1709,7 +1711,7 @@ export async function quick(ctx: Stage) {}
       'UPDATE graphs SET created=created+86400000 WHERE key IN (SELECT graph_key FROM jobs WHERE app_id=?)',
     ).run(A)
     db.prepare('UPDATE jobs SET graph_key=NULL WHERE app_id=?').run(A)
-    scheduler.schedules(Date.UTC(2026, 9, 22, 3, 0, 0))
+    scheduler.schedules(Date.UTC(2026, 9, 22, hour, 0, 0))
     assert.equal(
       runs('nightly').length,
       2,
