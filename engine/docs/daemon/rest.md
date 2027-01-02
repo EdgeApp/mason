@@ -1344,8 +1344,10 @@ restarts and stops nothing:
   "com.apple.WebKit.WebContent"}` the first process is the one that holds
   the page in front. It needs Developer Mode and the developer disk image.
 - A simulator (`footprint`) is read from the Mac's own process table. It does
-  not tell which app a process belongs to, so `appId` with `process` is
-  `UNSUPPORTED` there.
+  not tell which app a process belongs to, so there `appId` is the app's main
+  process alone, without its WebContent processes and extensions, and `appId`
+  with `process` is `UNSUPPORTED`. Read `com.apple.WebKit.WebContent` as
+  `process`: it is every such process of the simulator.
 - The browser, the computer device, cloud devices, Android 7 and older
   and iOS and tvOS 16 and older answer `UNSUPPORTED`.
 

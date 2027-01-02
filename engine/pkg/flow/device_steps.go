@@ -153,7 +153,7 @@ func (s *StartSamplerStep) EffectiveIntervalMs() int {
 	return DefaultSamplerIntervalMs
 }
 
-// GetMemoryStep reads the memory of an app's or a named process's processes once, without restarting or stopping them, and answers {platform, measure, at, readMs, running, bytes, processes: [{pid, name, appId, bytes, foreground, breakdown}]}: the footprint on iOS and tvOS and their simulators, PSS with its breakdown on Android. appId alone is every process of the app, process alone every process with that name, both the app's processes with that name; with neither, the flow file's own app, else the session's. On Android the renderer of a WebView in the app is not among its processes: read it by its own process name. A target that is not running answers running false.
+// GetMemoryStep reads the memory of an app's or a named process's processes once, without restarting or stopping them, and answers {platform, measure, at, readMs, running, bytes, processes: [{pid, name, appId, bytes, foreground, breakdown}]}: the footprint on iOS and tvOS and their simulators, PSS with its breakdown on Android. appId alone is every process of the app, process alone every process with that name, both the app's processes with that name; with neither, the flow file's own app, else the session's. On Android the renderer of a WebView in the app is not among its processes: read it by its own process name. On a simulator appId is the app's main process alone: read its WebContent processes by name. A target that is not running answers running false.
 type GetMemoryStep struct {
 	BaseStep `yaml:",inline"`
 	AppID    string `yaml:"appId"`   // Bundle id or package (default, when process is not given either: the flow file's own app, else the session's)

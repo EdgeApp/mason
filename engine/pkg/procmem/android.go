@@ -171,8 +171,12 @@ var summaryNames = map[string]string{
 
 // meminfoSeconds is how long one reading goes on measuring: dumpsys takes
 // up to 0.6 s a process, and a reading that ran into ReadTimeout would
-// lose what it had.
-const meminfoSeconds = 20
+// lose what it had. meminfoWait is how long dumpsys waits for one report,
+// 10 s by itself, so that the last one ends in time too.
+const (
+	meminfoSeconds = 20
+	meminfoWait    = 5
+)
 
 // meminfoCommand measures pids in one shell, as dumpsys meminfo takes one,
 // each after its pid, since the report of a native process does not name
@@ -183,7 +187,7 @@ func meminfoCommand(pids []int) string {
 	for _, p := range pids {
 		b.WriteString(" " + strconv.Itoa(p))
 	}
-	fmt.Fprintf(&b, "; do echo \"PROCESS $p\"; if [ $SECONDS -lt %d ]; then dumpsys meminfo $p; fi; done", meminfoSeconds)
+	fmt.Fprintf(&b, "; do echo \"PROCESS $p\"; if [ $SECONDS -lt %d ]; then dumpsys -t %d meminfo $p; fi; done", meminfoSeconds, meminfoWait)
 	return b.String()
 }
 

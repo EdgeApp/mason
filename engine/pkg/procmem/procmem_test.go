@@ -81,7 +81,7 @@ func TestAndroid_TargetsAndProcesses(t *testing.T) {
 		t.Errorf("absent: %+v", u[4])
 	}
 	// Every pid once, in one shell, with the globally named one among them.
-	if want := "for p in 3210 3211 3212 3213 3300; do echo \"PROCESS $p\"; if [ $SECONDS -lt 20 ]"; len(sh.cmds) != 3 || !strings.HasPrefix(sh.cmds[2], want) {
+	if want := "for p in 3210 3211 3212 3213 3300; do echo \"PROCESS $p\"; if [ $SECONDS -lt 20 ]; then dumpsys -t 5 meminfo $p; fi; done"; len(sh.cmds) != 3 || !strings.HasPrefix(sh.cmds[2], want) {
 		t.Errorf("commands %q", sh.cmds)
 	}
 	if s.Measure() != MeasurePSS || s.Close() != nil {
