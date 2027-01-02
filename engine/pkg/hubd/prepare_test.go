@@ -29,8 +29,8 @@ var (
 )
 
 const (
-	wlan0Out  = "3: wlan0    inet 10.10.5.23/24 brd 10.10.5.255 scope global wlan0\\       valid_lft forever preferred_lft forever\n02:00:00:aa:bb:cc\n"
-	wlan0NoIP = "02:00:00:aa:bb:cc\n"
+	wlan0Out  = "3: wlan0    inet 10.10.5.23/24 brd 10.10.5.255 scope global wlan0\\       valid_lft forever preferred_lft forever\nmac wlan0 02:00:00:aa:bb:cc\n"
+	wlan0NoIP = "mac wlan0 02:00:00:aa:bb:cc\n"
 	iphoneIP  = "10.10.6.20"
 	pixelIP   = "10.10.5.23"
 	// prepShared names a team for WebDriverAgent, as a master with one
@@ -498,20 +498,7 @@ func TestPrepare_AndroidAddress(t *testing.T) {
 	}
 }
 
-func TestPrepare_ParseWlan0(t *testing.T) {
-	for out, want := range map[string][2]string{
-		wlan0Out: {pixelIP, "02:00:00:aa:bb:cc"},
-		"3: wlan0    inet 169.254.1.2/16 scope link wlan0\n3: wlan0    inet 192.168.1.40/24 brd 192.168.1.255 scope global wlan0\n" +
-			"3: wlan0    inet 10.0.0.9/8 scope global secondary wlan0\nAA:BB:CC:DD:EE:FF\n": {"192.168.1.40", "aa:bb:cc:dd:ee:ff"},
-		wlan0NoIP: {"", "02:00:00:aa:bb:cc"},
-		// Android 16: sysfs is denied to the shell; cmd wifi status has it.
-		"47: wlan0    inet 10.10.6.12/24 brd 10.10.6.255 scope global dynamic wlan0\\       valid_lft 81734sec\nMAC: 56:EE:EE:70:49:07\n": {"10.10.6.12", "56:ee:ee:70:49:07"},
-		"": {"", ""},
-	} {
-		if ip, mac := parseWlan0(out); ip != want[0] || mac != want[1] {
-			t.Errorf("%q: %s %s, want %v", out, ip, mac, want)
-		}
-	}
+func TestPrepare_StatusIP(t *testing.T) {
 	for st, want := range map[string]string{
 		`{"value":{"ios":{"ip":"10.10.6.20"}}}`: "10.10.6.20",
 		`{"ios":{"ip":" 10.10.6.21 "}}`:         "10.10.6.21",
@@ -1302,7 +1289,7 @@ func TestPrepare_ReadAddressNow(t *testing.T) {
 	env.settled()
 	l := env.lease(env.remote, daemon.LeaseRequest{Device: "PIXEL-1", TTLSec: 7200})
 	env.setADB(func(ctx context.Context, serial string) (string, error) {
-		return "3: wlan0    inet 10.10.8.105/24 brd 10.10.8.255 scope global wlan0\n72:cc:33:14:94:ad\n", nil
+		return "3: wlan0    inet 10.10.8.105/24 brd 10.10.8.255 scope global wlan0\nmac wlan0 72:cc:33:14:94:ad\n", nil
 	})
 	env.clock.advance(time.Minute)
 	code, e, d := postDeviceRoute(t, env.local, "PIXEL-1", "address")

@@ -47,6 +47,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 
 import './cloneRoot.mjs'
+import { pickWifiAddress } from './wifiAddress.mjs'
 
 type Client = typeof import('../npm/maestro-d/dist/types/index.js')
 
@@ -146,14 +147,16 @@ async function adb(serial: string, ...args: string[]): Promise<string> {
   return (await run('adb', ['-s', serial, ...args])).stdout.trim()
 }
 
-/** The phone's IPv4 address on wlan0, once it has rejoined Wi-Fi (up to 60 s). */
+/** The phone's Wi-Fi IPv4 address, once it has rejoined Wi-Fi (up to 60 s). */
 async function wifiAddress(serial: string): Promise<string> {
   const deadline = Date.now() + 60_000
   for (;;) {
-    const out = await adb(serial, 'shell', 'ip', '-4', '-o', 'addr', 'show', 'wlan0').catch(() => '')
-    const m = /inet (\d+\.\d+\.\d+\.\d+)\//.exec(out)
-    if (m != null) return m[1]
-    if (Date.now() > deadline) throw new Error('wlan0 has no IPv4 address 60 s after airplane mode')
+    const [addr, routes, status] = await Promise.all(
+      ['ip -4 -o addr show up', 'ip -4 route show table all', 'cmd wifi status'].map(command => adb(serial, 'shell', command).catch(() => ''))
+    )
+    const ip = pickWifiAddress({ addr, routes, status })
+    if (ip != null) return ip
+    if (Date.now() > deadline) throw new Error('no Wi-Fi IPv4 address 60 s after airplane mode')
     await sleep(2000)
   }
 }

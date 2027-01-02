@@ -487,7 +487,7 @@ func (p *preparer) noteAttach(ctx context.Context, id string, ae *daemon.Error) 
 func (p *preparer) attachWorkedLocked(id string, now time.Time) bool {
 	changed := p.noteSuccessLocked(id)
 	if last, ok := p.last[id]; ok && last.State != daemon.PrepReady {
-		p.last[id] = savedPrep{State: daemon.PrepReady, Address: last.Address}
+		p.last[id] = savedPrep{State: daemon.PrepReady, Address: last.Address, Guard: last.Guard}
 		p.persistLater()
 	}
 	if p.markedLocked(id) {

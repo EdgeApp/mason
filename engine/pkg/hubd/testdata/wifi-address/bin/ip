@@ -1,0 +1,16 @@
+#!/bin/sh
+# ip -4 -o addr show [up] [<interface>], and ip -4 route show table all.
+while [ "${1#-}" != "$1" ]; do shift; done
+case "$1" in
+addr)
+  shift 2
+  if [ "$1" = up ]; then shift; fi
+  if [ -n "$1" ]; then
+    grep "^[0-9]*: $1 " "$STUB_PHONE/addr" || true
+  else
+    /bin/cat "$STUB_PHONE/addr"
+  fi
+  ;;
+route) exec /bin/cat "$STUB_PHONE/routes" ;;
+*) exit 1 ;;
+esac

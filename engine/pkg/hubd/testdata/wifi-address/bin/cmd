@@ -1,0 +1,4 @@
+#!/bin/sh
+# cmd wifi status
+[ "$1 $2" = "wifi status" ] || exit 1
+exec /bin/cat "$STUB_PHONE/status"

@@ -49,6 +49,8 @@ let granted = new Map()
 /** The leases refused under an ended session, by request id: a repeated id gets the same refusal. */
 let refusals = new Map()
 let intervalSec = 60
+/** The intervals the next beats' answers name, before `intervalSec`. */
+let intervals = []
 /** Takes over a lease's answer: called with what gives the usual one. */
 let holdLease
 /** Whether the end of a lease fails. */
@@ -93,7 +95,10 @@ function answer(req, res, body) {
       row.lastSeenAt = now
       sessions.set(id, row)
     } else if (row) row.ended = true
-    return json(200, { holder: { id, ...row, intervalSec, missedLimit: 2 } })
+    const named = (beat && intervals.shift()) || intervalSec
+    return json(200, {
+      holder: { id, ...row, intervalSec: named, missedLimit: 2 },
+    })
   }
   if (pathname.startsWith('/api/v2/test-machines/'))
     return json(200, { id: 'tm-1' })
@@ -242,6 +247,7 @@ const reset = () => {
   granted = new Map()
   refusals = new Map()
   intervalSec = 60
+  intervals = []
   refuse = undefined
   holdLease = undefined
   refuseRelease = false
@@ -352,12 +358,12 @@ describe('a holder session', () => {
   })
 
   test('beats at the interval each answer names, with the key and this computer', async () => {
-    intervalSec = 1
-    const m = await begun()
-    await until('the second beat', () => beats().length === 2)
+    intervals = [1, 1]
     intervalSec = 3
-    await until('the third beat', () => beats().length === 3)
-    await until('the fourth beat', () => beats().length === 4)
+    const m = await begun()
+    await until('the second beat', () => beats().length >= 2)
+    await until('the third beat', () => beats().length >= 3)
+    await until('the fourth beat', () => beats().length >= 4)
     // Counted from the first beat, which arrived before the others were timed:
     // any later one may have been slow to arrive.
     const [first, second, , fourth] = beats()
@@ -372,16 +378,24 @@ describe('a holder session', () => {
 
   test('a refused beat is tried again at the next interval, one whose link drops at once', async () => {
     intervalSec = 2
+    // By a beat's number, whenever the test looks: the second is refused, the
+    // third and its retry dropped, every other one taken.
+    refuse = (req, res) => {
+      const count = beats().length
+      if (count === 2) return res.writeHead(500).end()
+      if (count === 3 || count === 4) return req.socket.destroy()
+      const again = refuse
+      refuse = undefined
+      answer(req, res)
+      refuse = again
+    }
     const m = await begun()
-    refuse = 500
-    await until('a refused beat', () => beats().length === 2)
-    refuse = (req) => req.socket.destroy()
-    await until('two dropped beats', () => beats().length === 4)
+    await until('a refused beat', () => beats().length >= 2)
+    await until('two dropped beats', () => beats().length >= 4)
     // Two intervals from the first beat, whenever the refused one arrived.
     const [first, , dropped, retried] = beats()
     assert.ok(dropped.at - first.at >= 3950, `${dropped.at - first.at} ms`)
     assert.ok(retried.at - dropped.at < 1900, `${retried.at - dropped.at} ms`)
-    refuse = undefined
     await until('the next beat', () => beats().length >= 6)
     // The beat that was taken left a retry's delay after the last dropped one.
     const next = beats()[5]

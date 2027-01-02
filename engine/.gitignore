@@ -67,6 +67,8 @@ testdata/
 !/pkg/core/testdata/
 # Mason's engine: the CoreDevice display-service exchanges, recorded from a device
 !/pkg/capture/coredevice/testdata/
+# Mason's engine: what an Android phone prints about its Wi-Fi interfaces, and a stub phone
+!/pkg/hubd/testdata/
 docs_local/
 research/
 examples/

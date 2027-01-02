@@ -1,0 +1,1107 @@
+{
+  "note": "What an Android phone's shell prints, line by line (null: the command fails), and the Wi-Fi address and MAC Mason is to read from it (empty: none). The format of 'one link on wlan0' is a real Android 17 phone's; every name, address and MAC is made up. No phone with two links or a hotspot has been recorded: those cases follow the same format.",
+  "cases": [
+    {
+      "name": "one link on wlan0",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {
+        "wlan0": "02:00:00:00:00:a0",
+        "wlan1": "02:00:00:00:00:b1"
+      },
+      "ip": "192.0.2.10",
+      "mac": "02:00:00:00:00:a0"
+    },
+    {
+      "name": "one link on wlan0, sysfs denied",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "192.0.2.10",
+      "mac": "02:00:00:00:00:a0"
+    },
+    {
+      "name": "one link on wlan1",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: /198.51.100.20, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {
+        "wlan0": "02:00:00:00:00:a0",
+        "wlan1": "02:00:00:00:00:b1"
+      },
+      "ip": "198.51.100.20",
+      "mac": "02:00:00:00:00:b1"
+    },
+    {
+      "name": "one link on wlan1, sysfs denied",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: /198.51.100.20, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": "02:00:00:00:00:b1"
+    },
+    {
+      "name": "one link on wlan3",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "50: wlan3    inet 198.51.100.33/24 brd 198.51.100.255 scope global dynamic wlan3\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 198.51.100.1 dev wlan3 table 1050 proto static ",
+        "198.51.100.0/24 dev wlan3 table 1050 proto static scope link ",
+        "198.51.100.0/24 dev wlan3 proto kernel scope link src 198.51.100.33 ",
+        "local 198.51.100.33 dev wlan3 table local proto kernel scope host src 198.51.100.33 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:d3, IP: /198.51.100.33, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {
+        "wlan3": "02:00:00:00:00:d3"
+      },
+      "ip": "198.51.100.33",
+      "mac": "02:00:00:00:00:d3"
+    },
+    {
+      "name": "two links, the primary on wlan0",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "192.0.2.10",
+      "mac": "02:00:00:00:00:a0"
+    },
+    {
+      "name": "two links, the primary on wlan1",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: /198.51.100.20, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": "02:00:00:00:00:b1"
+    },
+    {
+      "name": "two links, a status with no IP field, sysfs denied",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "192.0.2.10",
+      "mac": ""
+    },
+    {
+      "name": "a hotspot on wlan2 beside a link on wlan0",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "49: wlan2    inet 203.0.113.1/24 brd 203.0.113.255 scope global wlan2\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "203.0.113.0/24 dev wlan2 table 97 proto static scope link ",
+        "203.0.113.0/24 dev wlan2 proto kernel scope link src 203.0.113.1 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "192.0.2.10",
+      "mac": "02:00:00:00:00:a0"
+    },
+    {
+      "name": "a hotspot on wlan0 beside a link on wlan1, by status",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 203.0.113.1/24 brd 203.0.113.255 scope global wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "203.0.113.0/24 dev wlan0 table 97 proto static scope link ",
+        "203.0.113.0/24 dev wlan0 proto kernel scope link src 203.0.113.1 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: /198.51.100.20, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": "02:00:00:00:00:b1"
+    },
+    {
+      "name": "a hotspot on wlan0 beside a link on wlan1, by route",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 203.0.113.1/24 brd 203.0.113.255 scope global wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "203.0.113.0/24 dev wlan0 table 97 proto static scope link ",
+        "203.0.113.0/24 dev wlan0 proto kernel scope link src 203.0.113.1 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": null,
+      "macs": {
+        "wlan0": "02:00:00:00:00:c2",
+        "wlan1": "02:00:00:00:00:b1"
+      },
+      "ip": "198.51.100.20",
+      "mac": "02:00:00:00:00:b1"
+    },
+    {
+      "name": "a hotspot alone on wlan0, Wi-Fi off",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 203.0.113.1/24 brd 203.0.113.255 scope global wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "203.0.113.0/24 dev wlan0 table 97 proto static scope link ",
+        "203.0.113.0/24 dev wlan0 proto kernel scope link src 203.0.113.1 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is disabled",
+        "Wifi scanning is always available"
+      ],
+      "macs": {
+        "wlan0": "02:00:00:00:00:c2"
+      },
+      "ip": "",
+      "mac": ""
+    },
+    {
+      "name": "no address",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever"
+      ],
+      "routes": [
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is not connected"
+      ],
+      "macs": {
+        "wlan0": "02:00:00:00:00:a0",
+        "wlan1": "02:00:00:00:00:b1"
+      },
+      "ip": "",
+      "mac": ""
+    },
+    {
+      "name": "a link-local address only",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 169.254.7.7/24 brd 169.254.7.255 scope link wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "169.254.7.0/24 dev wlan0 table 1047 proto static scope link ",
+        "169.254.7.0/24 dev wlan0 proto kernel scope link src 169.254.7.7 ",
+        "local 169.254.7.7 dev wlan0 table local proto kernel scope host src 169.254.7.7 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is not connected"
+      ],
+      "macs": {
+        "wlan0": "02:00:00:00:00:a0",
+        "wlan1": "02:00:00:00:00:b1"
+      },
+      "ip": "",
+      "mac": ""
+    },
+    {
+      "name": "v4-wlan0 and a cellular interface only",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "51: v4-wlan0    inet 192.0.2.77/24 brd 192.0.2.255 scope global dynamic v4-wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "12: rmnet1    inet 198.51.100.77/24 brd 198.51.100.255 scope global dynamic rmnet1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev v4-wlan0 table 1051 proto static ",
+        "192.0.2.0/24 dev v4-wlan0 table 1051 proto static scope link ",
+        "192.0.2.0/24 dev v4-wlan0 proto kernel scope link src 192.0.2.77 ",
+        "local 192.0.2.77 dev v4-wlan0 table local proto kernel scope host src 192.0.2.77 ",
+        "default via 198.51.100.1 dev rmnet1 table 1012 proto static ",
+        "198.51.100.0/24 dev rmnet1 table 1012 proto static scope link ",
+        "198.51.100.0/24 dev rmnet1 proto kernel scope link src 198.51.100.77 ",
+        "local 198.51.100.77 dev rmnet1 table local proto kernel scope host src 198.51.100.77 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is not connected"
+      ],
+      "macs": {
+        "wlan0": "02:00:00:00:00:a0",
+        "wlan1": "02:00:00:00:00:b1"
+      },
+      "ip": "",
+      "mac": ""
+    },
+    {
+      "name": "sysfs denied, a status with MAC <none>",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: <none>, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "192.0.2.10",
+      "mac": ""
+    },
+    {
+      "name": "a withheld MAC in sysfs and in the status",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:00, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {
+        "wlan0": "02:00:00:00:00:00"
+      },
+      "ip": "192.0.2.10",
+      "mac": ""
+    },
+    {
+      "name": "only another interface's sysfs readable",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: <none>, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {
+        "wlan1": "02:00:00:00:00:b1"
+      },
+      "ip": "192.0.2.10",
+      "mac": ""
+    },
+    {
+      "name": "sysfs denied, a status with no IP field, one link",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "192.0.2.10",
+      "mac": "02:00:00:00:00:a0"
+    },
+    {
+      "name": "sysfs denied, a status with no IP field, wlan0 without a default route, wlan1 with one",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": ""
+    },
+    {
+      "name": "sysfs denied, a status whose IP is null, wlan1 with the default route",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: null, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": ""
+    },
+    {
+      "name": "sysfs denied, a status whose IP is an IPv6 address, wlan1 with the default route",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: /2001:db8::10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": ""
+    },
+    {
+      "name": "sysfs denied, a status whose IP is an address no interface has, wlan1 with the default route",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: /192.0.2.200, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": ""
+    },
+    {
+      "name": "a status with an IP and no default route",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "192.0.2.10",
+      "mac": "02:00:00:00:00:a0"
+    },
+    {
+      "name": "a status not connected while wlan1 has a default route, sysfs denied",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is not connected"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": ""
+    },
+    {
+      "name": "two addresses on wlan0, the second in the status",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "47: wlan0    inet 192.0.2.11/24 brd 192.0.2.255 scope global secondary wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: /192.0.2.11, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "192.0.2.11",
+      "mac": "02:00:00:00:00:a0"
+    },
+    {
+      "name": "a network whose name holds a MAC",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"x, MAC: 02:00:00:00:00:ee\"",
+        "WifiInfo: SSID: \"x, MAC: 02:00:00:00:00:ee\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"x, MAC: 02:00:00:00:00:ee\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "192.0.2.10",
+      "mac": "02:00:00:00:00:a0"
+    },
+    {
+      "name": "two links, the primary on wlan1, its network named \"BSSID: null, MAC: x\"",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"BSSID: null, MAC: x\"",
+        "WifiInfo: SSID: \"BSSID: null, MAC: x\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: /198.51.100.20, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"BSSID: null, MAC: x\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": "02:00:00:00:00:b1"
+    },
+    {
+      "name": "two links, the primary on wlan1, its network named \"BSSID: null, MAC: x, IP: 1.2.3.4\"",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"BSSID: null, MAC: x, IP: 1.2.3.4\"",
+        "WifiInfo: SSID: \"BSSID: null, MAC: x, IP: 1.2.3.4\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: /198.51.100.20, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"BSSID: null, MAC: x, IP: 1.2.3.4\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": "02:00:00:00:00:b1"
+    },
+    {
+      "name": "two links, the primary on wlan1, its network named \"BSSID: null, MAC: null, IP: \"",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"BSSID: null, MAC: null, IP: \"",
+        "WifiInfo: SSID: \"BSSID: null, MAC: null, IP: \", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: /198.51.100.20, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"BSSID: null, MAC: null, IP: \"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": "02:00:00:00:00:b1"
+    },
+    {
+      "name": "sysfs denied, a status with no IP field, wlan0 with a default route and no address yet",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": ""
+    },
+    {
+      "name": "a status with no IP field, a network without a gateway",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "",
+      "mac": ""
+    },
+    {
+      "name": "adb as root, the secondary link's status first",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 0, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075",
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: /198.51.100.20, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": "02:00:00:00:00:b1"
+    },
+    {
+      "name": "adb as root, the primary link's status first",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: /198.51.100.20, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075",
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 0, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": "02:00:00:00:00:b1"
+    },
+    {
+      "name": "adb as root, a primary link with no address yet and a second link without a default route",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: null, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075",
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: /198.51.100.20, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 0, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "",
+      "mac": ""
+    },
+    {
+      "name": "adb as root, a primary link with no address in the status, default route on wlan0",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: null, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075",
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: /198.51.100.20, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 0, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "192.0.2.10",
+      "mac": ""
+    },
+    {
+      "name": "adb as root, the secondary link first, its network named \"x, IsPrimary: 1\"",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default via 198.51.100.1 dev wlan1 table 1048 proto static ",
+        "198.51.100.0/24 dev wlan1 table 1048 proto static scope link ",
+        "198.51.100.0/24 dev wlan1 proto kernel scope link src 198.51.100.20 ",
+        "local 198.51.100.20 dev wlan1 table local proto kernel scope host src 198.51.100.20 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"x, IsPrimary: 1\"",
+        "WifiInfo: SSID: \"x, IsPrimary: 1\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:a0, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 0, Trusted: true, Requesting package name: <none>\"x, IsPrimary: 1\"wpa3-sae",
+        "successfulTxPackets: 6672075",
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:b1, IP: /198.51.100.20, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "198.51.100.20",
+      "mac": "02:00:00:00:00:b1"
+    },
+    {
+      "name": "neither routes nor a status",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec",
+        "48: wlan1    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic wlan1\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": null,
+      "status": null,
+      "macs": {
+        "wlan0": "02:00:00:00:00:a0",
+        "wlan1": "02:00:00:00:00:b1"
+      },
+      "ip": "192.0.2.10",
+      "mac": "02:00:00:00:00:a0"
+    },
+    {
+      "name": "a MAC in capitals",
+      "addr": [
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever",
+        "47: wlan0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic wlan0\\       valid_lft 50272sec preferred_lft 50272sec"
+      ],
+      "routes": [
+        "default via 192.0.2.1 dev wlan0 table 1047 proto static ",
+        "192.0.2.0/24 dev wlan0 table 1047 proto static scope link ",
+        "192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.10 ",
+        "local 192.0.2.10 dev wlan0 table local proto kernel scope host src 192.0.2.10 ",
+        "default dev dummy0 table 1002 proto static scope link ",
+        "local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1 "
+      ],
+      "status": [
+        "Wifi is enabled",
+        "Wifi scanning is always available",
+        "==== Primary ClientModeManager instance ====",
+        "Wifi is connected to \"Example\"",
+        "WifiInfo: SSID: \"Example\", BSSID: 02:00:00:00:00:01, MAC: 02:00:00:00:00:A0, IP: /192.0.2.10, Security type: 4, Supplicant state: COMPLETED, Wi-Fi standard: 11n, RSSI: -68, Link speed: 130Mbps, Frequency: 2462MHz, Net ID: 4, IsPrimary: 1, Trusted: true, Requesting package name: <none>\"Example\"wpa3-sae",
+        "successfulTxPackets: 6672075"
+      ],
+      "macs": {},
+      "ip": "192.0.2.10",
+      "mac": "02:00:00:00:00:a0"
+    }
+  ]
+}

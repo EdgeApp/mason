@@ -323,11 +323,13 @@ describe('Your account', () => {
 
   it('U17 swaps Sign-in’s skeleton for its text, and its buttons as one group, keeping the focus on Sign out', async () => {
     let answer: () => void = () => undefined
+    // Made before the page opens: the skeleton can show before the read is sent.
+    const held = new Promise<void>((resolve) => {
+      answer = resolve
+    })
     openAccount({}, 'master', 'admin', {
       [ACCOUNT]: async () => {
-        await new Promise<void>((resolve) => {
-          answer = resolve
-        })
+        await held
         return Response.json(accountFixture())
       },
     })

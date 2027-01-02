@@ -1,0 +1,8 @@
+#!/bin/sh
+case "$1" in
+ro.product.model) echo 'Stub Phone' ;;
+ro.build.version.release) echo 17 ;;
+ro.build.version.sdk) echo 37 ;;
+sys.boot_completed) echo 1 ;;
+*) echo ;;
+esac

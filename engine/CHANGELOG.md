@@ -79,6 +79,7 @@
 - fixed: When adb, simctl, usbmuxd or devicectl fails, as on a loaded machine, its devices stay listed for up to 10 minutes instead of disappearing. One that hangs counts as failing after 30 s; it used to hold up the listing for as long as it hung (EdgeApp/mason#108).
 - fixed: A browser probe that times out no longer withdraws the browser sets an earlier probe found, which made a lease that asks for `hevc` fail with `DEVICE_NOT_FOUND` on a busy hub. The same browser is not probed again for 5 minutes; Re-check always probes. One that only times out, at the start and on Re-check, for over an hour loses its sets as before (EdgeApp/mason#108).
 - added: `DeviceInfo.stale` in the JavaScript client's types (EdgeApp/mason#108).
+- fixed: An Android phone connected through `wlan1`, `wlan2` or `wlan3` has its Wi-Fi address listed, and can be shaped and forwarded to. Android can join a new network on `wlan1` before it leaves the old one, and Mason read `wlan0` only, so such a phone could stay at `no Wi-Fi IPv4 address` until its Wi-Fi was turned off and on. A phone's own hotspot is never taken for its address, and the MAC is that of the same interface wherever the phone tells them apart. A phone on Android 12 or earlier now needs a network that gives it a default route: on one without a gateway it has no address.
 
 ## 4.0.0 (2026-11-27)
 

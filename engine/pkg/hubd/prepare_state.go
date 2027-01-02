@@ -98,6 +98,8 @@ type savedPrep struct {
 	Destination bool                  `json:"destination,omitempty"`
 	FailedAt    time.Time             `json:"failedAt,omitzero"`
 	Address     *daemon.DeviceAddress `json:"address,omitempty"`
+	// Guard is prepState.guard.
+	Guard []string `json:"guard,omitempty"`
 }
 
 // preparedFile is prepared.json.
@@ -134,7 +136,7 @@ func (p *preparer) readPrepared() preparedFile {
 // answerLocked makes id's record, as an answer has just left it, its last
 // answer. The caller holds p.mu and has it written (persist, persistLater).
 func (p *preparer) answerLocked(id string, rec *prepState) {
-	last := savedPrep{State: rec.state, Reason: rec.reason, Destination: rec.destination, FailedAt: rec.failedAt}
+	last := savedPrep{State: rec.state, Reason: rec.reason, Destination: rec.destination, FailedAt: rec.failedAt, Guard: rec.guard}
 	if rec.address != nil {
 		a := *rec.address
 		last.Address = &a
@@ -145,10 +147,10 @@ func (p *preparer) answerLocked(id string, rec *prepState) {
 // answerFailedLocked makes a failure at now, for reason and on its
 // destination or not, the last answer of device id, whose record, if it has
 // one, does not say so: an attach of a device with no record, or a wake or a
-// locked phone's attach, which leave the record ready. The address stays.
+// locked phone's attach, which leave the record ready. The addresses stay.
 // The caller holds p.mu.
 func (p *preparer) answerFailedLocked(id, reason string, destination bool, now time.Time) {
-	p.last[id] = savedPrep{State: daemon.PrepFailed, Reason: reason, Destination: destination, FailedAt: now, Address: p.last[id].Address}
+	p.last[id] = savedPrep{State: daemon.PrepFailed, Reason: reason, Destination: destination, FailedAt: now, Address: p.last[id].Address, Guard: p.last[id].Guard}
 	p.persistLater()
 }
 
@@ -165,12 +167,12 @@ func (p *preparer) forgetDestinationLocked(id string) {
 }
 
 // forgetAnswerLocked makes id's last answer, a failure, unknown, keeping the
-// address: a record made from it is ready, and read under a hold as the phone's
+// addresses: a record made from it is ready, and read under a hold as the phone's
 // lease ends, or at the next idle tick when no lease ends after it is made.
 // The caller holds p.mu.
 func (p *preparer) forgetAnswerLocked(id string) {
 	if last := p.last[id]; last.State == daemon.PrepFailed {
-		p.last[id] = savedPrep{Address: last.Address}
+		p.last[id] = savedPrep{Address: last.Address, Guard: last.Guard}
 		p.persistLater()
 	}
 }
@@ -210,13 +212,13 @@ func (p *preparer) persistLater() {
 // inUseLocked gives rec, the new record of phone id in use, its last answer:
 // failed as it was, to be prepared again once the phone is idle, or ready. It
 // keeps the address it was last prepared with, which its lease may be
-// forwarding to; with none, or with an answer that is not known, the address
+// forwarding to, and those the guard refuses; with none, or with an answer that is not known, the address
 // is read once it is idle. An attach mark, which stood for the record, goes.
 // why says when, for the log. The caller holds p.mu.
 func (p *preparer) inUseLocked(id string, rec *prepState, why string) {
 	now := p.now()
 	last := p.last[id]
-	rec.address = nil
+	rec.address, rec.guard = nil, last.Guard
 	if a := last.Address; a != nil && a.IPv4 != "" {
 		if readAt, err := time.Parse(time.RFC3339, a.ReadAt); err == nil {
 			restored := *a
