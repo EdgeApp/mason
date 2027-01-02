@@ -315,6 +315,11 @@ export interface WorkflowOptions {
   }
   /** Cancel running stages when any stage fails. Default `true`. */
   failFast?: boolean
+  /**
+   * Show each stage's result on the run's commit, and its pull request, on
+   * GitHub, as the commit status `mason/<stage>`. Default `false`.
+   */
+  commitStatus?: boolean
 }
 
 export interface BuildNumberOptions {

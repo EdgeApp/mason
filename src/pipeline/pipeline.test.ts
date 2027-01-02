@@ -991,6 +991,43 @@ describe('pipeline graph', () => {
       )
     }
   })
+
+  it('U1 records commitStatus where it is true, and refuses anything but true or false, in a received graph too', () => {
+    const fn = (): void => {}
+    const workflow = (options: object): ReturnType<typeof record> =>
+      record(
+        (m) => {
+          m.apiVersion(1)
+          m.workflow('checks', options, (w) => {
+            w.stage('a', { on: 'linux', run: fn })
+          })
+        },
+        { fn },
+      )
+    const recorded = (options: object): unknown =>
+      workflow(options).workflows.find((entry) => entry.name === 'checks')!
+    assert.equal(
+      (recorded({ commitStatus: true }) as { commitStatus: unknown })
+        .commitStatus,
+      true,
+    )
+    for (const options of [{}, { commitStatus: false }])
+      assert(!('commitStatus' in (recorded(options) as object)))
+    const refused = (error: Error): boolean =>
+      error instanceof GraphError &&
+      error.message === 'Workflow checks: commitStatus is true or false'
+    const graph = workflow({ commitStatus: true })
+    for (const value of ['yes', 1, {}]) {
+      assert.throws(() => workflow({ commitStatus: value }), refused)
+      const sent = JSON.parse(JSON.stringify(graph)) as typeof graph
+      const checks = sent.workflows.find((entry) => entry.name === 'checks')!
+      ;(checks as { commitStatus?: unknown }).commitStatus = value
+      assert.throws(() => validateGraph(sent, project), refused)
+    }
+    // A graph recorded before the option existed stays valid.
+    validateGraph(JSON.parse(JSON.stringify(workflow({}))), project)
+    validateGraph(JSON.parse(JSON.stringify(graph)), project)
+  })
 })
 
 describe('pipeline setup run', function () {

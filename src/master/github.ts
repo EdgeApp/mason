@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { baseEnvironment, commitHash } from '../builder/config.js'
 import { writePrivate } from '../node/dataDir.js'
+import { retryAfterMs } from './cloud/digitalocean.js'
 import { keepSecret, type SettingValue, type SettingsArea } from './settings.js'
 
 /** How the master reaches GitHub; it is the only node with credentials. */
@@ -70,6 +71,39 @@ export function githubRepositoryName(repository: string): string | undefined {
   )?.[1]
 }
 
+/** The `owner/repo` of a repository on GitHub, as its API names it, or undefined for any other URL. */
+export function githubApiName(repository: string): string | undefined {
+  return /^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/.exec(
+    repository,
+  )?.[1]
+}
+
+/** GitHub refused the connection's credentials, with its status. */
+export class GitHubRefused extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+  }
+}
+
+/** The longest text GitHub takes as a commit status's description. */
+const DESCRIPTION_LENGTH = 140
+
+/**
+ * How long GitHub's limits ask to wait: its `Retry-After`, or the time its
+ * spent rate limit is renewed. Undefined when no header says.
+ */
+function limitMs(headers: Headers, now: number): number | undefined {
+  const after = retryAfterMs(headers, now, 0)
+  if (after != null) return after
+  const reset = Number(headers.get('x-ratelimit-reset') ?? Number.NaN)
+  return headers.get('x-ratelimit-remaining') === '0' && Number.isFinite(reset)
+    ? Math.max(0, reset * 1000 - now)
+    : undefined
+}
+
 /** The master's GitHub connection: credentials, API calls and git access. */
 export class GitHub {
   private installation: { token: string; expires: number } | undefined
@@ -128,7 +162,11 @@ export class GitHub {
         signal: AbortSignal.timeout(15000),
       },
     )
-    if (!response.ok) throw new Error('GitHub refused the app installation')
+    if (!response.ok)
+      throw new GitHubRefused(
+        'GitHub refused the app installation',
+        response.status,
+      )
     const body = (await response.json()) as {
       token?: unknown
       expires_at?: unknown
@@ -222,10 +260,7 @@ export class GitHub {
   ): Promise<boolean> {
     const token = await this.apiToken()
     if (token == null) return false
-    const name =
-      /^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/.exec(
-        repository,
-      )?.[1]
+    const name = githubApiName(repository)
     if (name == null) throw new Error('Not a GitHub repository')
     const response = await this.fetch(`${this.api}/repos/${name}/hooks`, {
       method: 'POST',
@@ -256,6 +291,57 @@ export class GitHub {
     if (!response.ok)
       throw new Error(`GitHub refused the webhook (${response.status})`)
     return true
+  }
+
+  /** What the master reaches GitHub with, or undefined while no connection is set. */
+  kind(): GitHubConnection['kind'] | undefined {
+    return this.connection()?.kind
+  }
+
+  /**
+   * Sets one context of a commit's status. Answers GitHub's status code, 201
+   * when it took it, and how long its limits ask to wait; throws when GitHub
+   * gave no answer or the connection has no API access.
+   */
+  async postStatus(
+    repository: string,
+    commit: string,
+    status: {
+      state: 'pending' | 'success' | 'failure' | 'error'
+      context: string
+      description: string
+      target_url?: string
+    },
+    signal: AbortSignal,
+  ): Promise<{ status: number; waitMs?: number | undefined }> {
+    const name = githubApiName(repository)
+    if (name == null) throw new Error('Not a GitHub repository')
+    const token = await this.apiToken()
+    if (token == null)
+      throw new Error('The GitHub connection has no API access')
+    const response = await this.fetch(
+      `${this.api}/repos/${name}/statuses/${commitHash(commit)}`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/vnd.github+json',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          ...status,
+          description: status.description.slice(0, DESCRIPTION_LENGTH),
+        }),
+        signal,
+      },
+    )
+    await response.body?.cancel()
+    // An app's token that GitHub no longer takes is not used again.
+    if (response.status === 401) this.installation = undefined
+    return {
+      status: response.status,
+      waitMs: limitMs(response.headers, this.now()),
+    }
   }
 
   /**

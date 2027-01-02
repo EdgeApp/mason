@@ -120,6 +120,8 @@ const HOURLY = [
   'build_publications',
   'build_reservations',
   'builds',
+  'commit_results',
+  'commit_statuses',
   'cloud_machines',
   'cloud_snapshots',
   'device_build_requests',

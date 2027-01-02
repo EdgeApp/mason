@@ -349,6 +349,41 @@ m.workflow('release', {
 | `concurrency` | `{ group: 'branch' \| 'workflow' \| 'project' \| string, cancelPrevious?: boolean }`. One run per group at a time; `cancelPrevious` cancels the older run instead of queueing. Default `{ group: 'branch' }`. |
 | `keep` | Retention: `{ runs?: number, days?: number, artifactDays?: number, stashes?: number }`. `stashes` (default 3) is how many recent runs keep their stashes for restarts. |
 | `failFast` | Cancel running stages when any stage fails. Default `true`. |
+| `commitStatus` | `true` shows each stage's result on the run's commit on GitHub (below). Default `false`. |
+
+### Results on GitHub
+
+With `commitStatus: true` each stage of the workflow is one commit status on
+the run's commit, so it shows on the commit and on its pull request, with a
+link to the run:
+
+```ts fragment
+m.workflow('checks', {
+  triggers: [{ push: true }],
+  commitStatus: true,
+}, (w) => {
+  w.stage('lint', { on: 'linux', run: lint }) // mason/lint
+})
+```
+
+- The status is named `mason/<stage>`. It is `pending` from the run's start,
+  then `success`; `failure` for a stage that failed, timed out or is
+  unstable; or `error` for one that was cancelled, interrupted or skipped.
+  Post stages have none.
+- A run that ends before it has stages, such as one whose setup fails, is the
+  one status `mason/setup`.
+- When several runs have the same commit, the newest one that has or awaits a
+  result shows. A run that is replaced or cancelled leaves the status to the
+  older one.
+- The description is a fixed phrase with the duration. No log text, error or
+  reason goes to GitHub.
+
+The master sends them with its own GitHub connection, so no stage needs a
+token. The connection is a token or a GitHub App that may write commit
+statuses; an SSH key cannot, and the master then says so in its notices. The
+link needs the host's address in Settings. The master keeps to GitHub's
+limits, so a status can come later than the result when many runs end at once
+or GitHub does not answer; it is tried for 24 hours.
 
 ### Triggers
 
