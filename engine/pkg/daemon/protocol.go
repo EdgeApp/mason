@@ -539,6 +539,9 @@ type DeviceInfo struct {
 	// unreachable (it is attached and does not answer) or other. State has
 	// the words.
 	Fault phonestate.Fault `json:"fault,omitempty"`
+	// Passcode is whether a phone that Mason's engine prepares has a
+	// passcode, as it last read it: set, none or unknown.
+	Passcode phonestate.Passcode `json:"passcode,omitempty"`
 	// BootedBy is "daemon" for devices this daemon booted, "external" for
 	// everything else.
 	BootedBy string `json:"bootedBy,omitempty"`
@@ -662,13 +665,24 @@ const (
 
 	PrepStepWDA     = "webdriveragent"
 	PrepStepAddress = "address"
+	// PrepStepRestart is a phone being restarted, or one whose restart
+	// failed; PrepStepConnection one that does not answer; PrepStepUnlock an
+	// Android phone that waits for its first unlock since it booted.
+	PrepStepRestart    = "restart"
+	PrepStepConnection = "connection"
+	PrepStepUnlock     = "unlock"
 )
 
+// StateRestarting is the DeviceInfo.State of a phone that is being
+// restarted.
+const StateRestarting = "restarting"
+
 // DevicePrep is a prepared phone's state: preparing (Step names the step
-// under way), failed (only an iPhone whose WebDriverAgent did not work;
-// Reason says why) or ready (leasable; Reason says why it has no
+// under way), failed (an iPhone whose WebDriverAgent did not work, or a phone
+// whose restart did not bring it back; Reason says why) or ready (leasable; Reason says why it has no
 // Address). RetryAt (RFC 3339) is the next attempt: the WebDriverAgent
-// step of a failed iPhone, the address read of a ready phone without one.
+// step of a failed iPhone, the preparation of another failed phone, the
+// address read of a ready phone without one.
 type DevicePrep struct {
 	State   string `json:"state"`
 	Step    string `json:"step,omitempty"`
@@ -684,7 +698,20 @@ type DevicePrep struct {
 	// of its machine; on every other iPhone of the machine, the reset
 	// alone while the machine drains for it or runs it.
 	Recovery *DeviceRecovery `json:"recovery,omitempty"`
+	// NeedsHand is set while only a person can go on.
+	NeedsHand *NeedsHand `json:"needsHand,omitempty"`
 }
+
+// NeedsHand is what a person must do at the phone, since when (RFC 3339).
+type NeedsHand struct {
+	Reason  string `json:"reason"` // NeedsPasscode
+	Message string `json:"message"`
+	Since   string `json:"since"`
+}
+
+// NeedsPasscode is the NeedsHand.Reason of a phone that waits, or may wait,
+// for its passcode.
+const NeedsPasscode = "passcode"
 
 // DeviceRecovery is an iPhone's USB recovery (USBAttempts made so far in
 // its episode, the last at LastUSBAttemptAt and the next no sooner than
@@ -694,6 +721,75 @@ type DeviceRecovery struct {
 	LastUSBAttemptAt string           `json:"lastUsbAttemptAt,omitempty"`
 	NextUSBAttemptAt string           `json:"nextUsbAttemptAt,omitempty"`
 	CoreDeviceReset  *CoreDeviceReset `json:"coreDeviceReset,omitempty"`
+	// Restart is the phone's last restart, or the one that runs.
+	Restart *PhoneRestart `json:"restart,omitempty"`
+}
+
+// PhoneRestart is a restart of a phone. Seen is what was seen of it, in
+// order: sent, left, returned, prepared. Times are RFC 3339.
+type PhoneRestart struct {
+	// Count is how many restarts Mason made by itself since the phone last
+	// worked for long enough; one that a person asked for is not counted.
+	Count  int    `json:"count"`
+	LastAt string `json:"lastAt"`
+	NextAt string `json:"nextAt,omitempty"` // the next one Mason makes itself
+	By     string `json:"by"`               // RestartByMason or RestartByPerson
+	Why    string `json:"why,omitempty"`
+	// Outcome is RestartOK, RestartFailed or RestartUnsure; absent while the
+	// restart runs.
+	Outcome string   `json:"outcome,omitempty"`
+	Seen    []string `json:"seen,omitempty"`
+}
+
+// PhoneRestart's By and Outcome, and SeenPrepared, the last of its Seen
+// (phonerestart has the others).
+const (
+	RestartByMason  = "mason"
+	RestartByPerson = "person"
+
+	RestartOK     = "ok"
+	RestartFailed = "failed"
+	RestartUnsure = "unsure"
+
+	SeenPrepared = "prepared"
+)
+
+// RestartRequest is the body of POST /v1/devices/{id}/restart.
+type RestartRequest struct {
+	// AllowPasscode restarts a phone that has, or may have, a passcode,
+	// which somebody must then enter on it.
+	AllowPasscode bool `json:"allowPasscode,omitempty"`
+}
+
+// RestartStarted answers it: the phone as its restart begins, and Restart
+// when the caller's lease had a session open.
+type RestartStarted struct {
+	DeviceResult
+	Restart *RestartEffect `json:"restart,omitempty"`
+}
+
+// RestartEffect is what a restart did to its caller's lease.
+type RestartEffect struct {
+	// Reattach says a session was closed; the lease stays.
+	Reattach bool `json:"reattach,omitempty"`
+}
+
+// RestartResult answers GET /v1/devices/{id}/restart.
+type RestartResult struct {
+	Envelope
+	Restart RestartProgress `json:"restart"`
+}
+
+// RestartProgress is the restart that runs, or the last one: why it ended as
+// it did, and what a person must still do.
+type RestartProgress struct {
+	Running   bool       `json:"running"`
+	LastAt    string     `json:"lastAt"`
+	By        string     `json:"by"`
+	Seen      []string   `json:"seen"`
+	Outcome   string     `json:"outcome,omitempty"`
+	Reason    string     `json:"reason,omitempty"`
+	NeedsHand *NeedsHand `json:"needsHand,omitempty"`
 }
 
 // HeldBy values: what holds a device, in a DEVICE_IN_USE refusal's
@@ -710,6 +806,7 @@ const (
 	HeldByProbe           = "probe-hold"
 	HeldByUSBRecovery     = "usb-recovery"
 	HeldByCoreDeviceReset = "coredevice-reset"
+	HeldByRestart         = "restart"
 )
 
 // CoreDeviceReset states (CoreDeviceReset.State).

@@ -45,6 +45,7 @@ type editableDevice struct {
 	Description    string          `json:"description,omitempty"`
 	Capabilities   json.RawMessage `json:"capabilities,omitempty"`
 	LeaseMax       json.RawMessage `json:"leaseMax,omitempty"`
+	AutoRestart    *bool           `json:"autoRestart,omitempty"`
 	TrafficShaping json.RawMessage `json:"trafficShaping,omitempty"`
 }
 
@@ -161,6 +162,11 @@ func formatConfig(file editableConfig) []byte {
 		if len(d.LeaseMax) > 0 {
 			b.WriteString(",\n      \"leaseMax\": ")
 			b.Write(d.LeaseMax)
+		}
+		if d.AutoRestart != nil && !*d.AutoRestart {
+			// On is the default and is left out: an older engine, which
+			// refuses a field it does not know, loads such a config.
+			b.WriteString(",\n      \"autoRestart\": false")
 		}
 		if len(d.TrafficShaping) > 0 {
 			b.WriteString(",\n      \"trafficShaping\": ")

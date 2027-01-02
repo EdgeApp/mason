@@ -207,7 +207,7 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 }
 
 // reservable returns the listed, shared device id names (a phone under a
-// USB recovery hold as it was listed when the hold began), refusing one no
+// restart or a USB recovery hold as it was listed when the hold began), refusing one no
 // reservation can hold: a shut-down AVD and a running emulator (an
 // emulator's serial names whichever AVD runs on that port when the
 // reservation starts) and a cloud device (it goes with the lease that
@@ -221,10 +221,13 @@ func (s *Server) reservable(r *http.Request, id string) (daemon.DeviceInfo, *dae
 	}
 	d, listed := s.Registry().Lookup(id)
 	if !listed {
-		// A phone under a USB recovery hold is off usbmux for part of
+		// A phone under a restart or a USB recovery hold is away for part of
 		// it: in use, not gone. It is reserved as it was listed when the
 		// hold began, and a start now gets the hold's 409.
-		if d, listed = s.usbHeldDevice(id); !listed {
+		if d, listed = s.Away(id); !listed {
+			d, listed = s.usbHeldDevice(id)
+		}
+		if !listed {
 			return daemon.DeviceInfo{}, daemon.Errorf(daemon.CodeDeviceNotFound, "device %s is not listed on hub %s", id, s.HubName())
 		}
 	}

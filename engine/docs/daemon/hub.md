@@ -188,8 +188,8 @@ Each listing entry of a prepared phone carries `prep` and `address`:
 
 | `prep.state` | Leasable | |
 | --- | --- | --- |
-| `preparing` | No: 409 `device <id> is preparing (<step>; no lease holds it)` | `step` is `webdriveragent` or `address` |
-| `failed` | No: 409 `device <id> is not ready (no lease holds it): <reason>` | Only an iPhone whose WebDriverAgent did not work with the configured team; retried every 5 minutes, when it reconnects, and when masond's WebDriverAgent build for the node is done; a USB iPhone failing on its destination is re-enumerated (USB recovery, below) |
+| `preparing` | No: 409 `device <id> is preparing (<step>; no lease holds it)` | `step` is `webdriveragent` or `address`, or `restart` while the phone restarts (409 `device <id> is restarting`) |
+| `failed` | No: 409 `device <id> is not ready (no lease holds it): <reason>` | A phone that a restart did not bring back (`step` `restart`, `connection` or `unlock`, [below](#restarting-a-phone-by-hand)), retried every 5 minutes, or an iPhone whose WebDriverAgent did not work with the configured team (`step` `webdriveragent`); retried every 5 minutes, when it reconnects, and when masond's WebDriverAgent build for the node is done; a USB iPhone failing on its destination is re-enumerated (USB recovery, below) |
 | `ready` | Yes | Without an `address`, the reason says why; the address is read again every 5 minutes |
 
 `prep.since` (RFC 3339) is when the phone entered its state: for
@@ -211,6 +211,7 @@ when it began in `details.since` where the engine knows:
 | `probe-hold` | A read of the phone's address | When the read took the phone |
 | `usb-recovery` | A USB recovery (below) | When the recovery took the phone |
 | `coredevice-reset` | The machine's CoreDevice reset (below; `details.coreDeviceReset`) | When the reset started, or the drain's `drainAt` |
+| `restart` | A restart of the phone ([below](#restarting-a-phone-by-hand)), also for the holder of its lease | When the restart began |
 
 Only `lease` and `reservation` are a holder's: the other refusals say "no
 lease holds it" in their message, so a client tells a phone that is not
@@ -691,7 +692,9 @@ ready, or had its attach mark cleared`.
 **Mock devices.** `MAESTRO_D_MOCK_DEVICE_PROPS` may give a mock an
 `address` (listed with `source` `mock`) and a fixed `prep`
 (`{"state": "failed", "step": "webdriveragent", "reason": "…"}`), which the
-lease gate applies as to a phone. A mock is never prepared or read.
+lease gate applies as to a phone. A mock is never prepared or read. With
+`"restart": "ok"` (or `failed`, `unsure`) a restart of it ends so at once;
+without, it cannot be restarted.
 
 ### A phone that does not answer
 
@@ -712,6 +715,70 @@ changes, or when a phone leaves the listings or returns. A phone is
 forgotten 90 days after it left, unless `config.json` lists it. A file that
 cannot be read is set aside as `restarts.json.unreadable`, and each phone's
 name is learnt again once it works. A phone never seen working has none.
+
+### Restarting a phone by hand
+
+[`POST /v1/devices/{id}/restart`](rest.md#post-v1devicesidrestart) restarts a
+physical iPhone, iPad or Android phone that the engine prepares, for the holder
+of its lease or, when nobody has it, a caller with `testDevices.manage`.
+
+- An iPhone is asked by `devicectl device reboot` and, when that cannot reach
+  it, through its diagnostics relay; an Android phone by `adb reboot`. Each gets
+  30 s, and all of them a minute.
+- The engine then looks at usbmux's or adb's list once a second for that phone
+  alone. A phone that has not left within 90 s is `failed` with `it took the
+  command and did not restart`; one that is not back 5 minutes after the
+  command, with what it lacked.
+- Back, it is prepared next, ahead of every phone that waits for its platform's
+  lane, and never beside the one that has it. After 4 minutes in that line the
+  restart ends `unsure`, `it is back; its preparation still waits behind other
+  phones`: an idle phone is prepared when its turn comes, and a leased one is
+  its holder's again.
+
+Only a phone that was prepared again ends `ok`. An iPhone on a node with no
+Apple team ends `ok` too, without `prepared` in `seen` and with the reason, as
+nothing is prepared on it.
+
+Meanwhile the phone is listed `"state": "restarting"`, `"ready": false`, with
+`prep` `preparing` at step `restart`, also while nothing sees it, and nothing
+else touches it: no lease of it is granted, no preparation, read, wake, USB
+recovery or CoreDevice reset runs, and its absence ends nothing that the hub
+follows of it. The holder keeps the lease, its end and its forwards. Its session
+is closed first, and its commands are `DEVICE_IN_USE`, `heldBy` `restart`, until
+the restart ends. A lease that ends meanwhile is released as ever. The phone can
+be reserved, and a reservation whose start comes during the restart waits for
+it.
+
+`prep.recovery.restart` has the last restart: `lastAt`, `by` (`person` or
+`mason`), `why`, `outcome` (absent while it runs), `seen`, and `count`, how many
+Mason made by itself. It is kept in `restarts.json`. An engine that stops during a
+restart leaves it `unsure`, `the engine stopped during it`, and the next one
+prepares the phone as it does any other. Each restart and each refusal is a
+record in the command log, kind `command`, name `restartDevice`, and the
+engine's log has a `restart <id>: …` line for each step.
+
+**A phone that needs a person.** `prep.needsHand` is `{"reason": "passcode",
+"message", "since"}` while only somebody at the phone can go on:
+
+- An Android phone that waits for its first unlock since it booted lets nobody
+  drive it. The engine asks a phone that is back whether it is unlocked, and
+  gives it 30 s. One that is still locked is `failed` at step `unlock`, `waits for
+  its first unlock`, and its restart `unsure`. Nothing prepares it until it
+  says that it is unlocked, neither a Retry nor a new engine. It is asked every
+  30 s, and is prepared at once then.
+- A phone that left and did not come back to work, and that has or may have a
+  passcode, `it may be waiting for its passcode`. Its next preparation that works
+  clears that.
+
+#### Passcodes
+
+So that a phone is not restarted into a passcode that nobody is there to enter,
+each phone's `passcode` is known beforehand: `set`, `none` or `unknown`. It is
+read from a phone that is `ready` and idle, within about a minute of each lease
+or attach of it, and once a day. An Android phone says it in `dumpsys
+lock_settings`. An iPhone says only that it has one: without one it is
+`unknown`. A reading that fails leaves the last one, and a restart asked for
+before the next reading goes by the last one.
 
 ## Discovery and membership
 

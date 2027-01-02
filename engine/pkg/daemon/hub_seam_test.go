@@ -47,6 +47,9 @@ func (h *recordingHub) Gate(mode LeaseMode, next http.HandlerFunc) http.HandlerF
 	}
 }
 func (h *recordingHub) Discovered([]DeviceInfo, bool) {}
+func (h *recordingHub) Away(id string) (DeviceInfo, bool) {
+	return DeviceInfo{ID: id, State: StateRestarting}, id == "away"
+}
 func (h *recordingHub) Visible(r *http.Request, devices []DeviceInfo) []DeviceInfo {
 	h.visible++
 	if !CallerFrom(r.Context()).Remote {
@@ -114,6 +117,13 @@ func TestHubSeam(t *testing.T) {
 	h.reject = false
 	if w := request(local, "GET /v1/devices/first"); w.Code != 200 || h.completed != 1 {
 		t.Fatalf("gate completion: %d, completed %d", w.Code, h.completed)
+	}
+	// A device that only the hub still knows of.
+	if w := request(local, "GET /v1/devices/away"); w.Code != 200 || !strings.Contains(w.Body.String(), `"restarting"`) {
+		t.Fatalf("a device the hub has away: %d %s", w.Code, w.Body)
+	}
+	if w := request(local, "GET /v1/devices/gone"); w.Code != 404 {
+		t.Fatalf("a device nobody knows: %d %s", w.Code, w.Body)
 	}
 	s.Events().Publish(Event{Type: "test"})
 	s.Shutdown("test")

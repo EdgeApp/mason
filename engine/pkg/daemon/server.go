@@ -201,6 +201,10 @@ type Server struct {
 	reportUsers map[string]*reportUse
 	// attaching serialises concurrent attach calls for the same device.
 	attaching map[string]chan struct{}
+	// barred are the devices that take no attach for now, and flights the
+	// attaches under way (attachbar.go).
+	barred  map[string]*attachBar
+	flights map[string]*attachFlight
 
 	startedAt    time.Time
 	shuttingDown atomic.Bool
@@ -239,6 +243,8 @@ func New(cfg Config, deps Deps) *Server {
 		idemGrace:      idemGrace,
 		attached:       map[string]*attached{},
 		attaching:      map[string]chan struct{}{},
+		barred:         map[string]*attachBar{},
+		flights:        map[string]*attachFlight{},
 		done:           make(chan struct{}),
 	}
 	// The providers start as Deps.Providers (the same map, which tests
@@ -926,6 +932,9 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetDevice(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	info, ok := s.registry.Lookup(id)
+	if !ok && s.cfg.Hub != nil {
+		info, ok = s.cfg.Hub.Away(id)
+	}
 	if !ok {
 		WriteError(w, Errorf(CodeDeviceNotFound, "device %s not found", id))
 		return
@@ -1183,6 +1192,10 @@ func (s *Server) AttachDevice(ctx context.Context, id string, cfg *AttachConfig)
 func (s *Server) ensureAttached(ctx context.Context, id string, cfg *AttachConfig) (*attached, bool, *Error) {
 	for {
 		s.mu.Lock()
+		if e := s.barredLocked(id, cfg); e != nil {
+			s.mu.Unlock()
+			return nil, false, e
+		}
 		if a := s.attached[id]; a != nil {
 			s.mu.Unlock()
 			if a.lease != leaseEnded(ctx) {
@@ -1207,6 +1220,7 @@ func (s *Server) ensureAttached(ctx context.Context, id string, cfg *AttachConfi
 		}
 		ch := make(chan struct{})
 		s.attaching[id] = ch
+		actx, flight := s.takeOffLocked(ctx, id, cfg)
 		s.mu.Unlock()
 
 		// A cloud device's install restarts the driver an attach adopts:
@@ -1218,10 +1232,15 @@ func (s *Server) ensureAttached(ctx context.Context, id string, cfg *AttachConfi
 			unlockInstall = rd.installMu.Unlock
 		}
 		s.idle.Hold()
-		a, e := s.attachDevice(ctx, id, *cfg)
+		a, e := s.attachDevice(actx, id, *cfg)
 		s.idle.Release()
 
 		s.mu.Lock()
+		if s.landLocked(id, flight) {
+			s.mu.Unlock()
+			unlockInstall()
+			return nil, false, s.turnBack(id, flight, a)
+		}
 		delete(s.attaching, id)
 		close(ch)
 		if e == nil {

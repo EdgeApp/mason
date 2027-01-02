@@ -34,6 +34,12 @@ package hubd
 //     (failAttachLocked, attachCannotWorkLocked), also while a run is on the
 //     phone. Kept for any other failure, and for a device that is not shared.
 //
+//   - a restart of a phone ends (endRestart) with the phone not back, and a
+//     phone that waits for its first unlock is asked (unlockAnswered): failed,
+//     at the restart's step. That iPhone's next record in use is failed as well;
+//     an Android phone's only while it is locked. A restart whose preparation ran is that
+//     preparation's answer, and one that gave it up keeps the last.
+//
 // A lease or a hold ends:
 //   - a lease, released, expired, its own attach failed, or its device
 //     stopped (endLeaseLocked, teardownHold): kept, and acted on: a ready
@@ -227,6 +233,9 @@ func (p *preparer) inUseLocked(id string, rec *prepState, why string) {
 	}
 	delete(p.cd.marks, id)
 	switch {
+	case p.s.restarts.of(id).ReadLocked:
+		p.failUnlockLocked(id, rec, now)
+		p.s.saveFacts()
 	case rec.platform == "ios" && last.State == daemon.PrepFailed:
 		at := last.FailedAt
 		if at.IsZero() {

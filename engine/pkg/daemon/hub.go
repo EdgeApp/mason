@@ -20,6 +20,9 @@ type Hub interface {
 	// Discovered is given what each live discovery behind GET /v1/devices
 	// found; complete says it is the host's whole listing.
 	Discovered(devs []DeviceInfo, complete bool)
+	// Away is device id as the hub lists it while nothing else here can see
+	// it: a phone it is restarting.
+	Away(id string) (DeviceInfo, bool)
 	EventsHandler(http.ResponseWriter, *http.Request)
 	CheckBoot(*http.Request, BootRequest) *Error
 	VerifyBinding(context.Context, string) *Error
