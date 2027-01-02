@@ -2306,7 +2306,6 @@ describe('Test devices → Nodes', () => {
               macosPassword: { set: true },
             },
           },
-          shaping: { ROUTER_TOKEN: { set: true } },
           ai: {},
         },
         ...extra,
@@ -2384,15 +2383,15 @@ describe('Test devices → Nodes', () => {
     fireEvent.change(within(iphone).getByLabelText(/^Lease maximum/), {
       target: { value: '20' },
     })
-    // Custom calls name the shaping secrets; None sends no shaping.
-    fireEvent.change(within(iphone).getByLabelText(/^Traffic shaping/), {
-      target: { value: 'custom' },
-    })
-    within(iphone).getByText(/\{\{secret:ROUTER_TOKEN\}\}/)
-    fireEvent.change(within(iphone).getByLabelText(/^Traffic shaping/), {
-      target: { value: 'none' },
-    })
-    assert.equal(within(iphone).queryByLabelText(/^Custom calls/), null)
+    // Shaped through a conditioner or not at all; None sends no shaping.
+    assert.deepEqual(
+      [
+        ...(
+          within(iphone).getByLabelText(/^Traffic shaping/) as HTMLSelectElement
+        ).options,
+      ].map((option) => option.textContent),
+      ['None', 'UDM conditioner'],
+    )
     const screenBox = within(sheet).getByRole('checkbox', {
       name: 'Share this node’s screen',
     })
@@ -3185,14 +3184,10 @@ describe('Test devices → Nodes', () => {
     })
   })
 
-  it('chooses a device’s traffic shaping: a paired UDM conditioner, custom calls, or none; an unpaired id must change before it saves', async () => {
+  it('chooses a device’s traffic shaping: a paired UDM conditioner or none; an unpaired id must change before it saves', async () => {
     const puts: Array<{
       devices: Array<{ id: string; shaping?: unknown }>
     }> = []
-    const calls = {
-      setTrafficShape: { method: 'POST', url: 'https://shaper/set' },
-      resetTrafficShape: { method: 'POST', url: 'https://shaper/reset' },
-    }
     const stored = workerView({
       shared: [
         {
@@ -3208,7 +3203,6 @@ describe('Test devices → Nodes', () => {
           id: 'u-1',
           name: 'iPhone',
           description: '',
-          shaping: calls,
           unshareAfterLease: false,
           createdAt: 1,
           updatedAt: 1,
@@ -3240,7 +3234,7 @@ describe('Test devices → Nodes', () => {
       'PUT /api/v2/nodes/fp-w1/devices': (_url: string, init: RequestInit) => {
         puts.push(JSON.parse(String(init.body)))
         // The master stores what was saved.
-        stored.shared[0]!.shaping = { conditioner: 7 }
+        for (const device of stored.shared) device.shaping = { conditioner: 7 }
         delete stored.deviceNotices
         return new Response(JSON.stringify(stored))
       },
@@ -3262,40 +3256,39 @@ describe('Test devices → Nodes', () => {
     within(pixel).getByRole('option', { name: 'Conditioner 9 is not paired' })
     within(pixel).getByText(/Conditioner 9 is not paired; pick another/)
     within(pixel).getByText('conditioner 9 is not paired')
+    // Save is grey until something differs.
+    fireEvent.change(within(pixel).getByLabelText(/^Description/), {
+      target: { value: 'Shelf' },
+    })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await within(pixel).findByText(
+      'Conditioner 9 is not paired; pick another, or None.',
+    )
     assert.equal(puts.length, 0)
     fireEvent.change(picker, { target: { value: '7' } })
     await choose(sheet, 'iPhone')
     const iphone = within(sheet).getByRole('group', { name: 'iPhone' })
-    assert.equal(
-      (within(iphone).getByLabelText(/^Traffic shaping/) as HTMLSelectElement)
-        .value,
-      'custom',
-    )
-    assert.deepEqual(
-      JSON.parse(
-        (within(iphone).getByLabelText(/^Custom calls/) as HTMLTextAreaElement)
-          .value,
-      ),
-      calls,
-    )
+    const shaping = within(iphone).getByLabelText(
+      /^Traffic shaping/,
+    ) as HTMLSelectElement
+    assert.equal(shaping.value, 'none')
+    // A conditioner choice with none picked is refused.
+    fireEvent.change(shaping, { target: { value: 'conditioner' } })
+    within(iphone).getByRole('option', { name: 'Pick a conditioner' })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
+    await within(iphone).findByText('Pick a paired conditioner.')
+    assert.equal(puts.length, 0)
+    fireEvent.change(within(iphone).getByLabelText(/^Conditioner/), {
+      target: { value: '7' },
+    })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
     await until(() => puts.length === 1, 'the PUT')
     assert.deepEqual(
       puts[0]!.devices.map((device) => device.shaping),
-      [{ conditioner: 7 }, calls],
+      [{ conditioner: 7 }, { conditioner: 7 }],
     )
-    // A conditioner choice with none picked is refused; None sends nothing.
-    fireEvent.change(within(iphone).getByLabelText(/^Traffic shaping/), {
-      target: { value: 'conditioner' },
-    })
-    within(iphone).getByRole('option', { name: 'Pick a conditioner' })
-    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
-    await within(iphone).findByText('Pick a paired conditioner.')
-    fireEvent.change(within(iphone).getByLabelText(/^Traffic shaping/), {
-      target: { value: 'none' },
-    })
+    // None sends no shaping.
+    fireEvent.change(shaping, { target: { value: 'none' } })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
     await until(() => puts.length === 2, 'the second PUT')
     assert.equal(puts[1]!.devices[1]!.shaping, undefined)
@@ -3336,7 +3329,9 @@ describe('Test devices → Nodes', () => {
       }),
       'PUT /api/v2/nodes/fp-w1/devices': {
         status: 400,
-        body: { error: 'shaping names an unknown secret NOPE' },
+        body: {
+          error: 'Conditioner 4 is not paired; pick a paired conditioner',
+        },
       },
     })
     await screen.findByText('config.json is not writable')
@@ -3348,7 +3343,9 @@ describe('Test devices → Nodes', () => {
       target: { value: '/usr/bin/adb' },
     })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }))
-    await within(sheet).findByText('shaping names an unknown secret NOPE')
+    await within(sheet).findByText(
+      'Conditioner 4 is not paired; pick a paired conditioner',
+    )
   })
 
   /** w1's editor with an iPhone and an Android that report their model and OS, a shared device not found now, and a capture permission. */
@@ -3688,15 +3685,15 @@ describe('Test devices → Nodes', () => {
     assert.equal(panel(), kept)
   })
 
-  it('puts the conditioner and the custom calls in Reveals as Traffic shaping changes', async () => {
+  it('puts the conditioner in a Reveal as Traffic shaping changes', async () => {
     const sheet = await editorOf()
     fireEvent.click(optionOf(sheet, 'Pixel 8'))
     const group = within(detail(sheet)).getByRole('group', { name: 'Pixel 8' })
     const reveals = (): Element[] => [
       ...group.querySelectorAll(':scope > .m-grow'),
     ]
-    assert.equal(reveals().length, 2)
-    assert.ok(reveals().every((grow) => !grow.hasAttribute('data-open')))
+    assert.equal(reveals().length, 1)
+    assert.ok(!reveals()[0]!.hasAttribute('data-open'))
     fireEvent.change(within(group).getByLabelText(/^Traffic shaping/), {
       target: { value: 'conditioner' },
     })
@@ -3704,12 +3701,9 @@ describe('Test devices → Nodes', () => {
     assert.ok(conditioner.closest('.m-grow')!.hasAttribute('data-open'))
     assert.equal(conditioner.closest('.m-grow'), reveals()[0])
     fireEvent.change(within(group).getByLabelText(/^Traffic shaping/), {
-      target: { value: 'custom' },
+      target: { value: 'none' },
     })
-    const custom = within(group).getByLabelText(/^Custom calls/)
-    assert.equal(custom.closest('.m-grow'), reveals()[1])
-    assert.ok(reveals()[1]!.hasAttribute('data-open'))
-    assert.equal(within(group).queryByLabelText(/^Conditioner/), null)
+    assert.ok(!reveals()[0]!.hasAttribute('data-open'))
   })
 
   it('reads each line’s shared devices and browsers: 1 shared browser, 0 shared browsers, and the plural', async () => {

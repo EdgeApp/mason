@@ -81,6 +81,7 @@ const mode = (file: string): number => statSync(file).mode & 0o777
 const json = (file: string): Record<string, unknown> =>
   JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
 
+/** Calls of a device's own, as a master of Mason 2.19 or earlier pushes them. */
 const SHAPING = {
   setTrafficShape: {
     method: 'POST',
@@ -232,7 +233,6 @@ describe("A node's device configuration", function () {
             name: 'Bench A',
             description: 'Left shelf',
             capabilities: { camera: true },
-            shaping: SHAPING,
             leaseMaxSeconds: 1800,
             offered: true,
           },
@@ -247,7 +247,6 @@ describe("A node's device configuration", function () {
         },
         secrets: {
           screen: { vncPassword: 'vnc-pw', macosPassword: 'mac-pw' },
-          shaping: { ROUTER_TOKEN: 'router-secret' },
           ai: { jev: 'jev-key', anthropic: 'anthropic-key' },
         },
       }),
@@ -259,7 +258,6 @@ describe("A node's device configuration", function () {
     assert.equal(mode(secrets), 0o700)
     for (const file of [
       configFile,
-      path.join(secrets, 'shaping.json'),
       path.join(secrets, 'jev.key'),
       path.join(secrets, 'anthropic.key'),
       path.join(h.home, 'computer.json'),
@@ -273,7 +271,6 @@ describe("A node's device configuration", function () {
           name: 'Bench A',
           description: 'Left shelf',
           capabilities: { camera: true },
-          trafficShaping: SHAPING,
           leaseMax: '1800s',
         },
         { id: 'mac', name: 'Screen' },
@@ -283,7 +280,6 @@ describe("A node's device configuration", function () {
         reservationLead: '86400s',
         wda: { teamId: 'ABCDE12345', bundleId: 'test.mason.wda' },
       },
-      secretsFile: path.join(secrets, 'shaping.json'),
       installApp: { allowHosts: ['builds.example.test'] },
       ai: {
         jevKeyFile: path.join(secrets, 'jev.key'),
@@ -291,9 +287,8 @@ describe("A node's device configuration", function () {
         maxBudgetUsdPerCall: 0.5,
       },
     })
-    assert.deepEqual(json(path.join(secrets, 'shaping.json')), {
-      ROUTER_TOKEN: 'router-secret',
-    })
+    // No device on a conditioner: no relay token to hold.
+    assert(!existsSync(path.join(secrets, 'shaping.json')))
     assert.equal(readFileSync(path.join(secrets, 'jev.key'), 'utf8'), 'jev-key')
     assert.deepEqual(json(path.join(h.home, 'computer.json')), {
       vncPassword: 'vnc-pw',
@@ -303,10 +298,10 @@ describe("A node's device configuration", function () {
       path.join(testDevicesDir(h.dir), 'state.json'),
       'utf8',
     )
-    for (const secret of ['vnc-pw', 'mac-pw', 'router-secret', 'jev-key'])
+    for (const secret of ['vnc-pw', 'mac-pw', 'jev-key'])
       assert(!state.includes(secret), secret)
     // config.json names the secrets and holds none of them.
-    assert(!readFileSync(configFile, 'utf8').includes('router-secret'))
+    assert(!readFileSync(configFile, 'utf8').includes('jev-key"'))
 
     // A budget and no keys (AI checks off): no ai block; the files that
     // were not sent are dropped.
@@ -320,7 +315,7 @@ describe("A node's device configuration", function () {
       hubDevices: [{ id: 'w-1' }],
       engine: { leaseMax: '28800s', reservationLead: '86400s' },
     })
-    for (const file of ['shaping.json', 'jev.key', 'anthropic.key'])
+    for (const file of ['jev.key', 'anthropic.key'])
       assert(!existsSync(path.join(secrets, file)), file)
     // The screen is no longer shared: the computer.json masond wrote goes.
     assert(!existsSync(path.join(h.home, 'computer.json')))
@@ -1359,11 +1354,11 @@ describe("A node's device configuration", function () {
     await h.node.apply(
       config(1, {
         devices: [
-          { id: 'w-1', shaping: SHAPING, offered: true },
+          { id: 'w-1', offered: true },
           { id: 'mac', offered: true },
         ],
         secrets: {
-          shaping: { ROUTER_TOKEN: 'router-secret' },
+          ai: { jev: 'jev-key' },
           screen: { vncPassword: 'v', macosPassword: 'm' },
         },
       }),
@@ -1584,20 +1579,33 @@ describe("A node's device configuration", function () {
       )
     })
 
-    it('writes conditioners.json at 0600 apart from shaping.json, which holds CONDITIONER_RELAY over a pushed one and still reads as names to strings', async () => {
+    /** A push of Mason 2.19's master: custom calls and the secrets they name beside a conditioner's device. */
+    const olderPush = (
+      revision: number,
+      devices: unknown[],
+    ): TestDevicesConfig =>
+      config(revision, {
+        devices: devices as TestDevicesConfig['devices'],
+        secrets: {
+          shaping: { ROUTER_TOKEN: 'router', [RELAY_SECRET]: 'pushed' },
+          conditioners: { '7': CONDITIONER },
+        } as TestDevicesConfig['secrets'],
+      })
+
+    it('writes conditioners.json at 0600 apart from shaping.json, which holds CONDITIONER_RELAY alone, and shares a device pushed with custom calls without them', async () => {
       const relay = { port: 41000, token: 'first-token' }
       const h = await harness('relay', { relay: () => relay })
       await h.node.apply(
-        config(1, {
-          devices: [
-            { id: 'w-1', shaping: { conditioner: 7 }, offered: true },
-            { id: 'w-2', shaping: SHAPING, offered: true },
-          ],
-          secrets: {
-            shaping: { ROUTER_TOKEN: 'router', [RELAY_SECRET]: 'pushed' },
-            conditioners: { '7': CONDITIONER },
-          },
-        }),
+        olderPush(1, [
+          { id: 'w-1', shaping: { conditioner: 7 }, offered: true },
+          { id: 'w-2', shaping: SHAPING, offered: true },
+        ]),
+      )
+      assert(
+        h.lines.some((line) =>
+          /shared without shaping, .*no longer supported: w-2$/.test(line),
+        ),
+        h.lines.join('\n'),
       )
       const secretsDir = path.join(h.dir, 'test-secrets')
       const conditioners = path.join(secretsDir, 'conditioners.json')
@@ -1606,10 +1614,7 @@ describe("A node's device configuration", function () {
       assert.deepEqual(h.node.conditioners(), { '7': CONDITIONER })
       const shaping = path.join(secretsDir, 'shaping.json')
       assert.equal(mode(shaping), 0o600)
-      assert.deepEqual(json(shaping), {
-        ROUTER_TOKEN: 'router',
-        [RELAY_SECRET]: 'first-token',
-      })
+      assert.deepEqual(json(shaping), { [RELAY_SECRET]: 'first-token' })
       const written = json(path.join(h.home, 'config.json'))
       assert.equal(written.secretsFile, shaping)
       assert.doesNotMatch(
@@ -1627,17 +1632,15 @@ describe("A node's device configuration", function () {
         hub[0]!.trafficShaping!.setTrafficShape.url,
         'http://127.0.0.1:41000/conditioners/7/devices/${deviceId}/shape',
       )
-      // The engine lists the relay's device shapeable only with an address;
-      // a device's own calls carry no such marker.
+      // The engine lists the relay's device shapeable only with an address.
       assert.equal(hub[0]!.trafficShaping!.needsAddress, true)
-      assert.deepEqual(hub[1]!.trafficShaping, SHAPING)
-      assert.equal('needsAddress' in hub[1]!.trafficShaping!, false)
+      assert.deepEqual(hub[1], { id: 'w-2' })
       assert.equal(h.node.conditionerOf('w-1'), 7)
       assert.equal(h.node.conditionerOf('w-2'), undefined)
       // state.json keeps no secret.
       assert.doesNotMatch(
         readFileSync(path.join(testDevicesDir(h.dir), 'state.json'), 'utf8'),
-        /node-key|first-token|router/,
+        /node-key|first-token|router|TrafficShape/,
       )
       // A push without conditioner devices removes both.
       await h.node.apply(config(2, { devices: [{ id: 'w-1', offered: true }] }))
@@ -1652,14 +1655,20 @@ describe("A node's device configuration", function () {
       await h.node.apply(
         config(1, {
           devices: [{ id: 'w-1', shaping: { conditioner: 7 }, offered: true }],
-          secrets: {
-            shaping: { ROUTER_TOKEN: 'router' },
-            conditioners: { '7': CONDITIONER },
-          },
+          secrets: { conditioners: { '7': CONDITIONER } },
         }),
       )
       h.node.stop()
       await h.engine.stop()
+      // As Mason 2.19 left it: a pushed shaping secret beside the token.
+      writeFileSync(
+        path.join(h.dir, 'test-secrets', 'shaping.json'),
+        JSON.stringify({
+          ROUTER_TOKEN: 'router',
+          [RELAY_SECRET]: 'first-token',
+        }),
+        { mode: 0o600 },
+      )
       const next = { port: 42000, token: 'second-token' }
       const again = new TestDevicesNode({
         dir: h.dir,
@@ -1673,7 +1682,6 @@ describe("A node's device configuration", function () {
       again.start()
       const secretsDir = path.join(h.dir, 'test-secrets')
       assert.deepEqual(json(path.join(secretsDir, 'shaping.json')), {
-        ROUTER_TOKEN: 'router',
         [RELAY_SECRET]: 'second-token',
       })
       assert.equal(mode(path.join(secretsDir, 'shaping.json')), 0o600)
@@ -1699,6 +1707,132 @@ describe("A node's device configuration", function () {
       })
       third.stop()
     })
+
+    it('a start over the state of Mason 2.19 with custom calls alone removes its shaping.json and shares the device without them', async () => {
+      const relay = { port: 41000, token: 'token-a' }
+      const h = await harness('older-state', { relay: () => relay })
+      await h.node.apply(
+        config(1, { devices: [{ id: 'w-1', name: 'Bench A', offered: true }] }),
+      )
+      h.node.stop()
+      await h.engine.stop()
+      const statePath = path.join(testDevicesDir(h.dir), 'state.json')
+      const state = json(statePath) as {
+        devices: Array<Record<string, unknown>>
+        secretFiles: { shaping: boolean }
+      }
+      state.devices[0]!.shaping = SHAPING
+      state.secretFiles.shaping = true
+      writeFileSync(statePath, JSON.stringify(state), { mode: 0o600 })
+      const shaping = path.join(h.dir, 'test-secrets', 'shaping.json')
+      writeFileSync(shaping, JSON.stringify({ ROUTER_TOKEN: 'router' }), {
+        mode: 0o600,
+      })
+      const lines: string[] = []
+      const again = new TestDevicesNode({
+        dir: h.dir,
+        engine: (): EngineSupervisor => h.engine,
+        report: (): boolean => true,
+        log: (line): void => {
+          lines.push(line)
+        },
+        relay: (): RelayEndpoint => relay,
+      })
+      again.start()
+      assert(!existsSync(shaping))
+      const kept = json(statePath) as typeof state
+      assert.equal(kept.secretFiles.shaping, false)
+      assert.deepEqual(kept.devices, [
+        { id: 'w-1', name: 'Bench A', offered: true },
+      ])
+      assert(
+        lines.some((line) => /shared without shaping, .*: w-1$/.test(line)),
+        lines.join('\n'),
+      )
+      const written = json(path.join(h.home, 'config.json'))
+      assert.deepEqual(written.hubDevices, [{ id: 'w-1', name: 'Bench A' }])
+      assert.equal(written.secretsFile, undefined)
+      again.stop()
+    })
+
+    for (const applied of [false, true])
+      it(`the seed of Mason 2.19 loses its calls at a start, and its answer names each device (${applied ? 'applied as revision 0' : 'not applied yet'})`, async () => {
+        const h = await harness(`older-seed-${applied}`, {
+          start: false,
+          seed: {
+            source: 'maestro-d',
+            shareLocal: false,
+            devices: [
+              { id: 'w-1', description: 'Shelf', shaping: SHAPING },
+              { id: 'w-2' },
+            ] as TestDevicesSeed['devices'],
+            installAppHosts: [],
+            skipped: ['--allow-remote-shell'],
+          },
+        })
+        const dir = testDevicesDir(h.dir)
+        const statePath = path.join(dir, 'state.json')
+        if (applied)
+          writeFileSync(
+            statePath,
+            JSON.stringify({
+              revision: 0,
+              appliedAt: 1,
+              devices: [
+                {
+                  id: 'w-1',
+                  description: 'Shelf',
+                  shaping: SHAPING,
+                  offered: true,
+                },
+                { id: 'w-2', offered: true },
+              ],
+              engine: {
+                leaseMaxSeconds: 28800,
+                reservationLeadSeconds: 86400,
+                installAppHosts: [],
+              },
+              secretFiles: { shaping: false, jev: false, anthropic: false },
+            }),
+            { mode: 0o600 },
+          )
+        const lines: string[] = []
+        const start = (): TestDevicesNode => {
+          const node = new TestDevicesNode({
+            dir: h.dir,
+            engine: (): EngineSupervisor => h.engine,
+            report: (): boolean => true,
+            log: (line): void => {
+              lines.push(line)
+            },
+          })
+          node.start()
+          return node
+        }
+        const node = start()
+        const answer = await node.seedAnswer()
+        const skipped = ['--allow-remote-shell', 'trafficShaping of w-1']
+        assert.deepEqual(answer.seed?.skipped, skipped)
+        assert.deepEqual(answer.seed?.devices, answer.devices)
+        assert.deepEqual(answer.devices, [
+          { id: 'w-1', description: 'Shelf' },
+          { id: 'w-2' },
+        ])
+        const named = (): number =>
+          lines.filter((line) => /without shaping, .*: w-1$/.test(line)).length
+        assert.equal(named(), 1, lines.join('\n'))
+        for (const file of ['seed.json', ...(applied ? ['state.json'] : [])])
+          assert.doesNotMatch(
+            readFileSync(path.join(dir, file), 'utf8'),
+            /TrafficShape/,
+          )
+        await node.stop()
+        // The next start finds nothing to take out, or to say.
+        const next = start()
+        assert.deepEqual((await next.seedAnswer()).seed?.skipped, skipped)
+        assert.equal(named(), 1)
+        await next.stop()
+      })
 
     it('a state written without a shaping file gets one at start once a device uses the relay', async () => {
       const relay = { port: 41000, token: 'token-a' }

@@ -69,6 +69,17 @@
   overflow-wrap: anywhere;
 }
 
+/* A list's empty line, in its Reveal. */
+.m-settings__none {
+  margin: 0;
+}
+
+/* Screens and AI keys: rows in Reveals and swaps, ruled between: the rule
+   goes with its row. */
+.m-settings__secrets > li + li .m-list__row {
+  border-top: 1px solid var(--m-border-subtle);
+}
+
 /* GitHub: the three ways, as a choice. */
 .m-settings__choice {
   display: block;

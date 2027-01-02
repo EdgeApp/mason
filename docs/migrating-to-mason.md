@@ -174,7 +174,8 @@ MASON_DAEMON=my-tests mason daemon stop
 ```
 
 On a masond node, the computer device's credentials come from the
-master's test secrets, not a local file.
+master, where **Settings → Screens and AI keys** sets them, not from a
+local file.
 
 ## 6. The JavaScript client
 
@@ -408,7 +409,7 @@ with its key. See [Test machines and the SSH relay](api.md#20-test-machines-and-
 | Mesh: device ids | A device through a target is `<device>@<mesh name>` | `mason nodes mesh-name` renames a member; `masond <role> --mesh-port` (default 9330) |
 | Mesh: versions | Members link whatever their Mason versions; a node on 2.17 or earlier refuses a member of another major version or more than one minor version away | None: the master upgrades its workers and hosts. A host without an updater is named, with the command to run on it, by `mason cluster check` |
 | Dashboard: the page | The dashboard at `https://<host>:9400/` is gone, with the hub's flag and environment variable that set its port | The Test devices page at `/test-devices` on the master and the host |
-| Device configuration: sharing | A hub's `config.json` (shared devices, names, capabilities, shaping, lease limits, `installApp.allowHosts`) is not read; `/v1/config/devices` answers 404 | Test devices → Nodes on the master (`GET`, `PUT` and `DELETE /api/v2/nodes/<fingerprint>/devices`, `testDevices.manage`); an upgraded node seeds its configuration from its old hub's sharing once |
+| Device configuration: sharing | A hub's `config.json` (shared devices, names, capabilities, shaping, lease limits, `installApp.allowHosts`) is not read; `/v1/config/devices` answers 404 | Test devices → Nodes on the master (`GET`, `PUT` and `DELETE /api/v2/nodes/<fingerprint>/devices`, `testDevices.manage`); an upgraded node seeds its configuration from its old hub's sharing once, without its shaping calls: pair a UDM conditioner and pick it for the device instead |
 | Device configuration: signing | masond takes no `--share-local` and no `MAESTRO_TEAM_ID` | WebDriverAgent is signed with the master's Apple team |
 | Logs: device steps | Every device step is recorded, values with secret names reduced to their length, and kept 30 days | The Logs page `/logs` and the Test commands tab of the Test devices page (`/test-devices?tab=commands`, or a device row's Commands link; `/test-devices/commands` still answers); `/api/v2/logs/*` with `audit.read` |
 | Logs: SSH sessions and resource events | Every SSH session through the master's relay is recorded with its bytes and forwards, and kept 30 days; test storage, address pair and snapshot changes are master system-log lines | `GET /api/v2/logs/ssh-sessions` and `GET /api/v2/logs/system` with `audit.read`; the `audit` table keeps its rows |

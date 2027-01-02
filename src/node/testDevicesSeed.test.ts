@@ -67,10 +67,6 @@ function tree(dir: string): string[] {
   return out.sort()
 }
 
-const SHAPING_1 = JSON.parse(
-  readFileSync(path.join(FIXTURES, 'devices.json'), 'utf8'),
-).hubDevices[0].trafficShaping
-
 describe('The first-boot seed from maestro-d', function () {
   this.timeout(60_000)
 
@@ -164,7 +160,6 @@ describe('The first-boot seed from maestro-d', function () {
           id: 'mock-1',
           description: 'Bench phone A',
           capabilities: { camera: true },
-          shaping: SHAPING_1,
           leaseMaxSeconds: 1800,
         },
         { id: 'mock-2' },
@@ -172,7 +167,7 @@ describe('The first-boot seed from maestro-d', function () {
         { id: 'tv-1' },
       ],
       installAppHosts: ['builds.example.test'],
-      skipped: [],
+      skipped: ['trafficShaping of mock-1'],
     })
   })
 
@@ -214,7 +209,7 @@ describe('The first-boot seed from maestro-d', function () {
     assert.deepEqual(seed.installAppHosts, ['builds.example.test'])
   })
 
-  it('--share-device=, <home>/config.json without --config, and an older network.json that only adds shaping calls', () => {
+  it('--share-device=, <home>/config.json without --config, and an older network.json, whose shaping calls are not taken', () => {
     const { home, user, data } = fixtureHome('net')
     const env = { MAESTRO_D_HOME: home, HOME: user }
     writeJson(path.join(home, 'run', 'hub', 'daemon.json'), {
@@ -229,7 +224,7 @@ describe('The first-boot seed from maestro-d', function () {
       readMaestroDSharing(env, data).devices.map((device) => device.id),
       ['mock-1', 'mock-2', 'mock-3'],
     )
-    // Neither file: --network-config gives mock-3 its calls; mock-9 is not shared.
+    // Neither file: --network-config names mock-3, which is shared without its calls; mock-9 is not shared.
     const other = path.join(home, '..', 'network.json')
     copyFileSync(path.join(FIXTURES, 'network.json'), other)
     writeFileSync(path.join(home, 'config.json'), '')
@@ -244,25 +239,24 @@ describe('The first-boot seed from maestro-d', function () {
         other,
       ],
     })
-    const network = JSON.parse(readFileSync(other, 'utf8')).devices
     const seed = readMaestroDSharing(
       { MAESTRO_D_HOME: home2, HOME: user2 },
       data2,
     )
-    assert.deepEqual(seed.devices, [
-      { id: 'mock-3', shaping: network['mock-3'] },
-    ])
+    assert.deepEqual(seed.devices, [{ id: 'mock-3' }])
+    assert.deepEqual(seed.skipped, ['trafficShaping of mock-3'])
     // The default <home>/network.json too.
     copyFileSync(other, path.join(home2, 'network.json'))
     writeJson(path.join(home2, 'run', 'hub', 'daemon.json'), {
       hub: 'fixture',
       startArgs: ['hub', 'start', '--share-device', 'mock-3'],
     })
-    assert.deepEqual(
-      readMaestroDSharing({ MAESTRO_D_HOME: home2, HOME: user2 }, data2)
-        .devices,
-      [{ id: 'mock-3', shaping: network['mock-3'] }],
+    const byDefault = readMaestroDSharing(
+      { MAESTRO_D_HOME: home2, HOME: user2 },
+      data2,
     )
+    assert.deepEqual(byDefault.devices, [{ id: 'mock-3' }])
+    assert.deepEqual(byDefault.skipped, ['trafficShaping of mock-3'])
     // A daemon.json without a hub field is a daemon's, not a hub's.
     writeJson(path.join(home2, 'run', 'hub', 'daemon.json'), {
       startArgs: ['serve', '--share-device', 'mock-3'],
@@ -436,7 +430,10 @@ describe('The first-boot seed from maestro-d', function () {
       const { home, user } = fixtureHome(how === 'no READY' ? 'silent' : 'exit')
       const dir = path.dirname(home)
       const data = path.join(dir, 'node')
-      const env = isolatedEngineEnv(dir, 'node', { ...process.env, HOME: user })
+      const env = isolatedEngineEnv(dir, 'node', {
+        ...process.env,
+        HOME: user,
+      })
       env.MAESTRO_D_HOME = home
       // A hub that shares nothing.
       writeJson(path.join(home, 'config.json'), { hubDevices: [] })

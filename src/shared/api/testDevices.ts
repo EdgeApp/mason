@@ -8,7 +8,6 @@ import {
   asObject,
   asOptional,
   asString,
-  asUnknown,
   asValue,
   type Cleaner,
 } from 'cleaners'
@@ -145,22 +144,6 @@ export type PushedBrowsers = BrowserCounts
 /** The computer device's local id: the node's own screen. */
 export const COMPUTER_DEVICE = 'mac'
 
-/** One HTTP call of a device's traffic shaping, as the engine's `config.json` holds it. */
-export interface ShapingCall {
-  method: string
-  url: string
-  headers?: Record<string, string>
-  body?: unknown
-  directionValues?: Record<string, string>
-  insecureSkipVerify?: boolean
-}
-
-/** A device's two traffic-shaping calls, which go together. */
-export interface DeviceShaping {
-  setTrafficShape: ShapingCall
-  resetTrafficShape: ShapingCall
-}
-
 /**
  * A device shaped through a paired UDM conditioner, by its id: the node
  * turns it into calls to masond's loopback relay, which shapes the
@@ -170,10 +153,13 @@ export interface ConditionerShaping {
   conditioner: number
 }
 
-/** A shared device's traffic shaping: its own two calls, or a paired conditioner. */
-export type NodeShaping = DeviceShaping | ConditionerShaping
+/** A shared device's traffic shaping: a paired conditioner. */
+export type NodeShaping = ConditionerShaping
 
-/** Whether a device's shaping names a conditioner rather than its own calls. */
+/**
+ * Whether a device's shaping names a conditioner: one stored or pushed by an
+ * earlier Mason may hold custom calls, which no longer shape anything.
+ */
 export const isConditionerShaping = (
   shaping: unknown,
 ): shaping is ConditionerShaping =>
@@ -203,8 +189,6 @@ export interface NodeDevice extends NodeDeviceInput {
   description: string
   /** True when it was unshared while leased or reserved: it waits for the lease to end. */
   unshareAfterLease: boolean
-  /** A shaping call carries a credential as written: move it to Test secrets. */
-  literalCredential?: boolean
   createdAt: number
   updatedAt: number
 }
@@ -410,7 +394,6 @@ export interface TestSecretsSetting {
     string,
     { vncPassword: SecretSet; macosPassword: SecretSet; macosUser?: string }
   >
-  shaping: Record<string, SecretSet>
   ai: { jev?: SecretSet; anthropic?: SecretSet }
 }
 
@@ -456,7 +439,6 @@ export interface PushedConditioner {
 /** The secrets a node uses, and only those. */
 export interface PushedSecrets {
   screen?: { vncPassword: string; macosPassword: string; macosUser?: string }
-  shaping?: Record<string, string>
   ai?: { jev?: string; anthropic?: string }
   /** The conditioners its devices use, by id. */
   conditioners?: Record<string, PushedConditioner>
@@ -550,7 +532,6 @@ export interface SeedDevice {
   id: string
   description?: string
   capabilities?: Record<string, unknown>
-  shaping?: DeviceShaping
   leaseMaxSeconds?: number
 }
 
@@ -588,28 +569,11 @@ const asJsonObject: Cleaner<Record<string, unknown>> = (raw) => {
   return raw as Record<string, unknown>
 }
 
-export const asShapingCall = asObject<ShapingCall>({
-  method: asString,
-  url: asString,
-  headers: asOptional(asRecordOf(asString)),
-  body: asOptional(asUnknown),
-  directionValues: asOptional(asRecordOf(asString)),
-  insecureSkipVerify: asOptional(asBoolean),
-})
-
-export const asDeviceShaping = asObject<DeviceShaping>({
-  setTrafficShape: asShapingCall,
-  resetTrafficShape: asShapingCall,
-})
-
 export const asConditionerShaping = asObject<ConditionerShaping>({
   conditioner: asNumber,
 })
 
-export const asNodeShaping: Cleaner<NodeShaping> = asEither(
-  asConditionerShaping,
-  asDeviceShaping,
-)
+export const asNodeShaping: Cleaner<NodeShaping> = asConditionerShaping
 
 export const asPushedConditioner = asObject<PushedConditioner>({
   host: asString,
@@ -692,7 +656,6 @@ export const asNodeDevice = asObject<NodeDevice>({
   shaping: asOptional(asNodeShaping),
   leaseMaxSeconds: asOptional(asNumber),
   unshareAfterLease: asBoolean,
-  literalCredential: asOptional(asBoolean),
   createdAt: asNumber,
   updatedAt: asNumber,
 })
@@ -834,7 +797,6 @@ export const asTestSecretsSetting = asObject<TestSecretsSetting>({
     ),
     () => ({}),
   ),
-  shaping: asOptional(asRecordOf(asSecretSet), () => ({})),
   ai: asOptional(
     asObject({
       jev: asOptional(asSecretSet),

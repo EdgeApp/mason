@@ -45,16 +45,12 @@ import { Resize, Reveal } from '../../../ui/Grow.js'
 import { Icon } from '../../../ui/Icon.js'
 import { StatusPill } from '../../../ui/StatusPill.js'
 import { useToast } from '../../../ui/Toast.js'
-import {
-  bringIntoView,
-  HeaderPill,
-  readState,
-  SwapText,
-} from '../nodes/parts.js'
+import { HeaderPill, readState, SwapText } from '../nodes/parts.js'
 import {
   day,
   Failure,
   Read,
+  RevealedFailure,
   SettingsCard,
   useActions,
   type Actions,
@@ -65,38 +61,6 @@ const refusal = (session: AppleSession): string | undefined =>
   session.state === 'failed' || session.state === 'expired'
     ? (session.error ?? session.notice ?? 'Apple refused the sign-in.')
     : undefined
-
-/**
- * A form's inline error, growing in and out: it takes focus, and shows whole
- * once it has grown. The card's forms share the one ref: a failure that
- * collapses lets go of it only while it still holds its own element, not one
- * that has failed since.
- */
-function RevealedFailure({
-  actions,
-  name,
-}: {
-  actions: Actions
-  name: string
-}): JSX.Element {
-  const message = actions.failed(name)
-  const { error } = actions
-  const hold = (own: HTMLParagraphElement): (() => void) => {
-    error.current = own
-    return () => {
-      if (error.current === own) error.current = null
-    }
-  }
-  return (
-    <Reveal open={message != null} reach>
-      {message != null && (
-        <div onFocus={(event) => bringIntoView(event.target)}>
-          <FormError ref={hold}>{message}</FormError>
-        </div>
-      )}
-    </Reveal>
-  )
-}
 
 /** The Apple ID and password; signed in, the Apple ID is filled in. */
 function SignInForm({

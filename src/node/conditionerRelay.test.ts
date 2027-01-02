@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, it } from 'mocha'
 import { conditionerCall, pairConditioner } from '../conditioner/client.js'
@@ -18,6 +25,8 @@ import {
   shapeValues,
   type ConditionerRelayOptions,
 } from './conditionerRelay.js'
+import type { EngineSupervisor } from './engine.js'
+import { TestDevicesNode } from './testDevicesConfig.js'
 
 const root = (name: string): string =>
   mkdtempSync(path.join(realpathSync(process.env.MASON_TEST_ROOT!), name))
@@ -244,6 +253,111 @@ describe('ConditionerRelay', function () {
       r.relay.shaped(),
     )
     assert.equal(statSync(r.relay.file).mode & 0o777, 0o600)
+  })
+
+  it('shapes and resets a pushed device by the calls masond writes for the engine, before and after a masond restart', async () => {
+    const r = await rig()
+    r.gateway.devices = [{ mac: 'aa:bb:cc:00:00:01', ip: '10.10.5.10' }]
+    const home = path.join(r.dir, 'daemon')
+    mkdirSync(home, { recursive: true })
+    const engine = {
+      home,
+      setPathPrefix: (): void => undefined,
+    } as unknown as EngineSupervisor
+    const logs: string[] = []
+    const masond = (): { node: TestDevicesNode; relay: ConditionerRelay } => {
+      const relay: ConditionerRelay = new ConditionerRelay({
+        dir: r.dir,
+        credentials: () => node.conditioners(),
+        device: async (id) => await Promise.resolve(phone(id, '10.10.5.10')),
+        leases: async () => await Promise.resolve([]),
+        log: (line) => logs.push(line),
+      })
+      const node: TestDevicesNode = new TestDevicesNode({
+        dir: r.dir,
+        engine: (): EngineSupervisor => engine,
+        report: (): boolean => true,
+        log: (line): void => {
+          logs.push(line)
+        },
+        relay: () => relay.endpoint,
+      })
+      return { node, relay }
+    }
+    const json = (file: string): Record<string, unknown> =>
+      JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
+    /** Makes a call as the engine does: from config.json, with the token its secretsFile holds. */
+    const call = async (
+      name: 'setTrafficShape' | 'resetTrafficShape',
+      body?: string,
+    ): Promise<Response> => {
+      const config = json(path.join(home, 'config.json'))
+      const secrets = json(config.secretsFile as string)
+      assert.deepEqual(Object.keys(secrets), ['CONDITIONER_RELAY'])
+      const [device] = config.hubDevices as Array<{
+        id: string
+        trafficShaping: Record<
+          string,
+          { method: string; url: string; headers: Record<string, string> }
+        >
+      }>
+      const { method, url, headers } = device!.trafficShaping[name]!
+      return await fetch(url.replace('${deviceId}', device!.id), {
+        method,
+        headers: Object.fromEntries(
+          Object.entries(headers).map(([header, value]) => [
+            header,
+            value.replace(
+              /\{\{secret:(\w+)\}\}/g,
+              (_, secret: string) => secrets[secret] as string,
+            ),
+          ]),
+        ),
+        ...(body == null ? {} : { body }),
+      })
+    }
+    const shapeAndReset = async (): Promise<void> => {
+      const set = await call('setTrafficShape', SET_BODY)
+      assert.equal(set.status, 200, await set.text())
+      assert.equal(r.gateway.active.get('10.10.5.10')?.latencyMs, 100)
+      const reset = await call('resetTrafficShape')
+      assert.equal(reset.status, 200, await reset.text())
+      assert.deepEqual([...r.gateway.active.keys()], [])
+    }
+    const first = masond()
+    await first.relay.listen()
+    try {
+      await first.node.apply({
+        revision: 1,
+        devices: [{ id: 'p1', shaping: { conditioner: 7 }, offered: true }],
+        engine: {
+          leaseMaxSeconds: 28800,
+          reservationLeadSeconds: 86400,
+          installAppHosts: [],
+        },
+        secrets: { conditioners: { '7': r.credentials } },
+      })
+      await shapeAndReset()
+    } finally {
+      await first.node.stop()
+      await first.relay.close()
+    }
+    // As Mason 2.19 left the file: a shaping secret beside the token.
+    const file = path.join(r.dir, 'test-secrets', 'shaping.json')
+    writeFileSync(
+      file,
+      JSON.stringify({ ...json(file), ROUTER_TOKEN: 'router' }),
+      { mode: 0o600 },
+    )
+    const second = masond()
+    await second.relay.listen()
+    try {
+      second.node.start()
+      await shapeAndReset()
+    } finally {
+      await second.node.stop()
+      await second.relay.close()
+    }
   })
 
   it('maps download to down and upload to up, and passes both through', async () => {

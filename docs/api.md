@@ -4880,8 +4880,7 @@ Each shared device has its engine's local id (a serial, a UDID, an AVD, or
 `mac` for the node's own screen), and optionally a `name` (1–64
 characters; without one the device keeps the name its engine found), a
 `description` (up to 500 characters), `capabilities` (a JSON object up to
-16 KB), traffic `shaping` (both calls, as the engine's `config.json` takes
-them; a `{{secret:NAME}}` must name a [test secret](#test-secrets)) and a
+16 KB), traffic `shaping` (`{ "conditioner": <id> }`, below) and a
 `leaseMaxSeconds` (60 up to the cluster's maximum; a value above it that
 the device already holds, seeded or set before the maximum was lowered, is
 kept, and the push caps it). `mac` takes only a name and a description.
@@ -5010,11 +5009,17 @@ offered, but its holder keeps it until the lease or reservation ends; the
 master then deletes its row (`unshareAfterLease` is `true` meanwhile).
 `?endLeases=true` ends its leases at once and unshares it.
 
-**Shaping through a UDM conditioner.** A device's `shaping` may instead be
+**Shaping through a UDM conditioner.** A device's `shaping` is
 `{ "conditioner": <id> }`, a [paired conditioner](#udm-conditioners)'s id
-(400 `Conditioner <id> is not paired` for any other). The node turns it
-into two calls to masond's own loopback relay, which shapes the device's
-Wi-Fi `address` (Device preparation, below) on the gateway:
+(400 `Conditioner <id> is not paired` for any other), or left out. Calls of
+the device's own (`setTrafficShape`, `resetTrafficShape`), which Mason 2.19
+and earlier took, are a 400 and nothing of that write applies: `Custom
+traffic-shaping calls are no longer supported: shaping is {"conditioner":
+<id>}, a paired UDM conditioner, or left out`. At its first start after the
+upgrade the master removes stored ones and logs which devices had them; the
+devices stay shared, with everything else they had. The node turns a
+conditioner into two calls to masond's own loopback relay, which shapes the
+device's Wi-Fi `address` (Device preparation, below) on the gateway:
 
 - The push carries, in `secrets.conditioners`, only the conditioners that
   node's devices use: `{ host, port, certHash, keyId, key }`, where `keyId`
@@ -5026,14 +5031,13 @@ Wi-Fi `address` (Device preparation, below) on the gateway:
   `DELETE http://127.0.0.1:<relay port>/conditioners/<id>/devices/${deviceId}/shape`
   with `Authorization: Bearer {{secret:CONDITIONER_RELAY}}`; the port and
   the token are new at each masond start, and masond writes the token into
-  `shaping.json` as `CONDITIONER_RELAY` (over any test secret of that name)
-  before its engine starts. The calls carry `"needsAddress": true`, so the
+  `shaping.json` as `CONDITIONER_RELAY`, the file's only entry, before its
+  engine starts. The calls carry `"needsAddress": true`, so the
   engine's device listing says `trafficShaping: true` only while the phone
   can be shaped now: it has a Wi-Fi `address` and is neither `preparing`
   nor `failed`. Otherwise `trafficShaping` is left out and
   `trafficShapingReason` says why (`no Wi-Fi IPv4 address; join the test
-  network`, `preparing (address)`, `not ready: <reason>`). A device's own
-  calls stay `trafficShaping: true` whatever its state.
+  network`, `preparing (address)`, `not ready: <reason>`).
 - On a set, the relay takes the device's address, finds the gateway's own
   entry for it in the conditioner's `GET /v1/devices` (by that address at
   the first set in a lease, then by the MAC the gateway listed it under, so
@@ -5068,10 +5072,10 @@ Wi-Fi `address` (Device preparation, below) on the gateway:
   READY after a masond restart, masond resets each device it shaped whose
   lease the engine did not restore. A lease restored across the restart
   keeps its shape.
-- A device whose shaping is set to None, Custom calls or another
-  conditioner while its lease runs stays shaped on the old conditioner until
-  the lease ends (or, for another conditioner, until its next set), and is
-  then cleared there: the node's reports name the conditioners its relay
+- A device whose shaping is set to None or another conditioner while its
+  lease runs stays shaped on the old conditioner until the lease ends (or,
+  for another conditioner, until its next set), and is then cleared there:
+  the node's reports name the conditioners its relay
   still has addresses shaped on (`shapedOn`), and the master keeps pushing
   their credentials and keeps the node's key on their key lists until they
   are cleared. A reset that failed is tried again after each push and at
@@ -5099,8 +5103,7 @@ engine has no local config API: `/v1/config/devices` is 404 on it.
 node reads the devices this computer's maestro-d hub shared (the hub's
 `daemon.json` start arguments, else its LaunchAgent: `--share-device`,
 `--share-tv`, per-device `--lease-max DEVICE=DURATION`, and the devices of
-its `config.json`; an older `network.json` only gives those devices their
-shaping calls), or, for a node of an earlier Mason 2.0, every local device
+its `config.json`), or, for a node of an earlier Mason 2.0, every local device
 it shared. Its engine shares the same devices from its first start, and at
 its first link up the master takes them as the node's configuration, with
 an audit row `testDevices.seed`, unless a manager configured the node
@@ -5110,9 +5113,9 @@ install hosts join the cluster's and reach every node. A device's
 `--lease-max` above the cluster's maximum is kept as it was (the push caps
 it), and a save of the node keeps it. A hub-wide `--lease-max`, `--reservation-lead`,
 `--allow-remote-shell` and the hub's AI keys are not taken (the master logs
-them); they are the cluster's `testDevices` settings and test secrets. A
-shaping call that carries a credential as written keeps working; the Nodes
-tab asks to move it to Test secrets (`literalCredential`).
+them); they are the cluster's `testDevices` settings and test secrets. Nor
+are a device's traffic-shaping calls, which the master logs by device: pick
+a paired UDM conditioner for it on the Nodes tab.
 
 ### Device preparation
 
@@ -5566,20 +5569,21 @@ Changing the area needs `settings.change` and `testDevices.manage`.
 
 The `testSecrets` settings area holds the secrets nodes use: each node's
 screen credentials (`screens`, by fingerprint: `vncPassword`,
-`macosPassword`, `macosUser`), the named secrets shaping calls use
-(`shaping`, `NAME` of `A-Z`, `0-9` and `_`) and the AI-check keys (`ai`:
-`jev`, `anthropic`). It is write-only: a read shows each value as
+`macosPassword`, `macosUser`) and the AI-check keys (`ai`: `jev`,
+`anthropic`). It is write-only: a read shows each value as
 `{ "set": true }`, and a write keeps a stored value with `{ "keep": true }`.
-Changing it needs `testDevices.manage`. A shaping secret a device still
-names cannot be removed: `Secret <NAME> is used by <node>/<device>`.
-Removing a node drops its `screens` entry; a write that only keeps the
+Changing it needs `testDevices.manage`. The named shaping secrets of Mason
+2.19 and earlier (`shaping`) are gone: the master deletes stored ones at its
+first start after the upgrade and logs their names. A write may still carry
+an empty `shaping`, as a page or client of those versions does; one with a
+name in it is a 400, `Shaping secrets are no longer stored: …`. Removing a
+node drops its `screens` entry; a write that only keeps the
 passwords of a screen with none stored (from a page open before the
 removal) drops that entry and applies the rest.
 
 A node gets only what it uses: its own screen's credentials while its
-screen (`mac`) is shared, the shaping secrets its devices' calls name, and
-the AI keys while `aiChecks` is on. It keeps them under its data directory
-at mode 0600, apart from `config.json` (which names them and holds none),
+screen (`mac`) is shared, and the AI keys while `aiChecks` is on. It keeps
+them under its data directory at mode 0600, apart from `config.json` (which names them and holds none),
 and deletes them when it is removed. Neither area reaches the host.
 
 `GET /api/v2/principals?sub=account:1,key:<id>` (master and host,
@@ -5722,8 +5726,9 @@ one shows the first). Moving between tabs keeps the address's `device` and
   same table alone, for links made to it.
 
 Settings gains two sections for `testDevices.manage`: **Test devices**
-([engine settings](#engine-settings)) and **Test secrets**
-([test secrets](#test-secrets), shown only as set or not set).
+([engine settings](#engine-settings)), every setting in its field at once,
+and **Screens and AI keys** ([test secrets](#test-secrets), shown only as
+set or not set).
 
 **A worker's page** (`/` on the worker's listener) is read-only, reached
 through "Open node" and a device ticket; a browser with no session is sent
@@ -7172,8 +7177,9 @@ links are `via: "relay"` (The cluster mesh, section 18).
 The `cluster` setting (`signIn.change`) gains `sshCertHours`, 24 to 720:
 how long a certificate lasts. It is stored only once a write names it, and
 a write that leaves it out keeps the stored value, so an older client's
-grace-only write never drops it. Settings → Cluster shows `SSH certificates
-last <n> hours` under the grace, with a field in its form.
+grace-only write never drops it. In Settings → Cluster an administrator has
+both settings in fields with Save; others read them as sentences, the
+certificates' as `SSH certificates last <n> hours`.
 
 The `sshCa` area holds the CA and the relay's host key: `publicKey` and
 `hostPublicKey` read back, the private keys never. Only the master writes

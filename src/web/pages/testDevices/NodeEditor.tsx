@@ -6,9 +6,9 @@
 // after its lease. Nothing is selected until a row is clicked (or chosen with
 // ↑/↓ and Enter); the right column then shows only that device: its name,
 // model and OS version, and id, then its fields (a name, a description, its
-// capabilities as JSON, its traffic shaping — none, a paired UDM conditioner,
-// or custom calls as JSON, the shaping secrets' names listed — and a lease
-// maximum) with Unshare, or for an unshared device a sentence and Share.
+// capabilities as JSON, its traffic shaping — none or a paired UDM
+// conditioner — and a lease maximum) with Unshare, or for an unshared device
+// a sentence and Share.
 // "Unshare and end lease" ends the lease first. Save sends the whole device
 // configuration when it changed and the browser counts when they changed,
 // and is greyed out while nothing differs from what was read; a device whose
@@ -37,7 +37,6 @@ import {
   type BrowserSet,
   type NodeBrowsersView,
   COMPUTER_DEVICE,
-  isConditionerShaping,
   nodeDevicePath,
   nodeDevicesPath,
   TEST_SECRETS_SETTINGS_PATH,
@@ -75,7 +74,7 @@ import {
 } from './NodesTab.js'
 
 /** A shared device's traffic shaping, as the form's choice names it. */
-export type ShapingKind = 'none' | 'conditioner' | 'custom'
+export type ShapingKind = 'none' | 'conditioner'
 
 /** One shared device as the form holds it: text fields as typed. */
 export interface DraftDevice {
@@ -83,12 +82,10 @@ export interface DraftDevice {
   name: string
   description: string
   capabilities: string
-  /** None, a paired UDM conditioner, or custom calls (`shaping`). */
+  /** None, or a paired UDM conditioner. */
   shapingKind: ShapingKind
   /** The conditioner's id, when `shapingKind` is `conditioner`. */
   conditioner: string
-  /** The custom calls' JSON, when `shapingKind` is `custom`. */
-  shaping: string
   leaseMaxMinutes: string
   /** The seconds the row holds, sent back while the minutes shown for them are unchanged. */
   leaseMaxSeconds?: number
@@ -106,19 +103,9 @@ export function draftOf(view: NodeDevicesView): DraftDevice[] {
         device.capabilities == null
           ? ''
           : JSON.stringify(device.capabilities, null, 2),
-      shapingKind:
-        device.shaping == null
-          ? 'none'
-          : isConditionerShaping(device.shaping)
-            ? 'conditioner'
-            : 'custom',
-      conditioner: isConditionerShaping(device.shaping)
-        ? String(device.shaping.conditioner)
-        : '',
-      shaping:
-        device.shaping == null || isConditionerShaping(device.shaping)
-          ? ''
-          : JSON.stringify(device.shaping, null, 2),
+      shapingKind: device.shaping == null ? 'none' : 'conditioner',
+      conditioner:
+        device.shaping == null ? '' : String(device.shaping.conditioner),
       leaseMaxMinutes: minutesOf(device.leaseMaxSeconds),
       ...(device.leaseMaxSeconds == null
         ? {}
@@ -158,7 +145,6 @@ export const blankDevice = (id: string, name = ''): DraftDevice => ({
   capabilities: '',
   shapingKind: 'none',
   conditioner: '',
-  shaping: '',
   leaseMaxMinutes: '',
 })
 
@@ -197,14 +183,8 @@ export function inputOf(
           errors[`${device.id}.conditioner`] = 'Pick a paired conditioner.'
         else if (paired != null && !paired.has(id))
           errors[`${device.id}.conditioner`] =
-            `${notPaired(device.conditioner)}; pick another, or another kind of shaping.`
+            `${notPaired(device.conditioner)}; pick another, or None.`
         else entry.shaping = { conditioner: id }
-      } else if (device.shapingKind === 'custom') {
-        const shaping = jsonObject(device.shaping)
-        if (shaping.error != null)
-          errors[`${device.id}.shaping`] = shaping.error
-        else if (shaping.value != null)
-          entry.shaping = shaping.value as unknown as NodeDeviceInput['shaping']
       }
       const minutes = device.leaseMaxMinutes.trim()
       if (minutes !== '') {
@@ -399,7 +379,6 @@ function SharedFields({
   head,
   found,
   errors,
-  secrets,
   conditioners,
   notice,
   onChange,
@@ -411,7 +390,6 @@ function SharedFields({
   head: ReactNode
   found: DiscoveredDeviceView | undefined
   errors: Record<string, string>
-  secrets: string[]
   /** The paired conditioners, once read. */
   conditioners: ConditionerView[] | undefined
   /** Why the device is pushed without its shaping, if it is. */
@@ -466,7 +444,6 @@ function SharedFields({
             options={[
               { value: 'none', label: 'None' },
               { value: 'conditioner', label: 'UDM conditioner' },
-              { value: 'custom', label: 'Custom calls (JSON)' },
             ]}
           />
           <Reveal open={device.shapingKind === 'conditioner'}>
@@ -477,25 +454,6 @@ function SharedFields({
                 error={errors[`${device.id}.conditioner`]}
                 notice={notice}
                 onChange={set('conditioner')}
-              />
-            )}
-          </Reveal>
-          <Reveal open={device.shapingKind === 'custom'}>
-            {device.shapingKind === 'custom' && (
-              <TextAreaInput
-                label="Custom calls (JSON)"
-                mono
-                rows={4}
-                value={device.shaping}
-                onChange={set('shaping')}
-                error={errors[`${device.id}.shaping`]}
-                help={
-                  secrets.length === 0
-                    ? '{"setTrafficShape": {…}, "resetTrafficShape": {…}}. No shaping secrets yet: add them in Settings → Test secrets.'
-                    : `{"setTrafficShape": {…}, "resetTrafficShape": {…}}. Secrets: ${secrets
-                        .map((name) => `{{secret:${name}}}`)
-                        .join(', ')}`
-                }
               />
             )}
           </Reveal>
@@ -894,7 +852,6 @@ export function NodeEditor({
   const wda = view == null ? undefined : wdaState(view)
   const capture = view == null ? null : captureState(view)
   const rebuild = view?.wda?.state === 'failed' || view?.wda?.state === 'ready'
-  const shapingNames = Object.keys(secrets.data?.shaping ?? {}).sort()
   return (
     <>
       <Sheet
@@ -983,7 +940,7 @@ export function NodeEditor({
                         waitingIds.has(COMPUTER_DEVICE)
                           ? `${WAITING}.`
                           : screenSecrets == null
-                            ? 'Its screen credentials are not set: set them in Settings → Test secrets.'
+                            ? 'Its screen credentials are not set: set them in Settings → Screens and AI keys.'
                             : 'Its screen credentials are set.'
                       }
                     />
@@ -1059,7 +1016,6 @@ export function NodeEditor({
                             head={<DeviceHead device={chosen} />}
                             found={chosen.found}
                             errors={errors}
-                            secrets={shapingNames}
                             conditioners={conditioners.data}
                             notice={
                               view.deviceNotices?.[chosen.id] ?? view.notice

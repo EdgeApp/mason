@@ -154,12 +154,7 @@ async function unit(
       changed: (): void => holder.devices?.pushAll(),
     }),
   )
-  settings.register(
-    'testSecrets',
-    testSecretsArea({
-      usedBy: (name): string | undefined => holder.devices?.usedBy(name),
-    }),
-  )
+  settings.register('testSecrets', testSecretsArea({}))
   const service = new AppleService(database, {
     setting: (): SettingValue | undefined => settings.value('apple'),
     testEndpoints: true,

@@ -13,7 +13,6 @@ import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'mocha'
 import { LinkError, type Link } from '../link/link.js'
 import type {
-  DeviceShaping,
   NodeDevicesView,
   TestDevicesConfig,
 } from '../shared/api/testDevices.js'
@@ -34,9 +33,8 @@ import {
 } from '../test/fakeEngine.js'
 import { MasterDatabase } from './database.js'
 import {
-  deviceShaping,
+  CUSTOM_SHAPING_GONE,
   HOLDER_CALLS,
-  literalCredential,
   nodeShaping,
   NodeDevices,
   NodeDevicesRefusal,
@@ -55,18 +53,7 @@ const sleep = async (ms: number): Promise<void> =>
 
 const manager: Actor = { role: 'manager', label: 'key:nd-manager' }
 
-/** Custom calls that name no secret. */
-const SHAPING_NO_SECRET = {
-  setTrafficShape: {
-    method: 'POST',
-    url: 'https://shaper.example.test/set?mbit=${mbit}',
-  },
-  resetTrafficShape: {
-    method: 'DELETE',
-    url: 'https://shaper.example.test/reset',
-  },
-}
-
+/** Calls of a device's own, as Mason 2.19 and earlier took them. */
 const SHAPING = {
   setTrafficShape: {
     method: 'POST',
@@ -166,6 +153,8 @@ function unit(
     wda?: ConstructorParameters<typeof NodeDevices>[0]['wda']
     poolBrowsers?: ConstructorParameters<typeof NodeDevices>[0]['poolBrowsers']
     probed?: ConstructorParameters<typeof NodeDevices>[0]['probed']
+    /** What the database holds before the master starts. */
+    before?: (db: DatabaseSync) => void
   } = {},
 ): Unit {
   const database = new MasterDatabase(
@@ -188,7 +177,6 @@ function unit(
   settings.register(
     'testSecrets',
     testSecretsArea({
-      usedBy: (name): string | undefined => holder.devices?.usedBy(name),
       changed: (): void => holder.devices?.pushAll(),
     }),
   )
@@ -215,6 +203,7 @@ function unit(
     ...(options.probed == null ? {} : { probed: options.probed }),
   })
   holder.devices = devices
+  options.before?.(database.db)
   devices.listen()
   const out: Unit = {
     devices,
@@ -278,136 +267,10 @@ describe('Node device configuration on the master', function () {
         ['w-1', { leaseMaxSeconds: 28801 }, /from 60 to the cluster's maximum/],
         ['w-1', { other: 1 }, /A device has no field other/],
         ['w-1', { id: 'w-2' }, /The body's id is not the path's/],
-        [
-          'w-1',
-          { shaping: { setTrafficShape: SHAPING.setTrafficShape } },
-          /has setTrafficShape but no resetTrafficShape/,
-        ],
-        [
-          'w-1',
-          { shaping: { resetTrafficShape: SHAPING.resetTrafficShape } },
-          /has resetTrafficShape but no setTrafficShape/,
-        ],
-        [
-          'w-1',
-          {
-            shaping: {
-              ...SHAPING,
-              setTrafficShape: { method: 'GO', url: 'https://x.test' },
-            },
-          },
-          /method "GO" is not one of/,
-        ],
-        [
-          'w-1',
-          {
-            shaping: {
-              ...SHAPING,
-              setTrafficShape: {
-                method: 'GET',
-                url: 'https://x.test',
-                body: {},
-              },
-            },
-          },
-          /a GET call has no body/,
-        ],
-        [
-          'w-1',
-          {
-            shaping: {
-              ...SHAPING,
-              setTrafficShape: {
-                method: 'POST',
-                url: 'https://${deviceId}.test/',
-              },
-            },
-          },
-          /not the host/,
-        ],
-        [
-          'w-1',
-          {
-            shaping: {
-              ...SHAPING,
-              setTrafficShape: { method: 'POST', url: '/relative' },
-            },
-          },
-          /not an absolute http or https URL/,
-        ],
-        [
-          'w-1',
-          {
-            shaping: {
-              ...SHAPING,
-              setTrafficShape: {
-                method: 'POST',
-                url: 'https://x.test/${speed}',
-              },
-            },
-          },
-          /unknown placeholder \$\{speed\}/,
-        ],
-        [
-          'w-1',
-          {
-            shaping: {
-              ...SHAPING,
-              resetTrafficShape: {
-                ...SHAPING.resetTrafficShape,
-                directionValues: { both: 'b' },
-              },
-            },
-          },
-          /directionValues belongs on setTrafficShape only/,
-        ],
-        [
-          'w-1',
-          {
-            shaping: {
-              ...SHAPING,
-              setTrafficShape: {
-                method: 'POST',
-                url: 'https://x.test',
-                directionValues: { sideways: 's' },
-              },
-            },
-          },
-          /is not one of download, upload, both/,
-        ],
-        [
-          'w-1',
-          {
-            shaping: {
-              ...SHAPING,
-              setTrafficShape: {
-                method: 'POST',
-                url: 'https://x.test',
-                headers: { A: '{{secret:lower}}' },
-              },
-            },
-          },
-          /is not A-Z, 0-9 and _/,
-        ],
-        [
-          'w-1',
-          {
-            shaping: {
-              ...SHAPING,
-              setTrafficShape: {
-                method: 'POST',
-                url: 'https://x.test',
-                headers: { A: '{{secret:OPEN' },
-              },
-            },
-          },
-          /has no closing/,
-        ],
-        [
-          'w-1',
-          { shaping: SHAPING },
-          /Secret ROUTER_TOKEN is not in Test secrets/,
-        ],
+        ['w-1', { shaping: SHAPING }, /calls are no longer supported/],
+        ['w-1', { shaping: {} }, /a paired conditioner's id/],
+        ['w-1', { shaping: [] }, /a paired conditioner's id/],
+        ['w-1', { shaping: 'conditioner' }, /a paired conditioner's id/],
         ['mac', { capabilities: {} }, /only a name and a description/],
         ['mac', { leaseMaxSeconds: 60 }, /only a name and a description/],
       ]
@@ -455,84 +318,28 @@ describe('Node device configuration on the master', function () {
           u.devices.replace(manager, 'mldsa65:w', { devices: [], extra: 1 }),
         /has no field extra/,
       )
-      // With the secret in Test secrets the call is taken; a GET call needs no body.
-      await u.settings.set(localOperator, 'testSecrets', {
-        shaping: { ROUTER_TOKEN: 'secret' },
-      })
-      const view = put('w-1', {
-        name: 'Bench A',
-        shaping: {
-          ...SHAPING,
-          setTrafficShape: {
-            ...SHAPING.setTrafficShape,
-            directionValues: { download: 'down' },
-            insecureSkipVerify: true,
-            body: { mbit: '${mbit}' },
-          },
-        },
-      })
+      const view = put('w-1', { name: 'Bench A', shaping: { conditioner: 7 } })
       assert.deepEqual(
         view.shared.map((device) => device.id),
         ['w-1'],
       )
-      assert.equal(view.shared[0]!.literalCredential, undefined)
       assert.equal(
         asNodeDevicesView(JSON.parse(JSON.stringify(view))).shared.length,
         1,
       )
-      // A literal credential (a seeded call) is flagged.
-      assert(
-        literalCredential(
-          deviceShaping(
-            {
-              setTrafficShape: {
-                method: 'POST',
-                url: 'https://x.test/?token=abc',
-              },
-              resetTrafficShape: { method: 'DELETE', url: 'https://x.test/' },
-            },
-            () => true,
-          ),
-        ),
+      // Custom calls refuse a whole node's save, and nothing of it applies.
+      assert.throws(
+        () =>
+          u.devices.replace(manager, 'mldsa65:w', {
+            devices: [
+              { id: 'w-1', name: 'Renamed' },
+              { id: 'w-2', shaping: SHAPING },
+            ],
+          }),
+        (error: NodeDevicesRefusal) =>
+          error.status === 400 && error.message.includes(CUSTOM_SHAPING_GONE),
       )
-      assert(
-        literalCredential({
-          setTrafficShape: {
-            method: 'POST',
-            url: 'https://x.test/',
-            headers: { Authorization: 'Bearer EXAMPLE' },
-          },
-          resetTrafficShape: { method: 'DELETE', url: 'https://x.test/' },
-        }),
-      )
-      assert(!literalCredential(SHAPING))
-      assert(!literalCredential(undefined))
-      // A literal `%` (a seeded credential) or a parameter name that is no
-      // pattern is read as written: never thrown, so the view still loads.
-      const calling = (url: string): DeviceShaping => ({
-        ...SHAPING,
-        setTrafficShape: { method: 'POST', url },
-      })
-      assert(
-        literalCredential(calling('https://router.test/x?password=50%off')),
-      )
-      assert(literalCredential(calling('https://router.test/x?a(=1&token=x')))
-      assert(!literalCredential(calling('https://router.test/x?a(=1&b=%')))
-      assert(
-        !literalCredential(
-          calling(
-            'https://router.test/x?token={{secret:ROUTER_TOKEN}}#token=x',
-          ),
-        ),
-      )
-      const odd = put('w-1', {
-        shaping: calling('https://router.test/x?password=50%off&a(=1'),
-      })
-      assert.equal(odd.shared[0]!.literalCredential, true)
-      assert.equal(
-        u.devices.view('mldsa65:w').shared[0]!.literalCredential,
-        true,
-      )
+      assert.deepEqual(u.devices.view('mldsa65:w').shared, view.shared)
     })
 
     it('pushes the whole configuration at link up and once per burst of changes, with a rising revision and the applied answer', async () => {
@@ -834,10 +641,10 @@ describe('Node device configuration on the master', function () {
         view.shared.map((device) => [
           device.id,
           device.leaseMaxSeconds,
-          device.literalCredential,
+          device.shaping,
         ]),
         [
-          ['host-1', undefined, true],
+          ['host-1', undefined, undefined],
           ['host-2', 1800, undefined],
           ['host-3', undefined, undefined],
           ['host-4', undefined, undefined],
@@ -863,14 +670,22 @@ describe('Node device configuration on the master', function () {
       assert(
         u.logs.some((line) => line.includes('skipped --reservation-lead 12h')),
       )
-      assert(u.logs.some((line) => line.includes('host-3 was dropped')))
+      // An older node's seed may carry its hub's calls: shared without them.
+      for (const id of ['host-1', 'host-3'])
+        assert(
+          u.logs.some((line) =>
+            line.includes(`the seeded shaping of ${id} was dropped`),
+          ),
+          id,
+        )
+      assert(!u.logs.join('\n').includes('EXAMPLE-TOKEN'))
       const pushed = u.pushes(link)
       assert.equal(pushed.length, 1)
       assert.deepEqual(
         pushed[0]!.devices.map((device) => device.id),
         ['host-1', 'host-2', 'host-3', 'host-4'],
       )
-      assert.deepEqual(pushed[0]!.devices[0]!.shaping, literal)
+      assert.equal(pushed[0]!.devices[0]!.shaping, undefined)
       // A second link up asks nothing: it has rows.
       const again = await u.connect('mldsa65:h')
       assert.deepEqual(
@@ -1275,7 +1090,7 @@ describe('Node device configuration on the master', function () {
       u.devices.stop()
     })
 
-    it('sends each node only its own secrets: its screen when mac is shared, the shaping names its calls use, the AI keys with AI checks', async () => {
+    it('sends each node only its own secrets: its screen when mac is shared, the AI keys with AI checks', async () => {
       const u = unit()
       await u.connect('mldsa65:w')
       await u.connect('mldsa65:v')
@@ -1284,10 +1099,9 @@ describe('Node device configuration on the master', function () {
           'mldsa65:w': { vncPassword: 'w-vnc', macosPassword: 'w-mac' },
           'mldsa65:v': { vncPassword: 'v-vnc', macosPassword: 'v-mac' },
         },
-        shaping: { ROUTER_TOKEN: 'router', OTHER: 'other' },
         ai: { jev: 'jev', anthropic: 'anthropic' },
       })
-      u.devices.put(manager, 'mldsa65:w', 'w-1', { shaping: SHAPING })
+      u.devices.put(manager, 'mldsa65:w', 'w-1', {})
       assert.equal(
         u.devices.configFor('mldsa65:w', 1).secrets?.screen,
         undefined,
@@ -1295,52 +1109,175 @@ describe('Node device configuration on the master', function () {
       u.devices.put(manager, 'mldsa65:w', 'mac', { name: 'Screen' })
       assert.deepEqual(u.devices.configFor('mldsa65:w', 1).secrets, {
         screen: { vncPassword: 'w-vnc', macosPassword: 'w-mac' },
-        shaping: { ROUTER_TOKEN: 'router' },
       })
       assert.equal(u.devices.configFor('mldsa65:v', 1).secrets, undefined)
       await u.settings.set(localOperator, 'testDevices', { aiChecks: true })
       assert.deepEqual(u.devices.configFor('mldsa65:v', 1).secrets, {
         ai: { jev: 'jev', anthropic: 'anthropic' },
       })
-      assert.equal(u.devices.usedBy('ROUTER_TOKEN'), 'mldsa65:w/w-1')
-      assert.equal(u.devices.usedBy('OTHER'), undefined)
-      await assert.rejects(
-        u.settings.set(localOperator, 'testSecrets', {
-          shaping: { OTHER: { keep: true } },
-        }),
-        /Secret ROUTER_TOKEN is used by mldsa65:w\/w-1/,
-      )
       u.devices.stop()
     })
 
-    it('accepts {conditioner} shaping for a paired id only, and still every custom-call form', function () {
-      const known = (): boolean => true
+    it('accepts {conditioner} shaping for a paired id only, and no custom calls', function () {
       const isPaired = (id: number): boolean => id === 7
-      assert.deepEqual(nodeShaping({ conditioner: 7 }, known, isPaired), {
+      assert.deepEqual(nodeShaping({ conditioner: 7 }, isPaired), {
         conditioner: 7,
       })
-      assert.deepEqual(nodeShaping(SHAPING, known, isPaired), SHAPING)
       for (const [raw, message] of [
         [{ conditioner: 9 }, /Conditioner 9 is not paired/],
         [{ conditioner: '7' }, /a whole number/],
         [{ conditioner: 0 }, /a whole number/],
         [{ conditioner: 1.5 }, /a whole number/],
-        [
-          { conditioner: 7, setTrafficShape: {} },
-          /has no field setTrafficShape/,
-        ],
+        [{ conditioner: 7, other: 1 }, /has no field other/],
+        [{}, /a whole number/],
       ] as const)
-        assert.throws(() => nodeShaping(raw, known, isPaired), message)
-      assert.throws(
-        () =>
-          nodeShaping(
-            { setTrafficShape: SHAPING.setTrafficShape },
-            known,
-            isPaired,
-          ),
-        /no resetTrafficShape/,
+        assert.throws(() => nodeShaping(raw, isPaired), message)
+      // Both calls, one of them, and one beside a conditioner.
+      for (const raw of [
+        SHAPING,
+        { setTrafficShape: SHAPING.setTrafficShape },
+        { resetTrafficShape: SHAPING.resetTrafficShape },
+        { conditioner: 7, setTrafficShape: {} },
+      ])
+        assert.throws(() => nodeShaping(raw, isPaired), {
+          message: CUSTOM_SHAPING_GONE,
+          status: 400,
+        })
+    })
+
+    it('a master’s start over the database of Mason 2.19 clears them before the first push', async () => {
+      const u = unit({
+        before: (db) => {
+          db.prepare(
+            "INSERT INTO node_devices (node,device,shaping,created_at,updated_at) VALUES ('mldsa65:w','w-1',?,1,1)",
+          ).run(JSON.stringify(SHAPING))
+          db.prepare(
+            "INSERT INTO settings (area,value,updated_at,updated_by) VALUES ('testSecrets',?,1,'local')",
+          ).run(
+            JSON.stringify({
+              screens: {},
+              ai: {},
+              shaping: { ROUTER_TOKEN: 'router-value' },
+            }),
+          )
+        },
+      })
+      const row = u.database.db
+        .prepare("SELECT shaping FROM node_devices WHERE device='w-1'")
+        .get() as { shaping: string | null }
+      assert.equal(row.shaping, null)
+      assert(!('shaping' in (u.settings.value('testSecrets') as object)))
+      const link = await u.connect('mldsa65:w')
+      assert.deepEqual(
+        u.pushes(link).map(({ devices }) => devices.map(({ id }) => id)),
+        [['w-1']],
       )
-      assert.equal(literalCredential({ conditioner: 7 }), false)
+      assert.doesNotMatch(
+        JSON.stringify(u.pushes(link)),
+        /TrafficShape|router-value/,
+      )
+      u.devices.stop()
+    })
+
+    it('at its start clears the custom calls and shaping secrets an earlier Mason stored, keeps the rest, and says so once', async () => {
+      const u = unit()
+      await u.connect('mldsa65:w')
+      u.devices.discovered('mldsa65:w', {
+        devices: [],
+        features: ['conditionerShaping'],
+      })
+      u.devices.replace(manager, 'mldsa65:w', {
+        devices: [
+          { id: 'mac', name: 'Screen' },
+          {
+            id: 'w-1',
+            name: 'Bench A',
+            description: 'Shelf',
+            capabilities: { camera: true },
+            leaseMaxSeconds: 1800,
+          },
+          { id: 'w-2', shaping: { conditioner: 7 } },
+          { id: 'w-3' },
+        ],
+      })
+      await u.settings.set(localOperator, 'testSecrets', {
+        screens: { 'mldsa65:w': { vncPassword: 'v', macosPassword: 'm' } },
+        ai: { jev: 'jev' },
+      })
+      const db = u.database.db
+      // As Mason 2.19 stored them.
+      const stored = u.settings.value('testSecrets') as object
+      db.prepare("UPDATE settings SET value=? WHERE area='testSecrets'").run(
+        JSON.stringify({
+          ...stored,
+          shaping: { ROUTER_TOKEN: 'router-value', SPARE: 'spare-value' },
+        }),
+      )
+      db.prepare("UPDATE node_devices SET shaping=? WHERE device='w-1'").run(
+        JSON.stringify(SHAPING),
+      )
+      const rows = (): Array<Record<string, unknown>> =>
+        db
+          .prepare(
+            'SELECT node,device,name,description,capabilities,shaping,lease_max_seconds,unshare_after_lease,created_at FROM node_devices ORDER BY device',
+          )
+          .all()
+          .map((row) => ({ ...row }))
+      const before = rows()
+      // Before it is cleared, a leftover is neither read nor pushed.
+      assert.equal(
+        u.devices.view('mldsa65:w').shared.find(({ id }) => id === 'w-1')!
+          .shaping,
+        undefined,
+      )
+      const config = u.devices.configFor('mldsa65:w', 1)
+      assert(!JSON.stringify(config).includes('trafficShape'))
+      assert(!JSON.stringify(config).includes('router-value'))
+      const edits = u.edits.count
+      u.logs.length = 0
+      u.devices.retireCustomShaping()
+      assert.deepEqual(
+        rows(),
+        before.map((row) =>
+          row.device === 'w-1' ? { ...row, shaping: null } : row,
+        ),
+      )
+      assert.deepEqual(u.settings.value('testSecrets'), stored)
+      assert(!('shaping' in stored))
+      assert.equal(u.edits.count, edits + 1)
+      assert.equal(u.logs.length, 2, u.logs.join('\n'))
+      assert.match(u.logs[0]!, /removed from mldsa65:w\/w-1;.*at the router/)
+      assert.match(u.logs[1]!, /were deleted: ROUTER_TOKEN, SPARE$/)
+      assert.doesNotMatch(u.logs.join('\n'), /router-value|spare-value/)
+      const audit = (): number =>
+        (
+          db
+            .prepare(
+              "SELECT count(*) n FROM audit WHERE action='testDevices.shapingRetired'",
+            )
+            .get() as { n: number }
+        ).n
+      assert.equal(audit(), 1)
+      // A later start finds nothing to do.
+      u.devices.retireCustomShaping()
+      assert.equal(audit(), 1)
+      assert.equal(u.logs.length, 2)
+      assert.equal(u.edits.count, edits + 1)
+      // Shaping secrets alone, and custom calls alone.
+      db.prepare("UPDATE settings SET value=? WHERE area='testSecrets'").run(
+        JSON.stringify({ ...stored, shaping: {} }),
+      )
+      u.devices.retireCustomShaping()
+      assert.deepEqual(u.settings.value('testSecrets'), stored)
+      assert.equal(audit(), 1, 'an empty list goes without a word')
+      db.prepare("UPDATE node_devices SET shaping=? WHERE device='w-3'").run(
+        JSON.stringify(SHAPING),
+      )
+      u.devices.retireCustomShaping()
+      assert.equal(audit(), 2)
+      assert.equal(u.logs.length, 3)
+      assert.equal(rows().at(-1)!.shaping, null)
+      u.devices.stop()
     })
 
     it('saves {conditioner} on a device through the API rules, and refuses an id no paired conditioner has', function () {
@@ -1495,16 +1432,14 @@ describe('Node device configuration on the master', function () {
         u.devices.put(manager, 'mldsa65:w', 'w-1', {
           shaping: { conditioner: 7 },
         })
-        u.devices.put(manager, 'mldsa65:w', 'w-2', {
-          shaping: SHAPING_NO_SECRET,
-        })
+        u.devices.put(manager, 'mldsa65:w', 'w-2', {})
         await sleep(PUSH_DEBOUNCE_MS + 150)
         const older = u.pushes(link).at(-1)!
         assert.deepEqual(
           older.devices.map((device) => [device.id, device.shaping]),
           [
             ['w-1', undefined],
-            ['w-2', SHAPING_NO_SECRET],
+            ['w-2', undefined],
           ],
         )
         assert.equal(older.secrets?.conditioners, undefined)
@@ -2998,7 +2933,9 @@ describe('Ending holder sessions’ leases on the nodes', () => {
     assert.match(u.logs.join('\n'), /odd did not end the leases of 1 holder/)
     // While the slow node ends a session's leases it gets no other call for it.
     assert.deepEqual(u.devices.holderBusy('mldsa65:slow'), ids)
-    const [again] = await u.devices.endHolderLeases([calls[1]!], { waitMs: 60 })
+    const [again] = await u.devices.endHolderLeases([calls[1]!], {
+      waitMs: 60,
+    })
     assert.equal(again!.state, 'unreached')
     assert.deepEqual(asked, ['slow', 'quick'])
     slowDone(ANSWER)
