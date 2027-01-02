@@ -40,6 +40,9 @@ package hubd
 //     an Android phone's only while it is locked. A restart whose preparation ran is that
 //     preparation's answer, and one that gave it up keeps the last.
 //
+// A phone that stops answering (silentLocked) says nothing: kept, and its
+// record is failed until it answers, when it is prepared.
+//
 // A lease or a hold ends:
 //   - a lease, released, expired, its own attach failed, or its device
 //     stopped (endLeaseLocked, teardownHold): kept, and acted on: a ready

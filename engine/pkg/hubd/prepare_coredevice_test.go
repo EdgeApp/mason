@@ -55,9 +55,9 @@ func (r *fakeReset) block() (entered <-chan struct{}, release func()) {
 
 // newCDEnv is a USB env with a second prepared iPhone (IPHONE-2, DeviceID
 // 8) and a fake CoreDevice reset.
-func newCDEnv(t *testing.T) (*prepEnv, *usbFake, *fakeReset) {
+func newCDEnv(t *testing.T, mutate ...func(*daemon.Config)) (*prepEnv, *usbFake, *fakeReset) {
 	t.Helper()
-	env, f := newUSBEnv(t)
+	env, f := newUSBEnv(t, mutate...)
 	addIPhone(env, f, "IPHONE-2", 8)
 	r := &fakeReset{}
 	env.s.prep.resetCoreDevice = r.run

@@ -32,6 +32,7 @@ type fakeBoot struct {
 	noLockState        bool          // an old Android
 	lockShellFails     bool
 	passcode           string // its CredentialType
+	mute               bool   // its shell gives no sign of life
 	hangs              chan struct{}
 	sent               time.Time // zero: not restarted
 	boots              int
@@ -46,6 +47,11 @@ type fakePhones struct {
 	pauses []*pause
 	sent   []string
 	codes  []string // the phones whose passcode was asked for
+	// reconnects are the phones whose adb connection was made anew; onSent
+	// runs as a phone takes a restart, and onAnswer as one is asked for a sign
+	// of life.
+	reconnects       []string
+	onSent, onAnswer func(id string)
 }
 
 type pause struct {
@@ -115,13 +121,18 @@ func (f *fakePhones) state(b *fakeBoot) (listed, up bool) {
 
 func (f *fakePhones) command(id string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.sent = append(f.sent, id)
 	b := f.phones[id]
 	if b.refuses != "" {
+		f.mu.Unlock()
 		return errors.New(b.refuses)
 	}
 	b.sent = f.clock
+	then := f.onSent
+	f.mu.Unlock()
+	if then != nil {
+		then(id)
+	}
 	return nil
 }
 
@@ -139,8 +150,25 @@ func (f *fakePhones) adb(_ context.Context, args ...string) (string, error) {
 		return out, nil
 	}
 	id := args[1]
-	if args[2] == "reboot" {
+	switch strings.Join(args[2:], " ") {
+	case "reboot":
 		return "", f.command(id)
+	case "reconnect":
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.reconnects = append(f.reconnects, id)
+		return "", nil
+	case "shell true":
+		f.mu.Lock()
+		then, mute := f.onAnswer, f.phones[id].mute
+		f.mu.Unlock()
+		if then != nil {
+			then(id)
+		}
+		if mute {
+			return "", errors.New("adb true did not answer in time")
+		}
+		return "", nil
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -257,6 +285,14 @@ func newRestartEnv(t *testing.T, mutate ...func(*daemon.Config)) *restartEnv {
 	sink := &captureSink{}
 	env := newPrepEnv(t, append(mutate, func(c *daemon.Config) { c.Audit = sink })...)
 	return equip(env, sink)
+}
+
+// newCDRestartEnv is newCDEnv with phones that restart.
+func newCDRestartEnv(t *testing.T) (*restartEnv, *usbFake, *fakeReset) {
+	t.Helper()
+	sink := &captureSink{}
+	env, usb, reset := newCDEnv(t, func(c *daemon.Config) { c.Audit = sink })
+	return equip(env, sink), usb, reset
 }
 
 func equip(env *prepEnv, sink *captureSink) *restartEnv {
@@ -425,9 +461,17 @@ func wantNeeds(t *testing.T, got *daemon.NeedsHand, message string) {
 		}
 		return
 	}
-	if got == nil || got.Reason != daemon.NeedsPasscode || got.Message != message || got.Since == "" {
+	if got == nil || got.Reason != needsReason(message) || got.Message != message || got.Since == "" {
 		t.Fatalf("needs %+v, want %q", got, message)
 	}
+}
+
+// needsReason is the reason that goes with a NeedsHand message.
+func needsReason(message string) string {
+	if message == enterPasscode || message == mayAwaitPasscode {
+		return daemon.NeedsPasscode
+	}
+	return daemon.NeedsUnreachable
 }
 
 // --- who may, and what the holder keeps
@@ -896,9 +940,8 @@ func (e *restartEnv) settledWakes() {
 // A phone under a USB episode that restarts keeps the episode, whatever the
 // listings say meanwhile, and no recovery begins; a CoreDevice reset waits.
 func TestRestart_KeepsEpisodesAndTheReset(t *testing.T) {
-	cd, usb, reset := newCDEnv(t)
-	env := equip(cd, &captureSink{})
-	exhaust(t, cd, usb, "IPHONE-1", 6)
+	env, usb, reset := newCDRestartEnv(t)
+	exhaust(t, env.prepEnv, usb, "IPHONE-1", 6)
 	env.code("IPHONE-1", phonestate.PasscodeNone)
 	helped := usb.helped()
 	away := env.f.pauseAt(10 * time.Second)
@@ -984,7 +1027,7 @@ func TestRestart_Failures(t *testing.T) {
 		needs  string
 	}{
 		"not sent": {"PIXEL-1", func(b *fakeBoot) { b.refuses = "device offline" }, phonestate.PasscodeSet,
-			"no restart command reached it: adb reboot: device offline", nil, ""},
+			"no restart command reached it: adb reboot: device offline", nil, unreachedMessage},
 		"stays":         {"IPHONE-1", func(b *fakeBoot) { b.leaves = 0 }, phonestate.PasscodeSet, "it took the command and did not restart", []string{"sent"}, ""},
 		"never back":    {"IPHONE-1", func(b *fakeBoot) { b.back = 0 }, phonestate.PasscodeUnknown, "it was not back within 5m0s: it is not listed", []string{"sent", "left"}, mayAwaitPasscode},
 		"without a PIN": {"IPHONE-1", func(b *fakeBoot) { b.back = 0 }, phonestate.PasscodeNone, "it was not back within 5m0s: it is not listed", []string{"sent", "left"}, ""},

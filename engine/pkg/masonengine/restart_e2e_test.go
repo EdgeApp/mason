@@ -64,8 +64,14 @@ func (p *stubPhone) turns(state string) {
 // waitListed lists the devices until the phone's entry is ok, and logs it.
 func (p *stubPhone) waitListed(what string, ok func(d map[string]any) bool) map[string]any {
 	p.e.t.Helper()
+	return p.waitWithin(20*time.Second, what, ok)
+}
+
+// waitWithin is waitListed for at most within.
+func (p *stubPhone) waitWithin(within time.Duration, what string, ok func(d map[string]any) bool) map[string]any {
+	p.e.t.Helper()
 	var d map[string]any
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(within); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		code, body := p.e.call(p.e.adminSocket(), "GET", "/v1/devices", "", nil)
 		if code != 200 {
 			p.e.t.Fatalf("devices: %d %v", code, body)
@@ -418,5 +424,85 @@ func TestE2E_PhoneRestart_RefusalsAndFirstUnlock(t *testing.T) {
 	want := append(refused, "unsure:waits for its first unlock")
 	if got := p.restartRecords(); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("records:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// hangs starts an engine whose recovery is quick, and has the phone's shell
+// hang once it is ready and its passcode is read.
+func (p *stubPhone) hangs() {
+	p.e.t.Helper()
+	p.e.env = append(p.e.env, "MAESTRO_D_TEST_RECOVERY_SCALE=300")
+	p.e.start("--audit-dir", filepath.Join(p.e.dir, "audit"))
+	p.waitListed("ready, its passcode read", func(d map[string]any) bool { return isPrep("ready", "")(d) && d["passcode"] == "none" })
+	p.has("hangs", "yes")
+	p.e.t.Logf("its adb shell hangs")
+}
+
+// times is how many lines the stub wrote to file.
+func (p *stubPhone) times(file string) int {
+	data, err := os.ReadFile(filepath.Join(p.dir, file))
+	if err != nil && !os.IsNotExist(err) {
+		p.e.t.Fatal(err)
+	}
+	return strings.Count(string(data), "\n")
+}
+
+// needsUnreachable is a listed phone that needs a hand with message.
+func needsUnreachable(message string) func(map[string]any) bool {
+	return func(d map[string]any) bool {
+		prep, _ := d["prep"].(map[string]any)
+		needs, _ := prep["needsHand"].(map[string]any)
+		return needs["reason"] == "unreachable" && needs["message"] == message
+	}
+}
+
+// A phone whose shell hangs is found out, reconnected and restarted once.
+func TestE2E_PhoneRestart_ByMason(t *testing.T) {
+	p := newStubPhone(t)
+	p.hangs()
+	p.waitWithin(90*time.Second, "restarted by Mason", func(d map[string]any) bool { return d["state"] == "restarting" })
+	p.waitRestart(restartUser{name: "admin"}, "gone", 30*time.Second, func(r map[string]any) bool { return seenOf(r) == "sent left" })
+	if p.times("reconnects") != 1 || p.times("reboots") != 1 {
+		t.Fatalf("%d reconnects and %d reboots, want one each", p.times("reconnects"), p.times("reboots"))
+	}
+	t.Logf("$ cat reconnects reboots\nreconnect\nreboot")
+	p.has("state", "")
+	p.has("booting", "")
+	r := p.waitRestart(restartUser{name: "admin"}, "over", 60*time.Second, func(r map[string]any) bool { return r["running"] == false })
+	if r["outcome"] != "ok" || r["by"] != "mason" || seenOf(r) != "sent left returned prepared" {
+		t.Errorf("its end: %v", r)
+	}
+	p.waitListed("after it", func(d map[string]any) bool {
+		prep, _ := d["prep"].(map[string]any)
+		return d["available"] == true && isPrep("ready", "")(d) && prep["needsHand"] == nil
+	})
+	if got := p.restartRecords(); strings.Join(got, "|") != "ok:" || p.times("reboots") != 1 {
+		t.Errorf("records %q, %d reboots", got, p.times("reboots"))
+	}
+}
+
+func TestE2E_PhoneRestart_NoCommandReachesIt(t *testing.T) {
+	p := newStubPhone(t)
+	p.has("refuses", "yes")
+	p.hangs()
+	p.waitWithin(90*time.Second, "needs a hand", needsUnreachable("no restart command reaches it; force-restart it by hand"))
+	r := p.waitRestart(restartUser{name: "admin"}, "over", 10*time.Second, func(r map[string]any) bool { return r["running"] == false })
+	if r["outcome"] != "failed" || r["by"] != "mason" || p.times("reconnects") != 1 || p.times("reboots") != 0 {
+		t.Errorf("its end: %v, %d reconnects, %d reboots", r, p.times("reconnects"), p.times("reboots"))
+	}
+}
+
+func TestE2E_PhoneRestart_AutoRestartOff(t *testing.T) {
+	p := newStubPhone(t)
+	if err := os.WriteFile(filepath.Join(p.e.home(), "config.json"), []byte(`{"hubDevices":[{"id":"`+stubSerial+`","autoRestart":false}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.hangs()
+	off := needsUnreachable("it does not answer, and Mason does not restart it by itself (automatic restarts are off for it)")
+	p.waitWithin(90*time.Second, "needs a hand", off)
+	time.Sleep(5 * time.Second)
+	p.waitListed("later", off)
+	if got := p.restartRecords(); len(got) != 0 || p.times("reconnects") != 1 || p.times("reboots") != 0 {
+		t.Errorf("records %q, %d reconnects, %d reboots", got, p.times("reconnects"), p.times("reboots"))
 	}
 }

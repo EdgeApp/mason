@@ -68,6 +68,9 @@ type restartAsk struct {
 	// lease is the lease of the caller, whose sessions are closed first;
 	// nil for none.
 	lease *leaseEntry
+	// still, when set, says under s.leaseMu and p.mu, as the hold is taken,
+	// that the restart is still to be made.
+	still func() bool
 }
 
 // restartHold is a restart that runs.
@@ -267,11 +270,14 @@ func (p *preparer) leftForHandLocked(id string) *daemon.DevicePrep {
 	if hand == nil {
 		return nil
 	}
-	step := daemon.PrepStepRestart
-	if facts.ReadLocked {
+	step, reason := daemon.PrepStepRestart, facts.Restart.Reason
+	switch {
+	case hand.Reason == daemon.NeedsUnreachable:
+		step, reason = daemon.PrepStepConnection, hand.Message
+	case facts.ReadLocked:
 		step = daemon.PrepStepUnlock
 	}
-	return &daemon.DevicePrep{State: daemon.PrepFailed, Step: step, Reason: facts.Restart.Reason, Since: hand.Since,
+	return &daemon.DevicePrep{State: daemon.PrepFailed, Step: step, Reason: reason, Since: hand.Since,
 		NeedsHand: hand, Recovery: p.recoveryLocked(id)}
 }
 
@@ -459,6 +465,9 @@ func (p *preparer) takeRestartLocked(ask restartAsk, allowPasscode bool) (*resta
 	case rec != nil && (rec.running || rec.probing):
 		return nil, notReadyErr(daemon.Errorf(daemon.CodeDeviceInUse, "device %s is having its address read; try again", id), daemon.HeldByProbe, rfc3339(rec.heldSince))
 	}
+	if ask.still != nil && !ask.still() {
+		return nil, daemon.Errorf(daemon.CodeDeviceInUse, "device %s is not to be restarted now", id)
+	}
 	if code := s.restarts.of(id).passcode(); code != phonestate.PasscodeNone && !allowPasscode && !s.isMock(id) {
 		has := "may have a passcode"
 		if code == phonestate.PasscodeSet {
@@ -480,6 +489,7 @@ func (p *preparer) takeRestartLocked(ask restartAsk, allowPasscode bool) (*resta
 		e := &facts.Restart
 		if ask.by == daemon.RestartByMason {
 			e.Count++
+			e.TriedAt = now.UTC().Truncate(time.Second)
 		}
 		e.LastAt, e.By, e.Why = now.UTC().Truncate(time.Second), ask.by, ask.why
 		e.Running, e.Outcome, e.Reason, e.Seen, e.ReadySince = true, "", "", "", time.Time{}
@@ -514,8 +524,9 @@ type restartEnd struct {
 	// step is where the phone failed, for its record; "" leaves the record
 	// as the phone's preparation left it.
 	step string
-	// hand is what a person must do; "" for nothing.
-	hand string
+	// hand is what a person must do, for needs (daemon.NeedsPasscode, …); ""
+	// for nothing.
+	hand, needs string
 	// late is that the preparation still waits for the lane.
 	late bool
 }
@@ -579,7 +590,11 @@ func (p *preparer) restartPhone(h *restartHold) restartEnd {
 		p.saw(h, step)
 	})
 	if err != nil {
-		return p.notBack(h, daemon.PrepStepRestart, err.Error(), left)
+		end := p.notBack(h, daemon.PrepStepRestart, err.Error(), left)
+		if errors.Is(err, phonerestart.ErrNotSent) {
+			end.hand, end.needs = unreachedMessage, daemon.NeedsUnreachable
+		}
+		return end
 	}
 	if android {
 		unlock, err := p.phones.AwaitUnlock(p.ctx, id, sent)
@@ -599,7 +614,7 @@ func (p *preparer) restartPhone(h *restartHold) restartEnd {
 func (p *preparer) notBack(h *restartHold, step, reason string, left bool) restartEnd {
 	end := restartEnd{outcome: daemon.RestartFailed, reason: reason, step: step}
 	if left && p.s.restarts.of(h.d.ID).passcode() != phonestate.PasscodeNone {
-		end.hand = mayAwaitPasscode
+		end.hand, end.needs = mayAwaitPasscode, daemon.NeedsPasscode
 	}
 	return end
 }
@@ -625,6 +640,9 @@ func (p *preparer) prepareRestarted(h *restartHold) restartEnd {
 		return restartEnd{outcome: daemon.RestartUnsure, reason: "it is back, and is no longer shared"}
 	}
 	p.mu.Lock()
+	if h.d.Platform == "ios" {
+		p.answersLocked(id) // its lockdown did; an Android phone's shell is to
+	}
 	rec := p.recs[id]
 	if rec == nil {
 		rec = &prepState{platform: h.d.Platform}
@@ -706,7 +724,7 @@ func (p *preparer) endRestart(h *restartHold, end restartEnd) (goesOn bool) {
 		e := &facts.Restart
 		e.Running, e.Outcome, e.Reason = false, end.outcome, end.reason
 		if end.hand != "" {
-			facts.NeedsHand = daemon.NeedsHand{Reason: daemon.NeedsPasscode, Message: end.hand, Since: rfc3339(now)}
+			facts.NeedsHand = daemon.NeedsHand{Reason: end.needs, Message: end.hand, Since: rfc3339(now)}
 		}
 	})
 	wasReady := rec != nil && (rec.state == "" || rec.state == daemon.PrepReady)
@@ -796,12 +814,17 @@ func (s *Server) handleRestartProgress(w http.ResponseWriter, r *http.Request) {
 
 // failPhoneLocked fails phone id's record rec at step for reason: one that
 // does not answer, or that waits for a person. It is prepared again p.retry
-// later, or as it is listed again. The caller holds p.mu, and makes it the
-// phone's last answer.
+// later, or as it is listed again; an unreachable one only once it answers. The
+// caller holds p.mu, and makes it the phone's last answer when it is one.
 func (p *preparer) failPhoneLocked(id string, rec *prepState, step, reason string, now time.Time) {
 	setSince(rec, daemon.PrepFailed, now)
 	rec.state, rec.step, rec.reason, rec.retryAt, rec.address = daemon.PrepFailed, step, reason, now.Add(p.retry), nil
 	rec.destination, rec.failedAt = false, now
+	if p.unreachableLocked(id) {
+		rec.retryAt = time.Time{}
+		logger.Warn("prepare %s: failed (%s): %s; prepared again once it answers", id, step, reason)
+		return
+	}
 	logger.Warn("prepare %s: failed (%s): %s; retried at %s", id, step, reason, rfc3339(rec.retryAt))
 }
 

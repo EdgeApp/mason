@@ -65,7 +65,9 @@ type phoneFacts struct {
 type restartEpisode struct {
 	// Count is how many Mason made by itself; one by a person is not
 	// counted.
-	Count   int       `json:"count"`
+	Count int `json:"count"`
+	// TriedAt is when Mason began its last one.
+	TriedAt time.Time `json:"triedAt,omitzero"`
 	LastAt  time.Time `json:"lastAt,omitzero"`
 	By      string    `json:"by,omitempty"`
 	Why     string    `json:"why,omitempty"`
@@ -303,6 +305,9 @@ func (p *preparer) readyFactsLocked(id string, rec *prepState) bool {
 			*since = rec.since.UTC().Truncate(time.Second)
 		case since.IsZero():
 			*since = p.now().UTC().Truncate(time.Second)
+		case facts.Restart.Count > 0 && p.now().Sub(*since) >= restartEpisodeEnd/p.scale:
+			logger.Info("restart %s: it has been ready since %s; the next restart Mason makes is its first again", id, rfc3339(*since))
+			facts.Restart.Count, facts.Restart.TriedAt = 0, time.Time{}
 		}
 	})
 }
@@ -363,6 +368,9 @@ func (s *Server) fillFacts(d *daemon.DeviceInfo) {
 	}
 	facts := s.restarts.of(d.ID)
 	d.Passcode = facts.passcode()
+	if d.Fault == "" && s.prep != nil && s.prep.unreachable(d.ID) {
+		d.Fault = phonestate.FaultUnreachable // adb lists it as one that works
+	}
 	facts.fill(d)
 }
 
