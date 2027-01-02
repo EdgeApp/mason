@@ -83,6 +83,24 @@ A point is `"x, y"` in CSS pixels of the viewport (or `--x` and `--y`), or
 whatever is still held. Android and iOS answer `UNSUPPORTED` (exit 2)
 naming the browser driver. See [the reference](rest.md#a-pointer-or-a-key-held-between-commands).
 
+**Holding a request between commands** (the browser only). `holdNetwork` holds
+the next request that matches, so the commands after it see the page while it
+waits, until `releaseNetwork` settles it:
+
+```sh
+maestro-d holdNetwork --name save --url '*/api/items' --method POST
+maestro-d tapOn Save
+maestro-d waitForHeldRequest save --json | jq .data.postData
+maestro-d assertVisible "Saving…"                # the page, while the request waits
+maestro-d releaseNetwork save                    # it goes on to its server
+maestro-d releaseNetwork --name save --action fail --reason ConnectionRefused              # or fails
+maestro-d releaseNetwork --name save --action fulfill --response '{status: 503, body: busy}'   # or is answered
+```
+
+A release with nothing held fails the step (exit 1) and says why. A request goes
+on by itself after `--holdTimeoutMs` (60000), and detaching fails what is still
+held. See [the reference](rest.md#held-requests).
+
 Rules:
 
 - **Bare value → scalar field.** Which field is shown by `--help`

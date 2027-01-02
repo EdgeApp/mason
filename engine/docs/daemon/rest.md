@@ -173,7 +173,8 @@ oldest over 64 KB are let go first. A repeat of an id whose answer was let go
 is `INTERRUPTED` with `details.requestId` and `X-Maestro-Replayed: true`: **the
 request ran**, only its answer is gone, and it is not run again. Look at the
 device before sending it under a new id, or a tap happens twice. A
-`getNetworkLog`, which changes nothing, is run again instead.
+`getNetworkLog` or a `waitForHeldRequest`, which change nothing, is run again
+instead.
 
 The CLI and the JavaScript library send a fresh id on each of these calls
 over TCP and, after a reset or refused connection, `PEER_UNAVAILABLE`, or
@@ -1476,8 +1477,8 @@ curl -s -H "$H" $C/switchFrame   -d '{"top":true}'
   whatever has the focus), `setViewport`, `addInitScript`,
   `removeInitScript`, cookies, network mocks and tabs. An init script runs in
   a frame's documents only with `allFrames`.
-  The network log and its waits cover the page and all its frames, whichever
-  is selected. An element's `bounds` are the page's too, so `mask` covers it
+  The network log, its waits and [holds](#held-requests) cover the page and all
+  its frames, whichever is selected. An element's `bounds` are the page's too, so `mask` covers it
   in a screenshot.
 - **The selection follows the frame** through its own navigations. It ends,
   back on the page, with `openLink`, `openBrowser`, `launchApp`, `stopApp`,
@@ -1497,7 +1498,8 @@ Its limits:
   to one it names. By `url` that is by the element's `src`, not by the address
   it redirects to.
 - Console capture, network mocks and `setDeviceEmulation` do not reach a
-  cross-site frame of a leased browser.
+  cross-site frame of a leased browser. A [hold](#held-requests) does, but for
+  the limit named there.
 - `cropOn` returns the whole page on the browser, in a frame or not.
 - While no frame is selected, a step acts inside a same-origin iframe as
   before.
@@ -1569,8 +1571,9 @@ curl -s -H "$H" -X POST $C/getNetworkLog -d '{"url": "*/api/*", "types": ["reque
 - An entry's `type` is `request`, `response`, `failed` or `webSocket`
   (`event` `created`, `handshake`, `frameSent`, `frameReceived`, `error`,
   `closed`). A redirect is one `requestId` with a request and a response for
-  each hop. `mocked` and `blocked` mark what `mockNetwork` answered and
-  `blockNetwork` refused.
+  each hop. `mocked` marks what `mockNetwork`, or a release with
+  `fulfill`, answered, and `blocked` what `blockNetwork`, or a release with
+  `fail`, refused. `hold` is on a request that was [held](#held-requests).
 - `since` answers the entries from that `seq` on, and `nextSeq` is the
   `since` that reads on. `{"entries": false}` answers only `nextSeq`: a mark
   to take before an action.
@@ -1654,6 +1657,138 @@ the page stays: name it in `ignore`, or read the body. While
 `offline` event when a frame or popup of its closes.
 
 Android, iOS and every other driver answer `UNSUPPORTED`.
+
+### Held requests
+
+On a browser, a test can hold a request the page sends, check what the page
+shows meanwhile, and settle the request in a later step: let it go on, answer
+it, or fail it. The request does not reach its server while it is held.
+
+```sh
+curl -s -H "$H" $C/holdNetwork        -d '{"name": "save", "url": "*/api/items", "method": "POST"}'
+curl -s -H "$H" $C/tapOn              -d '{"text": "Save"}'
+curl -s -H "$H" $C/waitForHeldRequest -d '{"name": "save"}'      # its url, method, headers and body
+curl -s -H "$H" $C/assertVisible      -d '{"text": "Saving…"}'
+curl -s -H "$H" $C/releaseNetwork     -d '{"name": "save"}'      # {"released": 1}
+curl -s -H "$H" $C/assertVisible      -d '{"text": "Saved"}'
+```
+
+In a flow, here with a failure in place of the answer:
+
+```yaml
+- holdNetwork: {name: save, url: '*/api/items', method: POST}
+- tapOn: Save
+- waitForHeldRequest: save
+- assertVisible: Saving…
+- releaseNetwork: {name: save, action: fail, reason: ConnectionRefused}
+- assertVisible: Could not save
+```
+
+| Step | Fields | `data` |
+| --- | --- | --- |
+| `holdNetwork` | `name` and `url` (required), `method`; `count`: `1` (default) or `all`; `holdTimeoutMs`: 1 to 600000, default 60000 | none |
+| `waitForHeldRequest` (bare value: `name`) | `name` (required); `index` (default 0, the oldest), for a hold of `count: all`; `timeout` (default 30000); `output` | `{"url", "method", "headers", "postData", "postDataTruncated"}` |
+| `releaseNetwork` (bare value: `name`) | `name` (required); `action`: `continue` (default), `fulfill` or `fail`; `count`: `1` or `all` (default); `response`: `{"status", "headers", "body"}`, with `fulfill` only, `status` 200 to 599, default 200; `reason`, with `fail` only, default `Failed` | `{"released"}`: how many requests it settled |
+
+`url` and `method` match as [`mockNetwork`](commands.md#mocknetwork)'s do.
+`reason` is a name of CDP's
+[`Network.ErrorReason`](https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ErrorReason),
+such as `ConnectionRefused`, `TimedOut` or `InternetDisconnected`. A value that
+a step does not take is `USAGE`.
+
+- **Which request.** Of two holds that match a request, the older takes it. Two
+  `count: 1` holds on one URL therefore take the first and the second request, and
+  can be released in either order. A CORS preflight is not held unless `method`
+  is `OPTIONS`. Each hop of a redirect that matches is held again.
+- **Waiting** changes nothing: `waitForHeldRequest` answers the same request
+  each time until that is settled. It fails at once when the hold is over.
+- **Releasing** with `count: all` settles all that is held and ends the hold.
+  With `count: 1` it settles the oldest, and a hold of `count: all` goes on
+  taking requests. So does one that has nothing when it is released: the release
+  fails, and `clearNetworkMocks` drops the hold. When the browser does not
+  confirm some of the requests in time, or refuses to settle them, the step fails
+  and says how many it settled. Those others stay held.
+- **Names** belong to the session, not to a tab, so a release works from any
+  tab. `holdNetwork` fails when a hold of that name holds a request; any other
+  hold of that name it replaces. A `holdNetwork` that fails lets go of what it had
+  already taken.
+- **Mocks and blocks.** A hold comes before both. A request that `continue` or
+  the timeout lets go then meets the mocks and blocks in force at that moment.
+- **Errors** are `COMMAND_FAILED`. An unknown name fails at once. A release with
+  nothing to settle fails and says why: no request came, the timeout let it go,
+  the page canceled it or left, or an earlier release settled it.
+- **In the [network log](#network-log)** the request's entry has `hold`:
+  `{"name", "state", "heldMs"}`. `state` is `held`, and then `continued`,
+  `fulfilled`, `failed`, `timedOut`, `canceled` (the page gave the request up) or
+  `cleared` (by `clearNetworkMocks`). `heldMs` comes with the outcome.
+- **The data holds credentials** as sent, and goes to the caller only, as the
+  network log's does. `postData` is cut at the log's `maxPayloadBytes`.
+
+**No hold lasts for ever.** Each request goes on by itself `holdTimeoutMs` after
+it was held. A hold of `count: 1` is then over; one of `count: all` takes the next.
+`clearNetworkMocks` lets all held requests go on and drops every hold, mock and
+block. When the session ends (a detach, the end of a lease, or a caller that is
+gone), a held request is failed and never reaches its server.
+
+**When the page gives a request up**, by canceling it, leaving or reloading, the
+request is no longer held, and a hold of `count: 1` takes the next that matches:
+the same request after a reload, say. Its `state` is then:
+
+- `canceled` when the page canceled it, and when Chrome dropped it with the page,
+  as it does with a plain `fetch` at a reload.
+- `continued` when the page left by itself and Chrome still had the request: a
+  beacon, a `keepalive` request, or any request of a page that Chrome keeps for
+  `back`. It goes on, as it would without the hold.
+- `canceled` for all of them after an `openLink`, which stops the page's loading
+  before it leaves. Chrome still sends a beacon then.
+
+`continued` on a request whose page, frame or tab is gone means that Mason no
+longer holds it, not that the server got it: Chrome may have canceled it. When it
+matters, check at the server.
+
+**What a hold covers**: the tab that is current at `holdNetwork`, with its frames
+and dedicated workers, also those that start later, and frames that run in a
+process of their own, as cross-site ones do in a leased browser. Mocks and blocks
+do not reach these last, so a request that `continue` lets go there goes to its
+server. When Chrome does not let Mason hold the requests of such a frame, the
+timeout of `waitForHeldRequest` names it. A hold does not cover:
+
+- Popups and other tabs (switch to the tab first, then hold), shared workers and
+  service workers.
+- The script of a worker that another worker starts.
+- What a frame fetches after it has gone back to the page's own site, in a leased
+  browser: a payment frame that returns to the shop, say. While it showed another
+  site it had a process of its own, and Chrome pauses nothing that the page it
+  comes back with fetches. Such a request goes to its server, and
+  `waitForHeldRequest` times out. `mockNetwork` and `blockNetwork` miss it too. A
+  frame that goes to another site, or on to a third one, is covered.
+- WebSockets: a `url` that starts with `ws:` or `wss:` is `USAGE`. To keep a page
+  from connecting again, hold the HTTP request it makes before that, or wrap
+  `WebSocket` with an [init script](#init-scripts). An `EventSource` can be held.
+
+Its limits:
+
+- A session runs one step at a time. An `openLink` whose document, or a script
+  the page loads with, is held does not return before the request goes on or the
+  step [stalls](#browser-stalls), and a release sent meanwhile waits behind it.
+  Start such a navigation with a tap or a script instead.
+- While a hold of `count: 1` has its request, each further request that matches
+  waits up to 500 ms, in case the page gave the first one up, and then goes on.
+- The script of a worker that the page terminates stays `held` until a release or
+  the timeout, because the browser does not say that it is no longer wanted.
+- `waitForNetworkIdle` counts a held request as running; `ignore` leaves it out.
+- A session holds at most 1000 requests, and at most the log's `maxBytes` of
+  their URLs, headers and bodies. A request past that goes on, and the hold's next
+  error says so.
+- At the end of the session, a request that the page first makes while the
+  browser is already closing can still go out. When the browser does not confirm
+  within 2 s that the held requests have failed, or a step is stuck while there
+  is a hold, it is killed in place of closed. A caller's own profile
+  (`extra.userDataDir`) stays, but may lack what the browser had not yet written
+  to it, such as the newest cookies.
+
+Holds need the network log: where that could not be turned on, the steps fail as
+the log's do. Android, iOS and every other driver answer `UNSUPPORTED`.
 
 ### Init scripts
 

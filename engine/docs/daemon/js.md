@@ -303,6 +303,31 @@ await dev.waitForNetworkIdle({ ignore: ['*/poll'] })
 The attach's `extra: { networkLog: { bodies: true } }` (`NetworkLogOptions`)
 also keeps response bodies. The entries hold cookies and tokens as sent.
 
+`holdNetwork` holds a request on the browser, so a test can check what the page
+shows while it waits. `waitForHeldRequest` gives the request (`HeldRequest`), and
+`releaseNetwork` lets it go on, answers it or fails it, and gives
+`NetworkReleaseResult` (`{released}`); other devices reject all three with
+`UNSUPPORTED` ([held requests](rest.md#held-requests)):
+
+```js
+await dev.holdNetwork({ name: 'save', url: '*/api/items', method: 'POST' })
+await dev.tapOn('Save')
+const { postData } = (await dev.waitForHeldRequest('save')).data
+await dev.assertVisible('Saving…')
+await dev.releaseNetwork('save') // the request goes on to its server
+await dev.assertVisible('Saved')
+```
+
+To test an error, release the request with one of these instead:
+
+```js
+await dev.releaseNetwork({ name: 'save', action: 'fail', reason: 'ConnectionRefused' })
+await dev.releaseNetwork({ name: 'save', action: 'fulfill', response: { status: 503, body: 'busy' } })
+```
+
+A request held for `holdTimeoutMs` (60 s by default) goes on by itself, and
+`detach()` fails what is still held.
+
 `setDeviceEmulation` emulates reduced motion, contrast, a time zone, a
 locale and more, and resolves, as `resetDeviceEmulation` and
 `getDeviceEmulation` do, with the emulation in force
