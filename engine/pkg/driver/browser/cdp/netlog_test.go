@@ -814,10 +814,13 @@ func TestNetworkRecorderPasses(t *testing.T) {
 	}
 	<-entered
 	// A mocked request does not wait for the pass.
-	d.networkMocks = []networkMock{{URLPattern: "/m", Status: 200}}
+	d.fetch = startInterceptor(&recordingClient{postingClient: f}, d.netlog)
+	if err := d.fetch.mock(context.Background(), "s", &networkMock{pattern: "/m"}); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan struct{})
 	go func() {
-		d.handleInterceptedRequest(&proto.FetchRequestPaused{RequestID: "1", NetworkID: "n", Request: &proto.NetworkRequest{URL: "http://x/m"}})
+		d.fetch.take(&rodcdp.Event{SessionID: "s", Method: "Fetch.requestPaused", Params: []byte(`{"requestId":"1","networkId":"n","request":{"url":"http://x/m"}}`)})
 		close(done)
 	}()
 	select {
