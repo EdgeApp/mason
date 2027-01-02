@@ -5362,6 +5362,13 @@ export const locked: EngineDevice = {
 itself. A phone that is listed and cannot be used carries `fault`:
 `untrusted`, `unreachable` or `other`.
 
+On the Test devices page a phone's row offers **Restart** to the holder of
+its lease, and to a manager while nobody holds it. It always asks first, and
+says when the phone has or may have a passcode; confirming then sends
+`allowPasscode`. While the phone is not ready, a line under its state says who
+restarted it last, when and how that ended. **Mason may restart this phone**
+in the node's editor is its `autoRestart`.
+
 ### Browsers
 
 A node can offer headless Chrome browsers as test devices, by count, in

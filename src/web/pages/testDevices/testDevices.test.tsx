@@ -6,6 +6,7 @@ import type {
   TestMachine,
   TestMachineMonitor,
 } from '../../../shared/api/testMachines.js'
+import type { EngineDevice } from '../../../shared/api/testDevices.js'
 import type { Role } from '../../../shared/permissions.js'
 import {
   hidePage,
@@ -26,10 +27,11 @@ import {
   prepChip,
   prepPollMs,
   prepTiming,
+  recoveryLine,
   sameRow,
   startsAt,
 } from './DevicesTab.js'
-import { nodeOf, typeOf } from './device.js'
+import { leaseState, nodeOf, typeOf } from './device.js'
 import { changesTable, feedTiming, sseParser } from './live.js'
 import { glyph } from '../../ui/icons.js'
 import { revealOf, swaps } from '../../test/nodes.js'
@@ -1002,6 +1004,7 @@ describe('Test devices', () => {
         onEnd: (): void => undefined,
         onView: (): void => undefined,
         onPrepare: (): void => undefined,
+        onRestart: (): void => undefined,
       }
       const names = {}
       const at = new Date('2026-12-01T09:00:10Z')
@@ -1142,6 +1145,44 @@ describe('Test devices', () => {
         }),
         false,
       )
+      // How long ago a phone that is not ready was restarted, and a ready
+      // phone's restart, which its row does not show.
+      const restarted = (state: string): Parameters<typeof sameRow>[0] => ({
+        ...props,
+        row: {
+          device: {
+            ...prepared.row.device,
+            prep: {
+              state,
+              recovery: {
+                restart: {
+                  count: 1,
+                  lastAt: '2026-12-01T08:50:00Z',
+                  by: 'mason' as const,
+                  outcome: 'failed' as const,
+                },
+              },
+            },
+          },
+          own: false,
+        },
+      })
+      for (const [state, second, same] of [
+        ['failed', 50, true],
+        ['failed', 70, false],
+        ['ready', 20, true],
+      ] as const)
+        assert.equal(
+          sameRow(
+            { ...restarted(state) },
+            {
+              ...restarted(state),
+              now: new Date(Date.parse('2026-12-01T09:00:00Z') + second * 1000),
+            },
+          ),
+          same,
+          `${state} ${second}`,
+        )
     })
 
     it('U45 shows a browser’s feature chips in one row after its model, and none on a phone', async () => {
@@ -1999,6 +2040,460 @@ describe('Test devices', () => {
       assert.equal(age('2030-01-01T00:59:30Z', now), 'just now')
       assert.equal(age('2030-01-01T00:55:00Z', now), '5 m ago')
       assert.equal(age('2029-12-31T23:55:00Z', now), '1 h 5 m ago')
+    })
+  })
+
+  describe('restart', () => {
+    const NOW = new Date('2030-01-01T12:00:00Z')
+    const phone = (fields: Record<string, unknown> = {}): EngineDevice =>
+      ({
+        id: 'px@k',
+        hub: 'k',
+        localId: 'px',
+        platform: 'android',
+        kind: 'device',
+        name: 'Pixel 8',
+        ready: true,
+        available: true,
+        passcode: 'none',
+        prep: { state: 'ready' },
+        address: { ipv4: '192.0.2.10', source: 'adb', readAt: 'junk' },
+        ...fields,
+      }) as EngineDevice
+    const lease = (holder: string): Record<string, unknown> => ({
+      lease: { holder, expiresAt: inAnHour() },
+      available: false,
+    })
+    /** The page over these devices; each one's lease is in the leases list. */
+    const show = (
+      role: Role,
+      list: EngineDevice[],
+      extra: Record<string, Reply> = {},
+    ): Harness =>
+      open(role, 'master', {
+        [`${API}/devices`]: () =>
+          new Response(JSON.stringify({ ok: true, devices: list })),
+        [`${API}/leases`]: () =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              leases: list.flatMap((device) =>
+                device.lease == null
+                  ? []
+                  : [
+                      {
+                        id: `L-${device.id}`,
+                        device: device.id,
+                        state: 'active',
+                        ...device.lease,
+                      },
+                    ],
+              ),
+            }),
+          ),
+        ...extra,
+      })
+    const actionsOf = (id: string): string[] =>
+      [...row(id).querySelectorAll('[data-action]')].map(
+        (button) => button.getAttribute('data-action')!,
+      )
+    const restartButton = async (): Promise<HTMLElement> =>
+      await screen.findByRole('button', { name: 'Restart Pixel 8' })
+    const RESTARTING = { state: 'preparing', step: 'restart' }
+
+    it('U13 offers Restart to the lease’s holder, and to a manager while nobody holds the phone', async () => {
+      for (const [role, fields, offered] of [
+        ['manager', {}, ['lease', 'restart', 'commands']],
+        [
+          'manager',
+          lease('account:1'),
+          ['view', 'release', 'restart', 'commands'],
+        ],
+        ['manager', lease('account:7'), ['end', 'commands']],
+        ['developer', {}, ['lease']],
+        ['developer', lease('account:1'), ['view', 'release', 'restart']],
+        ['developer', lease('account:7'), []],
+        ['tester', {}, []],
+        // A phone that is not ready is the main use.
+        [
+          'manager',
+          { ready: false, available: false, prep: { state: 'failed' } },
+          ['restart', 'commands'],
+        ],
+        [
+          'manager',
+          {
+            ready: false,
+            available: false,
+            prep: undefined,
+            fault: 'unreachable',
+          },
+          ['restart', 'commands'],
+        ],
+        ['manager', { platform: 'ios' }, ['lease', 'restart', 'commands']],
+        // Not while it restarts, for its holder neither.
+        [
+          'manager',
+          { ready: false, state: 'restarting', prep: RESTARTING },
+          ['commands'],
+        ],
+        [
+          'manager',
+          {
+            ...lease('account:1'),
+            ready: false,
+            state: 'restarting',
+            prep: RESTARTING,
+          },
+          ['view', 'release', 'commands'],
+        ],
+        // Every other kind.
+        [
+          'manager',
+          { platform: 'ios', kind: 'simulator' },
+          ['lease', 'commands'],
+        ],
+        ['manager', { kind: 'emulator' }, ['lease', 'commands']],
+        ['manager', { platform: 'tvos', kind: 'tv' }, ['lease', 'commands']],
+        [
+          'manager',
+          { platform: 'web', kind: 'browser' },
+          ['lease', 'commands'],
+        ],
+        [
+          'manager',
+          { platform: 'macos', kind: 'device' },
+          ['lease', 'commands'],
+        ],
+        [
+          'manager',
+          { platform: 'mock', kind: undefined },
+          ['lease', 'commands'],
+        ],
+        ['manager', { provider: 'devicefarm' }, ['lease', 'commands']],
+      ] as Array<[Role, Record<string, unknown>, string[]]>) {
+        show(role, [phone(fields)])
+        await table()
+        await until(
+          () =>
+            row('px@k') != null && actionsOf('px@k').join() === offered.join(),
+          `${role} ${JSON.stringify(fields)}: ${offered.join()}`,
+        )
+        cleanup()
+      }
+      // On a card, as the run page's Restart.
+      const restore = matchMedia((query) => query.includes('max-width'))
+      try {
+        show('manager', [phone()])
+        const button = await restartButton()
+        assert(button.classList.contains('m-btn--secondary'))
+        assert(button.classList.contains('m-btn--sm'))
+        assert.equal(
+          button.querySelector('.m-icon')?.textContent,
+          glyph('replay'),
+        )
+      } finally {
+        restore()
+      }
+    })
+
+    it('U13 asks first in the words of the phone’s passcode, sends allowPasscode, and closes when it restarts', async () => {
+      for (const [passcode, holder, message, allowPasscode] of [
+        [
+          'none',
+          false,
+          'Pixel 8 restarts and is back in a few minutes.',
+          false,
+        ],
+        [
+          'set',
+          false,
+          'Pixel 8 has a passcode. After the restart somebody must enter it on the phone.',
+          true,
+        ],
+        [
+          'unknown',
+          false,
+          'Pixel 8 may have a passcode. After the restart somebody may have to enter it on the phone.',
+          true,
+        ],
+        [
+          undefined,
+          true,
+          'Pixel 8 may have a passcode. After the restart somebody may have to enter it on the phone. Your lease stays; open sessions close.',
+          true,
+        ],
+        [
+          'none',
+          true,
+          'Pixel 8 restarts and is back in a few minutes. Your lease stays; open sessions close.',
+          false,
+        ],
+      ] as const) {
+        const answer = held(200, { ok: true, device: phone() })
+        const headers: Array<string | null> = []
+        show(
+          'manager',
+          [phone({ passcode, ...(holder ? lease('account:1') : {}) })],
+          {
+            [`POST ${API}/devices/px%40k/restart`]: async (
+              url: string,
+              init: RequestInit,
+            ) => {
+              headers.push(new Headers(init.headers).get('X-Maestro-Lease'))
+              return await answer.reply(url, init)
+            },
+          },
+        )
+        fireEvent.click(await restartButton())
+        const alert = await screen.findByRole('alertdialog', {
+          name: 'Restart Pixel 8?',
+        })
+        assert.equal(alert.querySelector('p')?.textContent, message)
+        const confirm = within(alert).getByRole('button', { name: 'Restart' })
+        assert.equal(
+          confirm.classList.contains('m-btn--danger-filled'),
+          passcode !== 'none',
+        )
+        fireEvent.click(confirm)
+        await until(() => confirm.getAttribute('aria-busy') === 'true', 'busy')
+        assert.deepEqual(answer.bodies, [{ allowPasscode }])
+        assert.deepEqual(headers, [holder ? 'L-px@k' : null])
+        answer.release()
+        await screen.findByText('Restarting Pixel 8')
+        await until(
+          () => screen.queryByRole('alertdialog') == null,
+          'the confirmation closed',
+        )
+        cleanup()
+      }
+    })
+
+    it('U13 Cancel restarts nothing; a refusal says its text and leaves the confirmation open', async () => {
+      let posted = 0
+      show('manager', [phone()], {
+        [`POST ${API}/devices/px%40k/restart`]: () => {
+          posted++
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: {
+                code: 'DEVICE_IN_USE',
+                message: 'device px is reserved from 12:10',
+              },
+            }),
+            { status: 409 },
+          )
+        },
+      })
+      fireEvent.click(await restartButton())
+      const alert = await screen.findByRole('alertdialog')
+      fireEvent.click(within(alert).getByRole('button', { name: 'Cancel' }))
+      await until(() => screen.queryByRole('alertdialog') == null, 'closed')
+      assert.equal(posted, 0)
+      fireEvent.click(await restartButton())
+      fireEvent.click(
+        within(await screen.findByRole('alertdialog')).getByRole('button', {
+          name: 'Restart',
+        }),
+      )
+      await screen.findByText('device px is reserved from 12:10')
+      assert.equal(posted, 1)
+      assert.ok(screen.queryByRole('alertdialog'))
+    })
+
+    it('U13 words the chip of a restart and of a phone that needs a hand, with Retry only while it is listed ready', () => {
+      const needsHand = {
+        reason: 'passcode',
+        message: 'enter the passcode on the phone',
+      }
+      const chip = (fields: Record<string, unknown>): unknown => {
+        const { status, label, retry } = prepChip(phone(fields), NOW)!
+        return [status, label, retry]
+      }
+      assert.deepEqual(chip({ ready: false, prep: RESTARTING }), [
+        'setting_up',
+        'Preparing — restarting the phone',
+        false,
+      ])
+      const hand = 'Needs a hand: enter the passcode on the phone'
+      for (const ready of [true, false]) {
+        assert.deepEqual(
+          chip({ ready, prep: { state: 'failed', step: 'unlock', needsHand } }),
+          ['attention', hand, ready],
+        )
+        assert.deepEqual(
+          chip({
+            ready,
+            prep: {
+              state: 'failed',
+              step: 'connection',
+              reason: 'it does not answer',
+            },
+          }),
+          ['attention', 'Not ready: it does not answer', ready],
+        )
+      }
+    })
+
+    it('U13 words how the last restart of a phone that is not ready ended', () => {
+      const line = (
+        restart: Record<string, unknown>,
+        fields: Record<string, unknown> = {},
+        state = 'failed',
+      ): string | undefined =>
+        recoveryLine(
+          phone({
+            prep: {
+              state,
+              recovery: {
+                restart: {
+                  count: 1,
+                  lastAt: '2030-01-01T11:48:00Z',
+                  by: 'mason',
+                  ...restart,
+                },
+              },
+            },
+            ...fields,
+          }),
+          NOW,
+        )
+      const failed = { outcome: 'failed' }
+      const words = 'Restarted by Mason 12 m ago, did not help'
+      assert.equal(line(failed), words)
+      assert.equal(
+        line({ outcome: 'ok' }),
+        'Restarted by Mason 12 m ago, worked, then failed again',
+      )
+      assert.equal(
+        line({ outcome: 'unsure', by: 'person' }),
+        'Restarted by hand 12 m ago, result unknown',
+      )
+      assert.equal(
+        line({ ...failed, nextAt: '2030-01-01T17:00:00Z' }),
+        `${words}; next try in 5 h`,
+      )
+      assert.equal(line({ ...failed, nextAt: '2030-01-01T11:59:00Z' }), words)
+      assert.equal(line({ ...failed, nextAt: 'junk' }), words)
+      assert.equal(
+        line({ ...failed, lastAt: 'junk' }),
+        'Restarted by Mason, did not help',
+      )
+      // None until it has an outcome, and none on a ready phone.
+      assert.equal(line({}), undefined)
+      assert.equal(line(failed, {}, 'ready'), undefined)
+      // Listed not ready, whatever its preparation's state.
+      assert.equal(line(failed, { ready: false }, 'ready'), words)
+      // None while another runs, whose record still has the earlier outcome.
+      assert.equal(
+        line(failed, {
+          ready: false,
+          prep: {
+            ...RESTARTING,
+            recovery: {
+              restart: {
+                count: 1,
+                lastAt: '2030-01-01T11:48:00Z',
+                by: 'mason',
+                ...failed,
+              },
+            },
+          },
+        }),
+        undefined,
+      )
+      assert.equal(recoveryLine({ ready: false }, NOW), undefined)
+    })
+
+    it('U13 a failed restart’s line opens under the chip and closes when another begins, the chip staying open', async () => {
+      const saved = { ...prepTiming }
+      prepTiming.preparingMs = 40
+      prepTiming.preparedMs = 40
+      const restart = {
+        count: 0,
+        lastAt: new Date(Date.now() - 12 * 60_000 - 5000).toISOString(),
+        by: 'person',
+      }
+      const away = { ready: false, available: false }
+      const list = [phone()]
+      const become = async (fields: Record<string, unknown>): Promise<void> => {
+        list[0] = phone(fields)
+        await idle(0)
+      }
+      try {
+        show('manager', list)
+        await table()
+        await until(() => row('px@k')?.textContent!.includes('192.0.2.10'))
+        const chip = (): HTMLElement =>
+          revealOf(row('px@k').querySelector('[data-prep]')!)
+        const shown = (): HTMLElement | null =>
+          row('px@k').querySelector('[data-recovery]')
+        assert.equal(shown(), null)
+        const kept = chip()
+        await become({
+          ...away,
+          prep: {
+            state: 'failed',
+            step: 'restart',
+            reason: 'took the command and did not restart',
+            recovery: { restart: { ...restart, outcome: 'failed' } },
+          },
+        })
+        await until(() => shown() != null, 'the line')
+        assert.equal(
+          shown()!.textContent,
+          'Restarted by hand 12 m ago, did not help',
+        )
+        assert(shown()!.classList.contains('m-testdevices__prepspace'))
+        assert.ok(
+          shown()!.querySelector(
+            '.m-testdevices__prep > .m-t-caption.m-secondary',
+          ),
+        )
+        assert.ok(revealOf(shown()!).hasAttribute('data-open'))
+        assert.notEqual(revealOf(shown()!), chip())
+        assert.match(row('px@k').textContent!, /Offline/)
+        assert.equal(
+          screen.queryByRole('button', { name: 'Retry preparing Pixel 8' }),
+          null,
+        )
+        await become({
+          ...away,
+          state: 'restarting',
+          prep: { ...RESTARTING, recovery: { restart } },
+        })
+        await until(() => shown() == null, 'the line closed')
+        assert.equal(chip(), kept)
+        assert.ok(kept.hasAttribute('data-open'))
+        assert.match(
+          row('px@k').textContent!,
+          /Preparing — restarting the phone/,
+        )
+        assert.doesNotMatch(row('px@k').textContent!, /Offline/)
+      } finally {
+        Object.assign(prepTiming, saved)
+      }
+    })
+
+    it('U13 a phone that restarts is Preparing, a leased one shows its lease, and an unreachable one is Offline', () => {
+      const away = { ready: false, state: 'restarting', prep: RESTARTING }
+      assert.equal(leaseState(phone(away)), 'preparing')
+      assert.equal(
+        leaseState(phone({ ...away, state: 'offline' })),
+        'preparing',
+      )
+      assert.equal(leaseState(phone({ ...away, ...lease('key:3') })), 'taken')
+      assert.equal(
+        leaseState(
+          phone({
+            ready: false,
+            fault: 'unreachable',
+            prep: { state: 'failed', step: 'connection' },
+          }),
+        ),
+        'offline',
+      )
     })
   })
 
@@ -3685,6 +4180,134 @@ describe('Test devices → Nodes', () => {
     assert.equal(panel(), kept)
   })
 
+  const MAY_RESTART = 'Mason may restart this phone'
+
+  it('U13 turns Mason’s restarts of a phone off and on, saves only off, and loads it again', async () => {
+    const puts: Array<{ devices: Array<Record<string, unknown>> }> = []
+    let autoRestart: boolean | undefined
+    const view = (): unknown =>
+      workerView({
+        shared: [
+          {
+            id: 'a-1',
+            name: 'Pixel 8',
+            description: '',
+            ...(autoRestart == null ? {} : { autoRestart }),
+            unshareAfterLease: false,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        discovered: [
+          {
+            id: 'a-1',
+            name: 'Pixel 8',
+            platform: 'android',
+            kind: 'device',
+            shared: true,
+          },
+        ],
+      })
+    openNodes({
+      '/api/v2/nodes/fp-w1/devices': () => new Response(JSON.stringify(view())),
+      'PUT /api/v2/nodes/fp-w1/devices': (_url: string, init: RequestInit) => {
+        const put = JSON.parse(String(init.body))
+        puts.push(put)
+        autoRestart = put.devices[0].autoRestart
+        return new Response(JSON.stringify(view()))
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+    const sheet = await screen.findByRole('dialog', {
+      name: 'w1’s test devices',
+    })
+    await choose(sheet, 'Pixel 8')
+    const box = (): HTMLInputElement =>
+      within(sheet).getByRole('checkbox', { name: MAY_RESTART })
+    const save = (): HTMLButtonElement =>
+      within(sheet).getByRole('button', { name: 'Save' })
+    assert.equal(box().checked, true)
+    assert.equal(
+      document.getElementById(box().getAttribute('aria-describedby')!)
+        ?.textContent,
+      'Only when it has failed, nobody uses it and it has no passcode. Off: only a person restarts it.',
+    )
+    // After the lease maximum, before Unshare.
+    const group = within(sheet).getByRole('group', { name: 'Pixel 8' })
+    const at = (element: Element): number =>
+      [...group.children].findIndex((child) => child.contains(element))
+    assert.equal(
+      at(box()),
+      at(within(group).getByLabelText(/^Lease maximum/)) + 1,
+    )
+    assert.equal(
+      at(within(group).getByRole('button', { name: 'Unshare Pixel 8' })),
+      at(box()) + 1,
+    )
+    for (const [checked, sent] of [
+      [false, { id: 'a-1', name: 'Pixel 8', autoRestart: false }],
+      [true, { id: 'a-1', name: 'Pixel 8' }],
+    ] as const) {
+      fireEvent.click(box())
+      assert.equal(box().checked, checked)
+      assert.equal(save().disabled, false)
+      const before = puts.length
+      fireEvent.click(save())
+      await until(() => puts.length === before + 1, 'the PUT')
+      assert.deepEqual(puts.at(-1)!.devices, [sent])
+      await until(
+        () => save().disabled && save().getAttribute('aria-busy') == null,
+        'the save read back',
+      )
+      assert.equal(box().checked, checked)
+    }
+  })
+
+  it('U13 asks whether Mason may restart a device that is not found, and no longer once it is found as no phone', async () => {
+    const saved = { ...settling }
+    settling.ms = 30
+    let kind: string | undefined
+    try {
+      openNodes({
+        '/api/v2/nodes/fp-w1/devices': () =>
+          new Response(
+            JSON.stringify(
+              workerView({
+                discovered:
+                  kind == null
+                    ? []
+                    : [{ id: 'a-1', platform: 'android', kind, shared: true }],
+                pending: true,
+              }),
+            ),
+          ),
+      })
+      fireEvent.click(await screen.findByRole('button', { name: 'Edit w1' }))
+      const sheet = await screen.findByRole('dialog', {
+        name: 'w1’s test devices',
+      })
+      await choose(sheet, 'Pixel 8')
+      const box = (): HTMLElement | null =>
+        within(sheet).queryByRole('checkbox', { name: MAY_RESTART })
+      const reveal = revealOf(box()!)
+      for (const [found, open] of [
+        ['emulator', false],
+        ['device', true],
+        ['emulator', false],
+        [undefined, true],
+      ] as const) {
+        kind = found
+        await until(
+          () => reveal.hasAttribute('data-open') === open,
+          `${found ?? 'not found'}`,
+        )
+        await until(() => (box() != null) === open)
+      }
+    } finally {
+      Object.assign(settling, saved)
+    }
+  })
+
   it('puts the conditioner in a Reveal as Traffic shaping changes', async () => {
     const sheet = await editorOf()
     fireEvent.click(optionOf(sheet, 'Pixel 8'))
@@ -3692,7 +4315,8 @@ describe('Test devices → Nodes', () => {
     const reveals = (): Element[] => [
       ...group.querySelectorAll(':scope > .m-grow'),
     ]
-    assert.equal(reveals().length, 1)
+    // The conditioner's, then the one of whether Mason may restart a phone.
+    assert.equal(reveals().length, 2)
     assert.ok(!reveals()[0]!.hasAttribute('data-open'))
     fireEvent.change(within(group).getByLabelText(/^Traffic shaping/), {
       target: { value: 'conditioner' },

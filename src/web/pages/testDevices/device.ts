@@ -1,5 +1,6 @@
 // What a shared device is, as the Test devices page and a worker's own page
-// say it: its node, its type, and whether it can be leased now. One function
+// say it: its node, its type, whether it is a phone that can be restarted, and
+// whether it can be leased now. One function
 // (`leaseState`) decides the last, so the Current lease cell, the Lease
 // button and the filter cannot disagree.
 import type { EngineDevice } from '../../../shared/api/testDevices.js'
@@ -27,6 +28,20 @@ export function typeOf(device: EngineDevice): string {
     : `${platform} ${device.kind}`
 }
 
+/** Whether a device is a physical iPhone, iPad or Android phone: what Mason restarts. */
+export const isPhone = (device: {
+  platform?: string
+  kind?: string
+  provider?: string
+}): boolean =>
+  (device.platform === 'ios' || device.platform === 'android') &&
+  device.kind === 'device' &&
+  (device.provider ?? '') === ''
+
+/** Whether a restart of the phone runs now. */
+export const isRestarting = (device: Pick<EngineDevice, 'prep'>): boolean =>
+  device.prep?.state === 'preparing' && device.prep.step === 'restart'
+
 /** Whether a phone's own address has been read. */
 export const hasAddress = (device: Pick<EngineDevice, 'address'>): boolean =>
   device.address?.ipv4 != null && device.address.ipv4 !== ''
@@ -44,10 +59,12 @@ export type LeaseState =
 /**
  * A device's lease state: a current lease first, whatever else is wrong with
  * the device; then what keeps it from being leased on this page; else free.
+ * A phone that restarts is being prepared, not offline, though it is away.
  * A device the engine does not prepare (no `prep`) needs no address.
  */
 export function leaseState(device: EngineDevice): LeaseState {
   if (device.lease != null) return 'taken'
+  if (isRestarting(device)) return 'preparing'
   if (device.state === 'offline' || device.ready === false) return 'offline'
   if (device.prep?.state === 'preparing') return 'preparing'
   if (device.prep?.state === 'failed') return 'notReady'
