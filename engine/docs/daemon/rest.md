@@ -388,6 +388,7 @@ listed once, as `avd:<name>`; booting it returns the emulator's serial.
 | --- | --- |
 | `ready` | booted / online, so it can be attached |
 | `fault` | why a phone that is listed cannot be used: `untrusted` (somebody has to unlock it and trust the computer; adb's `unauthorized`), `unreachable` (it is attached and does not answer; adb's `offline`) or `other`. `state` has the words. Omitted for a phone that works and for any other device |
+| `passcode` | Mason's engine: whether a phone it prepares has a passcode, as it last read it: `set`, `none` or `unknown` ([hub](hub.md#passcodes)). Omitted for any other device |
 | `attached`, `attachedAt`, `appId`, `appVersion`, `appBuild`, `driver`, `reportDir` | this daemon's attachment; `appVersion` and `appBuild` are what the driver read from the installed app |
 | `attachReused` | on an attach response, true when the existing driver kept its original attach options |
 | `busy` | a step is running on it right now |
@@ -705,6 +706,68 @@ Closes the driver; the device keeps running. `{"ok": true}`, or
 
 One device, same shape as the list entries. `DEVICE_NOT_FOUND` if the host
 cannot see it and the daemon does not hold it.
+
+### `POST /v1/devices/{id}/restart`
+
+Mason's engine: restarts a physical phone or tablet
+([hub](hub.md#restarting-a-phone-by-hand)). For the holder of its lease, sent
+in `X-Maestro-Lease`, or, while no lease holds it, a caller with
+`testDevices.manage`. The body may be left out:
+
+```json
+{"allowPasscode": false}
+```
+
+`allowPasscode` restarts a phone that has, or may have, a passcode, which
+somebody must then enter on it. The answer comes as the restart begins, once
+the lease's own session is closed. The lease stays.
+
+```json
+{"ok": true, "exitCode": 0,
+  "device": { …as GET /v1/devices/{id}: "state": "restarting", "ready": false,
+    "prep": {"state": "preparing", "step": "restart", …} },
+  "restart": {"reattach": true} }
+```
+
+`restart.reattach` says that a session was closed: attach again once the phone
+is ready. `restart` is left out when none was open.
+
+It is refused, by the first of these that applies:
+
+| | |
+| --- | --- |
+| The device is not shared, or not known | `DEVICE_NOT_FOUND` |
+| It is a simulator, an emulator, a browser, the computer, an Apple TV, a cloud phone or a mock | `CAPABILITY_UNAVAILABLE`, `details.reason` |
+| The caller holds no lease on it and lacks `testDevices.manage` | `FORBIDDEN` |
+| Somebody else has it, whoever asks | `DEVICE_IN_USE`, `details.heldBy` and `holder` |
+| A reservation on it starts within 15 minutes | `DEVICE_IN_USE`, `heldBy` `reservation`, `startsAt` |
+| It is being prepared, read, recovered, reset, booted, released or restarted, or another daemon has it | `DEVICE_IN_USE`, `heldBy` |
+| It has, or may have, a passcode, without `allowPasscode` | `USAGE`, `details.passcode` `set` or `unknown` |
+
+A phone that is not ready is not refused for that: a restart may be what it
+needs.
+
+### `GET /v1/devices/{id}/restart`
+
+Mason's engine: the restart that runs, or the phone's last one, for whoever may
+read the device. It is answered from memory and looks for no devices, so it may
+be asked every second. A phone with no restart on record is `DEVICE_NOT_FOUND`.
+
+```json
+{"ok": true, "exitCode": 0,
+  "restart": {"running": false, "lastAt": "2026-12-06T10:00:00Z", "by": "person",
+    "seen": ["sent", "left", "returned"], "outcome": "unsure",
+    "reason": "waits for its first unlock",
+    "needsHand": {"reason": "passcode", "message": "enter the passcode on the phone",
+      "since": "2026-12-06T10:01:30Z"} } }
+```
+
+| field | |
+| --- | --- |
+| `seen` | what was seen of it so far, in order: `sent` (the phone took the command), `left` (it went away, or runs a newer boot), `returned` (it is back and answers; an Android phone has completed its boot) and `prepared` (it is ready for a lease) |
+| `outcome` | `ok`, `failed` or `unsure`, with the `reason`; omitted while it runs |
+| `needsHand` | what only a person can do now; omitted for nothing |
+| `by` | `person` or `mason` |
 
 ## Cloud providers
 

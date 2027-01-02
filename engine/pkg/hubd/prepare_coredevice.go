@@ -599,7 +599,8 @@ func (p *preparer) cdViewLocked() *daemon.CoreDeviceReset {
 // recoveryLocked is id's Recovery for its listing: its USB episode once
 // an attempt was made, and, on an Apple device, the reset while it wants
 // one (a wedge member wants it), or while the machine drains or resets (an
-// Android phone is no part of it). nil otherwise. The caller holds p.mu.
+// Android phone is no part of it), and any phone's last restart. nil
+// otherwise. The caller holds p.mu.
 func (p *preparer) recoveryLocked(id string) *daemon.DeviceRecovery {
 	var r daemon.DeviceRecovery
 	ep := p.episodes[id]
@@ -613,7 +614,8 @@ func (p *preparer) recoveryLocked(id string) *daemon.DeviceRecovery {
 			r.CoreDeviceReset = v
 		}
 	}
-	if r.USBAttempts == 0 && r.CoreDeviceReset == nil {
+	r.Restart = p.s.restarts.of(id).restart()
+	if r.USBAttempts == 0 && r.CoreDeviceReset == nil && r.Restart == nil {
 		return nil
 	}
 	return &r
@@ -801,8 +803,13 @@ func (p *preparer) maybeReset() bool {
 // within coreDeviceReservationLead of now, which keeps a reset off; nil for
 // none. It takes the lease table's lock, so the caller does not hold p.mu.
 func (s *Server) reservedSoon(id string, now time.Time) *leaseEntry {
+	return s.reservedWithin(id, now, coreDeviceReservationLead)
+}
+
+// reservedWithin is reservedSoon for any lead.
+func (s *Server) reservedWithin(id string, now time.Time, lead time.Duration) *leaseEntry {
 	for _, e := range s.leases.scheduledOn(id) {
-		if e.starts.Before(now.Add(coreDeviceReservationLead)) {
+		if e.starts.Before(now.Add(lead)) {
 			return e
 		}
 	}

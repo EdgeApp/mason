@@ -379,10 +379,11 @@ func mockDevices() []daemon.DeviceInfo {
 
 // mockProps are the fields MAESTRO_D_MOCK_DEVICE_PROPS may give a mock:
 // listing metadata, and the address and preparation state a hub that
-// prepares devices reports for it (daemon.MockProps).
+// prepares devices reports for it, and how its restart ends
+// (daemon.MockProps).
 type mockProps struct {
 	Name, Platform, Kind, Model, DeviceType, OSVersion string
-	Address                                            string
+	Address, Restart                                   string
 	Prep                                               *daemon.DevicePrep
 }
 
@@ -406,7 +407,7 @@ func daemonMockProps(id string) (daemon.MockProps, bool) {
 		return daemon.MockProps{}, false
 	}
 	p := mockDeviceProps()[id]
-	return daemon.MockProps{Address: p.Address, Prep: p.Prep}, true
+	return daemon.MockProps{Address: p.Address, Prep: p.Prep, Restart: p.Restart}, true
 }
 
 // isMockDevice reports whether id is one of the listed mock devices.

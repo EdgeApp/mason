@@ -1,15 +1,19 @@
 package hubd
 
-// What the hub knows of each phone it has seen work, kept in restarts.json
-// beside prepared.json: the phone's name, model and OS version, which a phone
-// that no longer answers cannot give. It outlives the phone's preparation
-// record, which goes when the phone is listed not ready, and the engine.
+// What the hub knows of each phone, kept in restarts.json beside
+// prepared.json: the name, model and OS version of one it has seen work, which
+// a phone that no longer answers cannot give, whether it has a passcode, its
+// last restart, and what a person must still do after it. It outlives the
+// phone's preparation record, which goes when the phone is listed not ready,
+// and the engine.
 //
 // The file is read once, as the engine starts. It is written when a fact
-// changes, never for a listing that says the same again.
+// changes, never for a listing that says the same again, and by no caller that
+// holds a lock.
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -23,6 +27,8 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 	"github.com/devicelab-dev/maestro-runner/pkg/netshape"
+	"github.com/devicelab-dev/maestro-runner/pkg/phonerestart"
+	"github.com/devicelab-dev/maestro-runner/pkg/phonestate"
 )
 
 // restartsKeepFor is how long a phone that left the listings is remembered,
@@ -37,7 +43,52 @@ type phoneFacts struct {
 	// GoneSince is when a complete listing first lacked the phone; zero
 	// while it is listed.
 	GoneSince time.Time `json:"goneSince,omitzero"`
+
+	// Passcode is the last reading ("" for none yet), made at PasscodeAt.
+	// UsedSince is that somebody had the phone after it, and may have set
+	// or removed one.
+	Passcode   phonestate.Passcode `json:"passcode,omitempty"`
+	PasscodeAt time.Time           `json:"passcodeAt,omitzero"`
+	UsedSince  bool                `json:"usedSince,omitempty"`
+
+	Restart restartEpisode `json:"restart,omitzero"`
+	// AwaitsUnlock marks an Android phone that was sent a restart and has
+	// not been seen unlocked since; ReadLocked is that it was read as locked.
+	AwaitsUnlock bool `json:"awaitsUnlock,omitempty"`
+	ReadLocked   bool `json:"readLocked,omitempty"`
+	// NeedsHand is what the last restart left for a person, until the phone
+	// is ready.
+	NeedsHand daemon.NeedsHand `json:"needsHand,omitzero"`
 }
+
+// restartEpisode is a phone's last restart, or the one that runs.
+type restartEpisode struct {
+	// Count is how many Mason made by itself; one by a person is not
+	// counted.
+	Count   int       `json:"count"`
+	LastAt  time.Time `json:"lastAt,omitzero"`
+	By      string    `json:"by,omitempty"`
+	Why     string    `json:"why,omitempty"`
+	Running bool      `json:"running,omitempty"`
+	Outcome string    `json:"outcome,omitempty"`
+	Reason  string    `json:"reason,omitempty"`
+	// Seen is the last step seen: the earlier ones came before it.
+	Seen string `json:"seen,omitempty"`
+	// ReadySince is when the phone last became ready; zero while it is not.
+	ReadySince time.Time `json:"readySince,omitzero"`
+}
+
+// restartSteps are what is seen of a restart, in order.
+var restartSteps = []string{phonerestart.SeenSent, phonerestart.SeenLeft, phonerestart.SeenReturned, daemon.SeenPrepared}
+
+// seen are the steps seen so far, never nil.
+func (e restartEpisode) seen() []string {
+	return append([]string{}, restartSteps[:slices.Index(restartSteps, e.Seen)+1]...)
+}
+
+// restartStopped is why a restart that an engine finds under way as it starts
+// has no result.
+const restartStopped = "the engine stopped during it"
 
 // restartsFile is restarts.json.
 type restartsFile struct {
@@ -55,6 +106,9 @@ type restartFacts struct {
 	// unsaved is that phones may differ from the file. A write that failed
 	// leaves it set, so the next listing tries again.
 	unsaved bool
+	// uses counts each known phone's uses since the engine started, so that a
+	// passcode reading knows one that began during it.
+	uses map[string]int
 
 	// saveMu orders the writes; written and failing, under it, are the
 	// file's bytes and whether the last write failed.
@@ -71,7 +125,7 @@ func restartsPath(hub string) string {
 // newRestartFacts reads the file at path. One that cannot be read is set
 // aside, and the hub starts knowing nothing.
 func newRestartFacts(path string) *restartFacts {
-	f := &restartFacts{path: path, write: writePrepared, phones: map[string]phoneFacts{}}
+	f := &restartFacts{path: path, write: writePrepared, phones: map[string]phoneFacts{}, uses: map[string]int{}}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return f
@@ -93,7 +147,114 @@ func newRestartFacts(path string) *restartFacts {
 		f.phones = file.Phones
 	}
 	f.written = bytes.TrimSuffix(data, []byte("\n"))
+	for id, facts := range f.phones {
+		if facts.Restart.Running {
+			facts.Restart.Running, facts.Restart.Outcome, facts.Restart.Reason = false, daemon.RestartUnsure, restartStopped
+			f.phones[id] = facts
+			f.unsaved = true
+			logger.Warn("restart %s: %s", id, restartStopped)
+		}
+	}
 	return f
+}
+
+// of is what is known of phone id. It is safe on a nil f.
+func (f *restartFacts) of(id string) phoneFacts {
+	if f == nil {
+		return phoneFacts{}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.phones[id]
+}
+
+// edit changes what is known of phone id, and reports whether that is new, to
+// be written (saveFacts).
+func (f *restartFacts) edit(id string, change func(*phoneFacts)) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	facts := f.phones[id]
+	before := facts
+	change(&facts)
+	if facts == before {
+		return false
+	}
+	f.phones[id] = facts
+	f.unsaved = true
+	return true
+}
+
+// used notes that somebody begins to use phone id: its passcode may change.
+func (f *restartFacts) used(id string) bool {
+	f.mu.Lock()
+	if _, known := f.phones[id]; known {
+		f.uses[id]++
+	}
+	f.mu.Unlock()
+	return f.edit(id, func(p *phoneFacts) { p.UsedSince = p.Passcode != "" })
+}
+
+// usesOf is how often phone id has been used since the engine started.
+func (f *restartFacts) usesOf(id string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.uses[id]
+}
+
+// passcode is the last reading of phone id.
+func (p phoneFacts) passcode() phonestate.Passcode {
+	if p.Passcode == "" {
+		return phonestate.PasscodeUnknown
+	}
+	return p.Passcode
+}
+
+// awaiting are the phones not seen unlocked since their restart, sorted.
+func (f *restartFacts) awaiting() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var ids []string
+	for id, facts := range f.phones {
+		if facts.AwaitsUnlock {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// restart is the phone's last restart for its listing; nil without one.
+func (p phoneFacts) restart() *daemon.PhoneRestart {
+	e := p.Restart
+	if e.LastAt.IsZero() {
+		return nil
+	}
+	return &daemon.PhoneRestart{Count: e.Count, LastAt: rfc3339(e.LastAt), By: e.By, Why: e.Why, Outcome: e.Outcome, Seen: e.seen()}
+}
+
+// needsHand is what a person must do at the phone; nil for nothing.
+func (p phoneFacts) needsHand() *daemon.NeedsHand {
+	if p.NeedsHand == (daemon.NeedsHand{}) {
+		return nil
+	}
+	hand := p.NeedsHand
+	return &hand
+}
+
+// saveFacts has the phones' facts written off the caller's locks.
+func (s *Server) saveFacts() {
+	s.prep.runs.add()
+	go func() {
+		defer s.prep.runs.done()
+		s.restarts.save()
+	}()
+}
+
+// usedPhone notes that a lease or an attach of device id begins.
+func (s *Server) usedPhone(id string) {
+	if s.restarts != nil && s.restarts.used(id) {
+		s.saveFacts()
+	}
 }
 
 // noteRestartFacts takes what a listing says of the phones, and has the file
@@ -110,14 +271,40 @@ func (s *Server) noteRestartFacts(devs []daemon.DeviceInfo, complete bool) {
 	if complete {
 		cfg = s.DeviceConfig()
 	}
-	if !s.restarts.note(phones, complete, cfg, s.leases.now()) {
-		return
+	s.prep.noteReady()
+	if s.restarts.note(phones, complete, cfg, s.leases.now()) {
+		s.saveFacts()
 	}
-	s.prep.runs.add()
-	go func() {
-		defer s.prep.runs.done()
-		s.restarts.save()
-	}()
+}
+
+// noteReady follows which restarted phones are ready, and since when. A phone
+// that is ready needs no person.
+func (p *preparer) noteReady() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for id, rec := range p.recs {
+		p.readyFactsLocked(id, rec)
+	}
+}
+
+// readyFactsLocked is noteReady for phone id with record rec. It reports
+// whether the facts are to be written. The caller holds p.mu.
+func (p *preparer) readyFactsLocked(id string, rec *prepState) bool {
+	ready := rec.state == daemon.PrepReady
+	return p.s.restarts.edit(id, func(facts *phoneFacts) {
+		if ready {
+			facts.NeedsHand = daemon.NeedsHand{}
+		}
+		switch since := &facts.Restart.ReadySince; {
+		case facts.Restart.LastAt.IsZero():
+		case !ready:
+			*since = time.Time{}
+		case since.Before(rec.since):
+			*since = rec.since.UTC().Truncate(time.Second)
+		case since.IsZero():
+			*since = p.now().UTC().Truncate(time.Second)
+		}
+	})
 }
 
 // note takes the name, model and OS version of each phone that answers.
@@ -168,24 +355,25 @@ func configuredPhone(cfg *netshape.Config, id, name string) bool {
 	})
 }
 
-// fill gives d, a phone that is listed with a fault, the name, model and OS
-// version it last had, where the listing has none. It is safe on a nil f.
-func (f *restartFacts) fill(d *daemon.DeviceInfo) {
-	if f == nil || d.Fault == "" {
+// fillFacts gives d, when it is a phone the hub prepares, its passcode's last
+// reading and what its listing lacks of its identity.
+func (s *Server) fillFacts(d *daemon.DeviceInfo) {
+	if s.restarts == nil || !s.preparable(*d) {
 		return
 	}
-	f.mu.Lock()
-	facts := f.phones[d.ID]
-	f.mu.Unlock()
-	if d.Name == "" {
-		d.Name = facts.Name
+	facts := s.restarts.of(d.ID)
+	d.Passcode = facts.passcode()
+	facts.fill(d)
+}
+
+// fill gives d, when it is listed with a fault, the name, model and OS version
+// the phone last had, where the listing has none.
+func (p phoneFacts) fill(d *daemon.DeviceInfo) {
+	if d.Fault == "" {
+		return
 	}
-	if d.Model == "" {
-		d.Model = facts.Model
-	}
-	if d.OSVersion == "" {
-		d.OSVersion = facts.OSVersion
-	}
+	d.Name, d.Model = cmp.Or(d.Name, p.Name), cmp.Or(d.Model, p.Model)
+	d.OSVersion = cmp.Or(d.OSVersion, p.OSVersion)
 }
 
 // save writes the facts, unless the file already says the same. It holds

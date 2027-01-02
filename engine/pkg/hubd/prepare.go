@@ -51,6 +51,7 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/pkg/daemon"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
+	"github.com/devicelab-dev/maestro-runner/pkg/phonerestart"
 	"github.com/devicelab-dev/maestro-runner/pkg/usbreenum"
 )
 
@@ -63,9 +64,6 @@ const (
 	prepareRetry = 5 * time.Minute
 	// probeTick is how often the hub looks for phones to prepare or read.
 	probeTick = 60 * time.Second
-	// prepareMax bounds a preparation: an iOS one may install
-	// WebDriverAgent first.
-	prepareMax = 3 * time.Minute
 	// reservationPrepWait is how long a reservation whose start has come
 	// waits for its phone's preparation.
 	reservationPrepWait = 2 * time.Minute
@@ -73,6 +71,9 @@ const (
 
 // Variables for tests.
 var (
+	// prepareMax bounds a preparation: an iOS one may install
+	// WebDriverAgent first.
+	prepareMax = 3 * time.Minute
 	// probeHoldMax bounds a read under a probe hold, from when it has its
 	// platform's lane: past it the hold ends and the read counts as one
 	// that found no address.
@@ -121,8 +122,8 @@ const reasonMax = 200
 type prepState struct {
 	platform string
 	state    string // daemon.PrepPreparing, PrepReady or PrepFailed
-	step     string // while preparing: PrepStepWDA or PrepStepAddress; when failed: PrepStepWDA
-	reason   string // failed: why WebDriverAgent did not work; ready: why there is no address
+	step     string // while preparing: PrepStepWDA or PrepStepAddress; when failed: PrepStepWDA, or a restart's (restart.go)
+	reason   string // failed: why WebDriverAgent did not work, or the phone; ready: why there is no address
 	retryAt  time.Time
 	address  *daemon.DeviceAddress
 	readAt   time.Time
@@ -182,6 +183,10 @@ type readResult struct {
 	// want of a team. No destination failure, wedge, episode or want of a
 	// CoreDevice reset ends on it (prepare_wedge.go).
 	untested bool
+	// adbErr is an Android phone whose adb call failed, with no address;
+	// locked, one that waits for its first unlock (askUnlock).
+	adbErr error
+	locked bool
 }
 
 // preparer holds the hub's preparation records and runs them.
@@ -213,7 +218,7 @@ type preparer struct {
 	saveMu  sync.Mutex
 	written []byte
 	// lanes runs one phone at a time per platform.
-	lanes map[string]*sync.Mutex
+	lanes map[string]*lane
 	// lastWake is how long the last wake's maintenance session took: the
 	// idle tick's lane share is checked with it before a wake starts.
 	lastWake time.Duration
@@ -237,12 +242,20 @@ type preparer struct {
 	recoveryLock func()
 	// resetCoreDevice restarts CoreDeviceService (prepare_coredevice.go).
 	resetCoreDevice func(ctx context.Context) error
+
+	// holds are the restarts that run, and phones what restarts a phone and
+	// asks it about its lock (restart.go).
+	holds  restartHolds
+	phones *phonerestart.Runner
+	// readPasscodes wakes the passcode reader (passcode.go).
+	readPasscodes chan struct{}
 }
 
 func newPreparer(s *Server) *preparer {
 	ctx, stop := context.WithCancel(context.Background())
 	p := &preparer{s: s, stale: addressStale, retry: prepareRetry, ctx: ctx, stop: stop,
-		recs: map[string]*prepState{}, lanes: map[string]*sync.Mutex{"ios": {}, "android": {}}}
+		recs: map[string]*prepState{}, lanes: map[string]*lane{"ios": {}, "android": {}},
+		phones: phonerestart.New(phoneWays()), readPasscodes: make(chan struct{}, 1)}
 	if s.cfg.AddressStale > 0 {
 		p.stale = s.cfg.AddressStale
 	}
@@ -311,7 +324,20 @@ func (s *Server) isMock(id string) bool {
 // phone is prepared again when it comes back, and a USB iPhone failing on
 // its destination may be re-enumerated (considerRecovery).
 func (p *preparer) observe(devs []daemon.DeviceInfo, complete bool) {
-	p.s.noteRestartFacts(devs, complete)
+	p.observeFrom(time.Now(), devs, complete)
+}
+
+// observeFrom is observe for a listing that began at began, on the real clock.
+func (p *preparer) observeFrom(began time.Time, devs []daemon.DeviceInfo, complete bool) {
+	if complete {
+		// A phone under a restart is there, as it was: its absence ends
+		// nothing. Nor does its absence from a listing that began during
+		// one that has ended since.
+		p.s.noteRestartFacts(p.s.withAway(began, devs, false), true)
+		devs = p.s.withAway(began, devs, true)
+	} else {
+		p.s.noteRestartFacts(devs, false)
+	}
 	present := map[string]bool{}
 	unshared := map[string]bool{}
 	for _, d := range devs {
@@ -369,8 +395,8 @@ func (p *preparer) appear(d daemon.DeviceInfo) {
 	idle := s.idleLocked(d.ID)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, ok := p.recs[d.ID]; ok {
-		return
+	if _, ok := p.recs[d.ID]; ok || p.holds.of(d.ID) != nil {
+		return // recorded meanwhile, or its restart prepares it
 	}
 	rec := &prepState{platform: d.Platform}
 	p.recs[d.ID] = rec
@@ -503,9 +529,10 @@ func (p *preparer) beginLocked(id string, rec *prepState, probe bool) prepRun {
 func (p *preparer) run(id string, rec *prepState, gen int, ctx context.Context, cancel context.CancelFunc, probe bool) {
 	defer p.runs.done()
 	defer cancel()
-	lane := p.lanes[rec.platform]
-	lane.Lock()
-	defer lane.Unlock()
+	if !p.enterLane(ctx, id, rec) {
+		return
+	}
+	defer p.lanes[rec.platform].Unlock()
 	p.mu.Lock()
 	if p.recs[id] != rec || rec.gen != gen {
 		p.mu.Unlock()
@@ -557,6 +584,12 @@ func (p *preparer) apply(id string, rec *prepState, gen int, res readResult) boo
 	}
 	last, answered := p.last[id]
 	switch {
+	case res.locked:
+		p.failUnlockLocked(id, rec, now)
+	case res.adbErr != nil && (p.holds.of(id) != nil || p.s.restarts.of(id).AwaitsUnlock):
+		// It does not answer after its restart: ready without an address
+		// would call it leasable.
+		p.failPhoneLocked(id, rec, daemon.PrepStepConnection, oneLineReason(res.reason), now)
 	case res.wdaErr != nil:
 		// The whole text is classified: the one line may hold another error.
 		dest := destinationFailure(res.wdaErr.Error())
@@ -615,6 +648,10 @@ func (p *preparer) apply(id string, rec *prepState, gen int, res readResult) boo
 	}
 	p.answerLocked(id, rec)
 	p.cdRefreshLocked(now)
+	if p.readyFactsLocked(id, rec) || res.locked {
+		p.s.saveFacts()
+	}
+	p.passcodesSoon()
 	return true
 }
 
@@ -725,7 +762,11 @@ func cutRead(platform string, probe bool) readResult {
 	if platform == "ios" && !probe {
 		return readResult{wdaErr: errors.New("WebDriverAgent did not answer in time"), untested: true}
 	}
-	return readResult{reason: "the address read did not finish in time", untested: true}
+	res := readResult{reason: "the address read did not finish in time", untested: true}
+	if platform == "android" {
+		res.adbErr = errors.New(res.reason)
+	}
+	return res
 }
 
 // readIOS runs the maintenance session and reads ios.ip from /status;
@@ -771,11 +812,17 @@ func statusIP(st map[string]any) string {
 	return ""
 }
 
-// idleLocked reports whether a read may touch device id: no lease holds
+// idleLocked reports whether a read may touch device id: nobody has it
+// (unusedLocked) and no restart holds it. The caller holds s.leaseMu.
+func (s *Server) idleLocked(id string) bool {
+	return s.restartOf(id) == nil && s.unusedLocked(id)
+}
+
+// unusedLocked reports whether nobody has device id: no lease holds
 // it, no teardown or boot reserves it, no session here has it attached or
 // runs a step on it, and no other daemon owns it. The caller holds
 // s.leaseMu.
-func (s *Server) idleLocked(id string) bool {
+func (s *Server) unusedLocked(id string) bool {
 	s.leases.mu.Lock()
 	busy := s.leases.byDevice[id] != nil || s.leases.reservedLocked(daemon.DeviceInfo{ID: id})
 	s.leases.mu.Unlock()
@@ -810,6 +857,14 @@ func (p *preparer) retryDueLocked(id string, rec *prepState, now time.Time, ende
 	return rec.state == daemon.PrepFailed && !rec.running && !now.Before(rec.retryAt) && !p.cdHoldsWithoutLocked(id, now, ended)
 }
 
+// againNote says for the log what a failed phone's retry does.
+func againNote(rec *prepState) string {
+	if rec.platform == "ios" {
+		return "trying WebDriverAgent again"
+	}
+	return "preparing it again"
+}
+
 // takeHoldLocked puts rec under a probe hold: unavailable, and every lease
 // request on it waits until the hold ends. The caller holds p.mu.
 func (p *preparer) takeHoldLocked(rec *prepState) {
@@ -822,7 +877,8 @@ func (p *preparer) takeHoldLocked(rec *prepState) {
 // runs then), then tries a failed iPhone again and reads each idle phone
 // that is due.
 func (p *preparer) tick() {
-	p.observe(p.s.Registry().List(""), true)
+	began := time.Now()
+	p.observeFrom(began, p.s.Registry().List(""), true)
 	started := p.maybeReset()
 	// A reset this tick started may have ended by now: the phones are its to
 	// prepare all the same.
@@ -904,7 +960,7 @@ func (p *preparer) tickOne(id string, now time.Time, share *wakeShare) {
 	}
 	switch {
 	case p.retryDueLocked(id, rec, now, ""):
-		logger.Info("prepare %s: trying WebDriverAgent again", id)
+		logger.Info("prepare %s: %s", id, againNote(rec))
 		p.startLocked(id, rec, false)
 	case p.dueLocked(rec, now):
 		logger.Info("prepare %s: reading its address again under a probe hold", id)
@@ -922,10 +978,13 @@ func (p *preparer) tickOne(id string, now time.Time, share *wakeShare) {
 // loop ticks until ctx ends: at once (the phones present at hub start),
 // then every probeTick.
 func (p *preparer) loop(ctx context.Context) {
+	go p.watchUnlocks(ctx)
+	go p.watchPasscodes(ctx)
 	t := time.NewTicker(probeTick)
 	defer t.Stop()
 	for {
 		p.tick()
+		p.passcodesSoon()
 		select {
 		case <-ctx.Done():
 			return
@@ -963,7 +1022,7 @@ func (p *preparer) shutdown(d time.Duration) {
 // any other prepared iPhone gets a wake: the returned func, run once the
 // teardown is done (torn closes), queues it (queueWake), and the hold is
 // taken only when the wake has the iOS lane. nil when there is nothing to do,
-// or when a USB recovery holds the phone, which prepares it.
+// or when a USB recovery or a restart holds the phone, which prepares it.
 func (p *preparer) teardownHold(id string, torn <-chan struct{}, used bool) (read func()) {
 	now := p.now()
 	ended := id
@@ -973,11 +1032,11 @@ func (p *preparer) teardownHold(id string, torn <-chan struct{}, used bool) (rea
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	rec := p.recs[id]
-	if rec == nil || p.usbHeldLocked(id) {
+	if rec == nil || p.usbHeldLocked(id) || p.holds.of(id) != nil {
 		return nil
 	}
 	if p.retryDueLocked(id, rec, now, ended) && !p.cd.resetting && p.ctx.Err() == nil {
-		logger.Info("prepare %s: its lease ended; trying WebDriverAgent again before the phone is free", id)
+		logger.Info("prepare %s: its lease ended; %s before the phone is free", id, againNote(rec))
 		return p.beginLocked(id, rec, false).run
 	}
 	last := p.last[id].State
@@ -1233,6 +1292,9 @@ func (p *preparer) view(id string) (prep *daemon.DevicePrep, addr *daemon.Device
 			// An Apple device whose attach failed on its destination.
 			return prep, nil, false, true
 		}
+		if prep := p.leftForHandLocked(id); prep != nil {
+			return prep, nil, false, true
+		}
 		return nil, nil, true, false
 	}
 	since := rfc3339(rec.since)
@@ -1240,6 +1302,9 @@ func (p *preparer) view(id string) (prep *daemon.DevicePrep, addr *daemon.Device
 		return &daemon.DevicePrep{State: daemon.PrepPreparing, Step: daemon.PrepStepWDA, Since: since, Recovery: p.recoveryLocked(id)}, nil, false, true
 	}
 	prep = &daemon.DevicePrep{State: rec.state, Step: rec.step, Reason: rec.reason, Since: since, Recovery: p.recoveryLocked(id)}
+	if rec.state != daemon.PrepReady {
+		prep.NeedsHand = p.s.restarts.of(id).needsHand()
+	}
 	if !rec.retryAt.IsZero() && rec.state != daemon.PrepPreparing {
 		prep.RetryAt = rec.retryAt.UTC().Format(time.RFC3339)
 	}
@@ -1267,8 +1332,12 @@ func (s *Server) prepOf(id string) (prep *daemon.DevicePrep, probing bool) {
 	if s.prep == nil {
 		return nil, false
 	}
-	if m, ok := s.mockProps(id); ok {
-		return m.Prep, false
+	if _, ok := s.mockProps(id); ok {
+		prep, _, _ = s.prepFor(id)
+		return prep, false
+	}
+	if prep, _ := s.prep.restartView(id); prep != nil {
+		return prep, false
 	}
 	p, _, leasable, ok := s.prep.view(id)
 	if !ok {
@@ -1279,9 +1348,12 @@ func (s *Server) prepOf(id string) (prep *daemon.DevicePrep, probing bool) {
 
 // prepRefusal is the lease gate's answer for a device that preparation
 // keeps from a lease: DEVICE_ERROR while it carries an attach mark, 409
-// while it is re-enumerating on USB, preparing or failed (or, in the
+// while it is restarting, re-enumerating on USB, preparing or failed (or, in the
 // moment a read takes its hold, being read); nil otherwise.
 func (s *Server) prepRefusal(id string) *daemon.Error {
+	if e := s.restartRefusal(id); e != nil {
+		return e
+	}
 	if s.prep != nil {
 		if e := s.prep.markRefusal(id); e != nil {
 			return e
@@ -1421,11 +1493,13 @@ func (s *Server) prepFor(id string) (prep *daemon.DevicePrep, addr *daemon.Devic
 		if m.Address != "" {
 			addr = &daemon.DeviceAddress{IPv4: m.Address, Source: "mock", ReadAt: s.leases.now().UTC().Format(time.RFC3339)}
 		}
-		if m.Prep != nil {
-			p := *m.Prep
-			return &p, addr, p.State == daemon.PrepReady
+		if prep := s.mockRestartPrep(id, m.Prep); prep != nil {
+			return prep, addr, prep.State == daemon.PrepReady
 		}
 		return nil, addr, true
+	}
+	if prep, addr := s.prep.restartView(id); prep != nil {
+		return prep, addr, false
 	}
 	prep, addr, leasable, ok := s.prep.view(id)
 	if !ok {
@@ -1464,7 +1538,7 @@ func (s *Server) lockOutsideHold(id string) {
 }
 
 // reservationHold is the sweeper's look at reservation e whose start has
-// come: wait while a USB recovery holds its phone (listed or not, whatever
+// come: wait while a restart or a USB recovery holds its phone (listed or not, whatever
 // its record), for up to usbRelistWait after a recovery that ended with the
 // phone unlisted until a listing records it, while it is having its address
 // read, or preparing: while its preparation waits behind another phone's
@@ -1475,7 +1549,7 @@ func (s *Server) lockOutsideHold(id string) {
 // attachment waits too, and is added to staleStarts. The caller holds
 // s.leaseMu and the lease table's lock.
 func (s *Server) reservationHold(e *leaseEntry, now time.Time) (wait bool, fail string) {
-	if s.prep != nil && (s.prep.usbHeld(e.device) || s.prep.awaitingRelist(e.device, now) || s.prep.cdBlocks(e.device)) {
+	if s.prep != nil && (s.prep.holds.of(e.device) != nil || s.prep.usbHeld(e.device) || s.prep.awaitingRelist(e.device, now) || s.prep.cdBlocks(e.device)) {
 		return true, ""
 	}
 	prep, probing := s.prepOf(e.device)
@@ -1522,9 +1596,13 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 		daemon.WriteError(w, notFound)
 		return
 	}
+	if e := s.restartRefusal(id); e != nil {
+		daemon.WriteError(w, e)
+		return
+	}
 	d, listed := s.Registry().Lookup(id)
 	if !listed {
-		if e := s.usbHoldRefusal(id); e != nil {
+		if e := s.offListRefusal(id); e != nil {
 			daemon.WriteError(w, e)
 			return
 		}
@@ -1598,9 +1676,12 @@ func (p *preparer) prepareAgain(d daemon.DeviceInfo) (ok bool, refusal *daemon.E
 
 // inUseRefusalLocked is DEVICE_IN_USE for device d, which idleLocked found
 // in use, saying what holds it as a lease's refusal does (details.heldBy):
-// a lease (with its holder), a release, a boot, another daemon, or an
+// a restart, a lease (with its holder), a release, a boot, another daemon, or an
 // attachment of another session. The caller holds s.leaseMu.
 func (s *Server) inUseRefusalLocked(d daemon.DeviceInfo) *daemon.Error {
+	if e := s.restartRefusal(d.ID); e != nil {
+		return e
+	}
 	t := s.leases
 	t.mu.Lock()
 	var e *daemon.Error
@@ -1643,6 +1724,9 @@ func (s *Server) runningRefusal(id string) *daemon.Error {
 // leased device does; on a preparing phone, or one a probe hold holds, it
 // is runningRefusal's; else another address read runs (probe-hold).
 func (s *Server) readRefusal(id string) *daemon.Error {
+	if e := s.restartRefusal(id); e != nil {
+		return e
+	}
 	t := s.leases
 	t.mu.Lock()
 	var e *daemon.Error
@@ -1703,9 +1787,13 @@ func (s *Server) handleReadAddress(w http.ResponseWriter, r *http.Request) {
 // readNow reads Android phone d's address now and records it as a read
 // does: a read that finds none clears the old address. It runs beside a
 // lease (one adb shell, no session); false when a preparation or read
-// already runs on the phone.
+// already runs on the phone, or a restart holds it.
 func (p *preparer) readNow(ctx context.Context, d daemon.DeviceInfo) bool {
 	p.mu.Lock()
+	if p.holds.of(d.ID) != nil {
+		p.mu.Unlock()
+		return false
+	}
 	rec := p.recs[d.ID]
 	if rec == nil {
 		rec = &prepState{platform: d.Platform, state: daemon.PrepReady}

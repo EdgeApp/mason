@@ -1,0 +1,4 @@
+#!/bin/sh
+# am get-started-user-state 0
+[ "$1" = get-started-user-state ] || exit 1
+if [ -e "$STUB_PHONE/locked" ]; then echo RUNNING_LOCKED; else echo RUNNING_UNLOCKED; fi
